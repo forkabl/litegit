@@ -1,0 +1,21 @@
+# Environment caches and build outputs
+.direnv/
+.devenv/
+result
+result-*
+
+# Local state and credentials
+.state/
+.local/
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Operating system metadata
+.DS_Store
