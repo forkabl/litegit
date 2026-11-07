@@ -47,6 +47,11 @@ token could work for the moment between steps 3 and 4. Packs registered after th
 restore point stay in the bucket, unreferenced. PITR is not available locally, so
 local runs return 501 `restore_unavailable`.
 
+Measured on Cloudflare: a new object's PITR history becomes available about 30
+to 60 seconds after its writes. Earlier requests return 501 with "This database
+has no history" or "Requested time is before this database existed". Restore
+points should be at least a minute old.
+
 ## Rebuild
 
 `POST /api/v1/repos/{id}/admin/rebuild-objects` re-indexes every live pack from

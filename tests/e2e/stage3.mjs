@@ -601,10 +601,12 @@ export function stage3({
           return;
         }
         const earlier = await remoteRefs();
-        // PITR resolves times approximately; leave a margin on both sides.
-        await delay(10_000, undefined, { signal });
+        // PITR history becomes available about 30 to 60 s after writes
+        // (measured on Cloudflare), and resolves times approximately. Leave
+        // a wide margin on both sides of the restore point.
+        await delay(75_000, undefined, { signal });
         const at = new Date().toISOString();
-        await delay(10_000, undefined, { signal });
+        await delay(75_000, undefined, { signal });
         await commitFile("after-restore-point.txt", "later\n");
         await git(["push", "-q", urlOf(repoA), "main"], { cwd: source });
         assert.notDeepEqual(await remoteRefs(), earlier);
