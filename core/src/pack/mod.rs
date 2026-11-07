@@ -11,7 +11,7 @@ use serde::Serialize;
 
 const SCRATCH: usize = 32 * 1024;
 const RANGE: usize = 64 * 1024;
-const CACHE_SLOTS: usize = 64;
+const NONE: u32 = u32::MAX;
 const CODEC_RESERVATION: usize = 1024 * 1024;
 type Oid = [u8; 20];
 
@@ -35,6 +35,13 @@ struct Entry {
     resolved: bool,
     crc: u32,
     header_crc: u32,
+    first_child: u32,
+    next_sibling: u32,
+    remaining_children: u32,
+    cache_offset: u32,
+    cached: bool,
+    queued: bool,
+    processed: bool,
 }
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct RangeRequest {
@@ -55,6 +62,8 @@ pub struct Summary {
     pub peak_tracked_memory: usize,
     pub range_requests: u64,
     pub range_bytes: u64,
+    pub compressed_work_bytes: u64,
+    pub lookup_probes: u64,
 }
 pub struct Output {
     pub idx: Vec<u8>,
@@ -75,14 +84,17 @@ pub struct Indexer {
     checksum: Oid,
     input_ended: bool,
     failed: bool,
+    hash_keys: [u64; 2],
+    work_steps: u64,
+    lookup_probes: u64,
 }
 impl Indexer {
-    pub fn new(limits: Limits) -> Result<Self> {
+    pub fn new(limits: Limits, seed: [u8; 16]) -> Result<Self> {
         limits.validate()?;
         let mut memory = Memory::new(limits.max_memory_bytes);
         memory.acquire(CODEC_RESERVATION)?;
         let scratch = memory.bytes(SCRATCH)?;
-        let resolution = resolve::Resolution::new(&limits, &mut memory)?;
+        let resolution = resolve::Resolution::new(&mut memory)?;
         Ok(Self {
             limits,
             memory,
@@ -96,6 +108,20 @@ impl Indexer {
             checksum: [0; 20],
             input_ended: false,
             failed: false,
+            hash_keys: [
+                u64::from_le_bytes(
+                    seed[..8]
+                        .try_into()
+                        .map_err(|_| Error::new(ErrorCode::InvalidLimits, "invalid seed"))?,
+                ),
+                u64::from_le_bytes(
+                    seed[8..]
+                        .try_into()
+                        .map_err(|_| Error::new(ErrorCode::InvalidLimits, "invalid seed"))?,
+                ),
+            ],
+            work_steps: 0,
+            lookup_probes: 0,
         })
     }
     pub fn push(&mut self, chunk: &[u8]) -> Result<()> {
@@ -149,30 +175,56 @@ impl Indexer {
         self.expanded = total;
         Ok(())
     }
-    fn lookup_oid(&self, oid: &Oid) -> Option<usize> {
+    fn step(&mut self) -> Result<()> {
+        self.work_steps = self
+            .work_steps
+            .checked_add(1)
+            .filter(|n| *n <= self.limits.max_resolution_steps)
+            .ok_or_else(|| Error::new(ErrorCode::WorkLimit, "indexer work limit exceeded"))?;
+        Ok(())
+    }
+    fn oid_slot(&self, oid: &Oid) -> usize {
+        use std::hash::Hasher;
+        let mut hash =
+            siphasher::sip::SipHasher24::new_with_keys(self.hash_keys[0], self.hash_keys[1]);
+        hash.write(oid);
+        hash.finish() as usize
+    }
+    fn lookup_oid(&mut self, oid: &Oid) -> Result<Option<usize>> {
         if self.lookup.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let mut slot = oid_slot(oid) & (self.lookup.len() - 1);
+        let mut slot = self.oid_slot(oid) & (self.lookup.len() - 1);
         for _ in 0..self.lookup.len() {
+            self.step()?;
+            self.lookup_probes += 1;
             let value = self.lookup[slot];
             if value == 0 {
-                return None;
+                return Ok(None);
             }
             let index = value as usize - 1;
             if self.entries[index].oid == *oid {
-                return Some(index);
+                return Ok(Some(index));
             }
             slot = (slot + 1) & (self.lookup.len() - 1);
         }
-        None
+        Err(Error::new(
+            ErrorCode::InvalidState,
+            "OID table unexpectedly full",
+        ))
     }
     fn insert_oid(&mut self, index: usize) -> Result<()> {
         let oid = self.entries[index].oid;
-        let mut slot = oid_slot(&oid) & (self.lookup.len() - 1);
-        // The table has at least twice as many slots as entries, so it cannot fill.
-        while self.lookup[slot] != 0 {
-            let previous = self.lookup[slot] as usize - 1;
+        let mut slot = self.oid_slot(&oid) & (self.lookup.len() - 1);
+        for _ in 0..self.lookup.len() {
+            self.step()?;
+            self.lookup_probes += 1;
+            let value = self.lookup[slot];
+            if value == 0 {
+                self.lookup[slot] = index as u32 + 1;
+                return Ok(());
+            }
+            let previous = value as usize - 1;
             if self.entries[previous].oid == oid {
                 return if previous == index {
                     Ok(())
@@ -185,8 +237,10 @@ impl Indexer {
             }
             slot = (slot + 1) & (self.lookup.len() - 1);
         }
-        self.lookup[slot] = index as u32 + 1;
-        Ok(())
+        Err(Error::new(
+            ErrorCode::InvalidState,
+            "OID table unexpectedly full",
+        ))
     }
     fn kind(code: u8) -> Result<gix_object::Kind> {
         match code {
@@ -200,13 +254,6 @@ impl Indexer {
             )),
         }
     }
-}
-fn oid_slot(oid: &Oid) -> usize {
-    let mut hash = 2166136261u32;
-    for byte in oid {
-        hash = (hash ^ u32::from(*byte)).wrapping_mul(16777619);
-    }
-    hash as usize
 }
 fn digest(hash: gix_hash::Hasher) -> Result<Oid> {
     let id = hash

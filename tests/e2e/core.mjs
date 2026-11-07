@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
+import { hardeningChecks } from "./core-hardening.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 process.chdir(root);
@@ -174,8 +175,8 @@ function lastJson(text) {
     .findLast((s) => s.startsWith("{"));
   return JSON.parse(line);
 }
-async function index(mode, pack, idx, limits = {}, chunk = 65536) {
-  const args = [pack, idx, JSON.stringify(limits), String(chunk)];
+async function index(mode, pack, idx, limits = {}, chunk = 65536, fault = "") {
+  const args = [pack, idx, JSON.stringify(limits), String(chunk), fault];
   if (mode === "wasm") {
     const result = await command(
       process.execPath,
@@ -196,9 +197,26 @@ async function index(mode, pack, idx, limits = {}, chunk = 65536) {
   const match = mac
     ? result.stderr.match(/(\d+)\s+maximum resident set size/)
     : result.stderr.match(/Maximum resident set size \(kbytes\):\s*(\d+)/);
+  const cpu = mac
+    ? /([\d.]+) user\s+([\d.]+) sys/.exec(result.stderr)
+    : [
+        null,
+        /User time \(seconds\):\s*([\d.]+)/.exec(result.stderr)?.[1],
+        /System time \(seconds\):\s*([\d.]+)/.exec(result.stderr)?.[1],
+      ];
+  assert.ok(
+    cpu?.[1] !== undefined && cpu[2] !== undefined,
+    "native CPU measurement missing",
+  );
   return {
     ...result,
-    summary: result.code === 0 ? lastJson(result.stdout) : undefined,
+    summary:
+      result.code === 0
+        ? {
+            ...lastJson(result.stdout),
+            cpu_ms: (Number(cpu[1]) + Number(cpu[2])) * 1000,
+          }
+        : undefined,
     rss: match ? Number(match[1]) * (mac ? 1 : 1024) : null,
   };
 }
@@ -248,6 +266,14 @@ async function verify(name, pack, limits = {}, chunk = 65536, report = false) {
       [types.commit, types.tree, types.blob, types.tag],
     );
     assert.equal(result.summary.deltas, deltas);
+    assert.ok(result.summary.peak_tracked_memory <= 56 * 2 ** 20);
+    assert.ok(result.summary.range_bytes <= 2 * result.summary.pack_bytes);
+    if (mode === "wasm")
+      assert.ok(result.summary.peak_wasm_memory <= 64 * 2 ** 20);
+    assert.ok(
+      result.summary.compressed_work_bytes <= result.summary.pack_bytes,
+      "each compressed entry is decoded at most once",
+    );
     checks++;
     if (report)
       rows.push({
@@ -368,8 +394,32 @@ async function fixtures() {
       { max_resolution_steps: 1, base_cache_bytes: 0 },
       "WorkLimit",
     ],
+    [
+      "compressed-config-ceiling",
+      valid,
+      { max_compressed_bytes: 2 ** 31 },
+      "InvalidLimits",
+    ],
+    [
+      "expanded-config-ceiling",
+      valid,
+      { max_expanded_bytes: 8 * 2 ** 30 + 1 },
+      "InvalidLimits",
+    ],
+    [
+      "work-config-ceiling",
+      valid,
+      { max_resolution_steps: 50_000_001 },
+      "InvalidLimits",
+    ],
+    [
+      "read-config-ceiling",
+      valid,
+      { max_pass2_read_factor: 5 },
+      "InvalidLimits",
+    ],
     ["version-3", pack([], 0, 3), {}, "UnsupportedVersion"],
-    ["metadata-limit", valid, { max_metadata_bytes: 1000 }, "MetadataLimit"],
+    ["metadata-limit", valid, { max_metadata_bytes: 1 }, "MetadataLimit"],
     ["object-count-limit", valid, { max_objects: 0 }, "ObjectCountLimit"],
     [
       "compressed-limit",
@@ -548,6 +598,15 @@ await writeFile(
 );
 if (!prepareOnly) {
   await fixtures();
+  const hostFaultChecks = await hardeningChecks({
+    index,
+    verify,
+    pack,
+    entry,
+    header,
+    ofs,
+  });
+  checks += hostFaultChecks;
   await writeFile(
     join(artifacts, "results.json"),
     JSON.stringify({ checks, manifest, rows }, null, 2),

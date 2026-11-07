@@ -9,15 +9,9 @@ impl Indexer {
             let b = &self.entries[*b as usize];
             a.oid.cmp(&b.oid).then(a.offset.cmp(&b.offset))
         });
-        let large = self
-            .entries
-            .iter()
-            .filter(|e| e.offset >= 0x8000_0000)
-            .count();
         let size = count
             .checked_mul(28)
             .and_then(|n| n.checked_add(1072))
-            .and_then(|n| n.checked_add(large * 8))
             .ok_or_else(|| Error::new(C::MemoryLimit, "index length overflow"))?;
         let mut idx = self.memory.reserve(size)?;
         idx.extend_from_slice(&[255, b't', b'O', b'c', 0, 0, 0, 2]);
@@ -36,23 +30,15 @@ impl Indexer {
         for n in &order {
             idx.extend_from_slice(&self.entries[*n as usize].crc.to_be_bytes());
         }
-        let mut large_index = 0u32;
         for n in &order {
             let offset = self.entries[*n as usize].offset;
-            let value = if offset >= 0x8000_0000 {
-                let v = large_index | 0x8000_0000;
-                large_index += 1;
-                v
-            } else {
-                offset as u32
-            };
-            idx.extend_from_slice(&value.to_be_bytes());
-        }
-        for n in &order {
-            let offset = self.entries[*n as usize].offset;
-            if offset >= 0x8000_0000 {
-                idx.extend_from_slice(&offset.to_be_bytes());
+            if offset >= 1 << 31 {
+                return Err(Error::new(
+                    C::InvalidState,
+                    "offset exceeds supported pack bound",
+                ));
             }
+            idx.extend_from_slice(&(offset as u32).to_be_bytes());
         }
         idx.extend_from_slice(&self.checksum);
         let mut hash = gix_hash::hasher(gix_hash::Kind::Sha1);
@@ -73,6 +59,8 @@ impl Indexer {
             peak_tracked_memory: self.memory.peak,
             range_requests: self.resolution.requests,
             range_bytes: self.resolution.range_bytes,
+            compressed_work_bytes: self.resolution.compressed_work,
+            lookup_probes: self.lookup_probes,
         };
         Ok(Output { idx, summary })
     }

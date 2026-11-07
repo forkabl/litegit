@@ -192,6 +192,8 @@ class PackWindows {
         }
       }
       const size = Math.min(WINDOW_BYTES, this.packBytes - base);
+      if (this.bytes + size > 2 * this.packBytes)
+        throw new PackIngestError("ReadWorkLimit", "S3 range-read budget exceeded", 413);
       const response = await this.s3.request(
         "GET",
         this.packKey,
@@ -413,6 +415,7 @@ export async function indexStoredPack(
   const s3 = new IngestS3(env);
   const indexer = new PackIndexer(
     JSON.stringify({ max_compressed_bytes: MAX_PACK_BYTES }),
+    crypto.getRandomValues(new Uint8Array(16)),
   );
   let output: ReturnType<PackIndexer["finish"]> | undefined;
   const sample = () => {};
@@ -487,6 +490,7 @@ export async function ingestPack(
   const s3 = new IngestS3(env);
   const indexer = new PackIndexer(
     JSON.stringify({ max_compressed_bytes: MAX_PACK_BYTES }),
+    crypto.getRandomValues(new Uint8Array(16)),
   );
   const reader = body?.getReader();
   let sourceError: unknown;
@@ -533,6 +537,7 @@ export async function ingestPack(
     const pass1End = performance.now();
     const windows = new PackWindows(s3, packKey, packBytes);
     await resolveRanges(indexer, windows, packBytes, sample);
+
     output = indexer.finish();
     sample();
     const summary: Summary = JSON.parse(output.summary());

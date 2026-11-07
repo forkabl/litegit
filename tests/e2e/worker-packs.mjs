@@ -77,6 +77,12 @@ export async function packChecks({
       assert.equal(value.idxKey, `${value.packKey.slice(0, -5)}.idx`);
       assert.ok(value.s3Requests > 0 && value.s3Requests <= 8000);
       assert.ok(
+        value.rangeBytes <= 2 * value.packBytes,
+        "pass 2 reads at most twice the pack size",
+      );
+      if (value.packBytes >= 80 * 2 ** 20)
+        assert.ok(value.s3Requests <= 200, "large corpus uses coalesced reads");
+      assert.ok(
         value.peakTrackedMemory > 0 && value.peakTrackedMemory <= 56 * 2 ** 20,
       );
       assert.ok(

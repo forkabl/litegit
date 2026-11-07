@@ -14,6 +14,7 @@ pub struct Limits {
     pub max_metadata_bytes: usize,
     pub max_memory_bytes: usize,
     pub max_resolution_steps: u64,
+    pub max_pass2_read_factor: u64,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -28,12 +29,17 @@ impl Default for Limits {
             max_metadata_bytes: 16 << 20,
             max_memory_bytes: 56 << 20,
             max_resolution_steps: 10_000_000,
+            max_pass2_read_factor: 2,
         }
     }
 }
 impl Limits {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.max_objects >= u32::MAX as usize
+        if self.max_compressed_bytes >= 1 << 31
+            || self.max_expanded_bytes > 8 << 30
+            || self.max_resolution_steps > 50_000_000
+            || !(1..=4).contains(&self.max_pass2_read_factor)
+            || self.max_objects >= u32::MAX as usize
             || self.max_delta_depth > 4096
             || self.max_memory_bytes > 56 << 20
             || self.max_memory_bytes < 2 << 20
@@ -44,7 +50,7 @@ impl Limits {
         {
             return Err(Error::new(
                 C::InvalidLimits,
-                "limits exceed supported memory/count/depth bounds",
+                "limits exceed supported size, work, memory or depth bounds",
             ));
         }
         Ok(())
@@ -92,7 +98,10 @@ impl Memory {
             self.release(bytes);
             return Err(Error::new(C::Allocation, "allocation failed"));
         }
-        self.acquire((v.capacity() - count) * size_of::<T>())?;
+        if let Err(error) = self.acquire((v.capacity() - count) * size_of::<T>()) {
+            self.release(bytes);
+            return Err(error);
+        }
         Ok(v)
     }
     pub fn bytes(&mut self, count: usize) -> Result<Vec<u8>> {

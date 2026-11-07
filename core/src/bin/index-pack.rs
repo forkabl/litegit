@@ -28,7 +28,13 @@ fn run() -> Result<()> {
         .unwrap_or(65536)
         .clamp(1, 262144);
     let mut file = std::fs::File::open(&args[1]).map_err(io_error)?;
-    let mut indexer = Indexer::new(limits)?;
+    let mut seed = [0; 16];
+    std::fs::File::open("/dev/urandom")
+        .map_err(io_error)?
+        .read_exact(&mut seed)
+        .map_err(io_error)?;
+    let mut indexer = Indexer::new(limits, seed)?;
+    let fault = args.get(5).map(String::as_str).unwrap_or("");
     let mut bytes = vec![0; chunk_size];
     loop {
         let n = file.read(&mut bytes).map_err(io_error)?;
@@ -38,11 +44,39 @@ fn run() -> Result<()> {
         indexer.push(&bytes[..n])?;
     }
     indexer.end_input()?;
+    if fault == "no-pending" {
+        indexer.provide(&[])?;
+    }
+    let mut injected = false;
     while let Some(request) = indexer.next_request()? {
         bytes.resize(request.length, 0);
-        file.seek(SeekFrom::Start(request.offset))
+        let shifted = !injected && fault == "shifted";
+        file.seek(SeekFrom::Start(request.offset + u64::from(shifted)))
             .map_err(io_error)?;
-        file.read_exact(&mut bytes).map_err(io_error)?;
+        if shifted {
+            bytes.fill(0);
+            let _ = file.read(&mut bytes).map_err(io_error)?;
+        } else {
+            file.read_exact(&mut bytes).map_err(io_error)?;
+        }
+        if !injected {
+            match fault {
+                "short" => {
+                    bytes.pop();
+                }
+                "long" => bytes.push(0),
+                "header" => {
+                    if bytes.len() > 12 {
+                        bytes[12] ^= 1;
+                    }
+                }
+                "changed" if bytes.len() > 13 => {
+                    bytes[13] ^= 1;
+                }
+                _ => {}
+            }
+            injected = true;
+        }
         indexer.provide(&bytes)?;
     }
     let out = indexer.finish()?;

@@ -167,7 +167,7 @@ impl Indexer {
             .ok_or_else(|| Error::new(C::MetadataLimit, "metadata count overflow"))?;
         // Include future index-sort storage and resolver path/cache metadata before allocating.
         let metadata = count
-            .checked_mul(size_of::<Entry>() + size_of::<u32>())
+            .checked_mul(size_of::<Entry>() + 3 * size_of::<u32>())
             .and_then(|v| {
                 slots
                     .checked_mul(size_of::<u32>())
@@ -248,6 +248,13 @@ impl Indexer {
             resolved: false,
             crc: 0,
             header_crc: crc,
+            first_child: super::NONE,
+            next_sibling: super::NONE,
+            remaining_children: 0,
+            cache_offset: 0,
+            cached: false,
+            queued: false,
+            processed: false,
         });
         self.scan.crc = crc32fast::Hasher::new_with_initial(crc);
         self.scan.object_hash = if kind != 0 {
@@ -311,6 +318,7 @@ impl Indexer {
             return Err(Error::new(C::PackChecksum, "pack trailer SHA-1 mismatch"));
         }
         self.resolution.unresolved = self.entries.iter().filter(|e| !e.resolved).count();
+        self.prepare_resolution()?;
         self.checksum = actual;
         self.input_ended = true;
         Ok(())
