@@ -221,10 +221,13 @@ check that API commits and pushes interoperate, with fsck on every clone.
 Repository tokens and the durable restore fence now live in a separate
 `RepositoryAuth` object. Existing token hashes move lazily on first access, once;
 no reset is needed. Restore never rewinds authorization. A restore needs an
-`Idempotency-Key`; 202 means pending and still fenced, so retry the same key and
-`at`. 200 confirms a new, verified Repository session. Other requests receive
-503 while fenced. See [the recovery contract](docs/contract-stage3.md).
+`Idempotency-Key`. A preparation failure before scheduling releases the fence
+and returns an error (501 when PITR/history is unavailable). 202 means scheduling
+may have happened: retry the same key and `at`, or DELETE the restore endpoint
+with `?operation=<key>` to recover the pre-restore state through a verified
+restart. Authenticated requests receive 503 while fenced; invalid credentials
+remain 401. See [the recovery contract](docs/contract-stage3.md).
 
 JSON inputs have structural budgets before parsing. Commits allow 1,024 changes,
-a 1 MiB message, and 8 MiB decoded file content in total, within the 32 MiB wire
-limit. API responses always use `Cache-Control: no-store`.
+a 1 MiB message, and 8 MiB decoded file content in total, within a 12 MiB wire
+limit. Insignificant whitespace is capped at 64 KiB. API responses always use `Cache-Control: no-store`.

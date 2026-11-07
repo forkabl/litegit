@@ -78,13 +78,25 @@ export type paths = {
          * Restore a repository to an earlier time
          * @description Uses Durable Object point-in-time recovery behind a durable fence in a
          *     separate auth object. Tokens and revocations are never rolled back.
-         *     Requires a new Repository session and verified refs before releasing the
-         *     fence. On failure returns a pending operation and stays fenced. Repeat
-         *     the same key and timestamp to resume; completed requests replay their
-         *     result. A plain local restore is pending with restore_unavailable.
+         *     Preparation only reads bookmarks. If it fails before scheduling, the
+         *     fence is released and an error is returned (501 for unavailable history
+         *     or local PITR). Once scheduling may have occurred, failures stay pending
+         *     and fenced. Retry the same key and timestamp or use DELETE to abort back
+         *     to the captured pre-restore state. Scheduled recovery requires a new,
+         *     verified Repository session before reopening. Unscheduled failed attempts
+         *     may be retried with the same key; an aborted operation needs a new key.
          */
         post: operations["restoreRepository"];
-        delete?: never;
+        /**
+         * Abort a pending restore and recover a verified state
+         * @description Reschedules the captured pre-restore bookmark, restarts, and verifies a
+         *     new session before releasing the fence. Unknown scheduling outcomes are
+         *     never simply unfenced. Legacy operations without a recovery bookmark
+         *     preserve and verify the current state instead. Repeat DELETE to resume
+         *     a pending abort or replay its completed result. An abort never rewinds
+         *     tokens. A previously failed unscheduled operation is already unfenced.
+         */
+        delete: operations["abortRestore"];
         options?: never;
         head?: never;
         patch?: never;
@@ -345,16 +357,65 @@ export type components = {
             remote_url: string;
         };
         RepositoryId: string;
+        RestoreAborted: {
+            /** @enum {string} */
+            action: "abort";
+            /**
+             * Format: date-time
+             * @description The original restore target that was aborted.
+             */
+            at: string;
+            /** @description The recovery bookmark used by the abort. */
+            bookmark?: string;
+            operation_id: string;
+            /** @enum {string} */
+            phase: "aborted";
+            previous_session?: string;
+            refs?: components["schemas"]["Ref"][];
+            /** @description False only when an abort of a legacy unknown operation preserves a known absent repository. */
+            repository_exists?: boolean;
+            /** @enum {string} */
+            scheduled: "no" | "yes";
+            session?: string;
+            /** @enum {string} */
+            status: "aborted";
+            undo_bookmark?: string;
+        };
+        RestoreFailed: {
+            /** @enum {string} */
+            action?: "restore";
+            /** Format: date-time */
+            at: string;
+            /** @enum {string} */
+            error: "restore_unavailable" | "restore_failed";
+            operation_id: string;
+            /** @enum {string} */
+            phase: "failed";
+            /** @enum {string} */
+            scheduled: "no";
+            /** @description The unchanged session whose fence was released. */
+            session?: string;
+            /** @enum {string} */
+            status: "failed";
+        };
         RestorePending: {
+            /** @enum {string} */
+            action?: "restore" | "abort";
             /** Format: date-time */
             at: string;
             bookmark?: string;
             /** @enum {string} */
-            error?: "restore_unavailable" | "restart_unconfirmed" | "verification_failed" | "restore_failed";
+            error?: "restore_unavailable" | "schedule_unconfirmed" | "restart_unconfirmed" | "verification_failed" | "restore_failed";
             operation_id: string;
             /** @enum {string} */
-            phase: "fencing" | "preparing" | "restarting" | "verifying" | "releasing";
+            phase: "fencing" | "preparing" | "scheduling" | "restarting" | "verifying" | "releasing";
             previous_session?: string;
+            repository_exists?: boolean;
+            /**
+             * @description Knowledge of whether the latest attempt armed a bookmark.
+             * @enum {string}
+             */
+            scheduled?: "no" | "unknown" | "yes";
             session?: string;
             /** @enum {string} */
             status: "pending";
@@ -368,6 +429,8 @@ export type components = {
             at: string;
         };
         RestoreResult: {
+            /** @enum {string} */
+            action?: "restore" | "abort";
             /** Format: date-time */
             at: string;
             bookmark: string;
@@ -377,6 +440,12 @@ export type components = {
             /** @description Repository session that prepared the restore. */
             previous_session: string;
             refs: components["schemas"]["Ref"][];
+            repository_exists?: boolean;
+            /**
+             * @description Knowledge of whether the latest attempt armed a bookmark.
+             * @enum {string}
+             */
+            scheduled?: "no" | "unknown" | "yes";
             /** @description Verified new Repository session. */
             session: string;
             /** @enum {string} */
@@ -442,7 +511,7 @@ export type components = {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description A restore is pending. All repository access is fenced; the admin may retry or inspect the restore endpoint. */
+        /** @description A restore is pending. Authenticated repository access is fenced; the admin may retry, inspect, or abort through the restore endpoint. */
         RestoreInProgress: {
             headers: {
                 [name: string]: unknown;
@@ -494,6 +563,8 @@ export type SchemaRefPrefixes = components['schemas']['RefPrefixes'];
 export type SchemaRefs = components['schemas']['Refs'];
 export type SchemaRepository = components['schemas']['Repository'];
 export type SchemaRepositoryId = components['schemas']['RepositoryId'];
+export type SchemaRestoreAborted = components['schemas']['RestoreAborted'];
+export type SchemaRestoreFailed = components['schemas']['RestoreFailed'];
 export type SchemaRestorePending = components['schemas']['RestorePending'];
 export type SchemaRestoreRequest = components['schemas']['RestoreRequest'];
 export type SchemaRestoreResult = components['schemas']['RestoreResult'];
@@ -646,13 +717,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Completed restore. */
+            /** @description Completed, aborted, or unscheduled failed operation. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["RestoreResult"];
+                    "application/json": components["schemas"]["RestoreResult"] | components["schemas"]["RestoreAborted"] | components["schemas"]["RestoreFailed"];
                 };
             };
             /** @description Restore pending; the repository remains fenced. */
@@ -694,7 +765,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["RestoreResult"];
+                    "application/json": components["schemas"]["RestoreResult"] | components["schemas"]["RestoreAborted"];
                 };
             };
             /** @description Restore pending; retry with the same key and timestamp. */
@@ -710,6 +781,15 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            /** @description This operation was aborted; use a new key for another restore. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             413: components["responses"]["JsonTooLarge"];
             /** @description The restore key was already used with a different timestamp. */
             422: {
@@ -718,6 +798,71 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["IdempotencyKeyReusedError"];
+                };
+            };
+            /** @description Nothing was scheduled because PITR or history is unavailable. The repository is unfenced. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreFailed"];
+                };
+            };
+            /** @description Preparation failed before scheduling. The repository is unfenced. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreFailed"];
+                };
+            };
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    abortRestore: {
+        parameters: {
+            query: {
+                operation: components["schemas"]["IdempotencyKey"];
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Abort completed and the repository is unfenced. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreAborted"];
+                };
+            };
+            /** @description Abort pending; the fence remains until recovery is verified. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestorePending"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description The operation is no longer pending and needs no abort. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
                 };
             };
             503: components["responses"]["RestoreInProgress"];
@@ -786,7 +931,7 @@ export interface operations {
                     "application/json": components["schemas"]["ConflictError"];
                 };
             };
-            /** @description The JSON body exceeds 32 MiB, a structural budget is exceeded, or decoded content exceeds 8 MiB in total. */
+            /** @description The JSON body exceeds 12 MiB, a structural budget is exceeded, or decoded content exceeds 8 MiB in total. */
             413: {
                 headers: {
                     [name: string]: unknown;

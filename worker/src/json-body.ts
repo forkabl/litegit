@@ -1,5 +1,7 @@
 /** JSON budgets apply before JSON.parse can allocate an attacker-sized graph. */
 export const MAX_CHANGES = 1024;
+export const MAX_COMMIT_BODY_BYTES = 12 * 1024 * 1024;
+export const MAX_JSON_WHITESPACE = 64 * 1024;
 export const MAX_DECODED_BYTES = 8 * 1024 * 1024;
 const MAX_BASE64_CHARS = 4 * Math.ceil(MAX_DECODED_BYTES / 3);
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -41,6 +43,7 @@ export const COMMIT_JSON: JsonPolicy = {
 export async function readJsonBytes(
   request: Request,
   maximum: number,
+  drainMaximum = maximum * 2,
 ): Promise<Uint8Array> {
   const reader = request.body?.getReader();
   let buffer = new Uint8Array(Math.min(65536, maximum));
@@ -52,7 +55,7 @@ export async function readJsonBytes(
         if (next.done) break;
         if (size + next.value.length > maximum) {
           let discarded = size + next.value.length;
-          while (discarded <= maximum * 2) {
+          while (discarded <= drainMaximum) {
             const extra = await reader.read();
             if (extra.done) break;
             discarded += extra.value.length;
@@ -89,9 +92,13 @@ export function jsonText(bytes: Uint8Array, policy: JsonPolicy): string {
   let at = 0,
     nodes = 0,
     strings = 0,
-    base64 = 0;
+    base64 = 0,
+    whitespaceBytes = 0;
   const whitespace = () => {
-    while ([9, 10, 13, 32].includes(bytes[at] ?? -1)) at++;
+    while ([9, 10, 13, 32].includes(bytes[at] ?? -1)) {
+      if (++whitespaceBytes > MAX_JSON_WHITESPACE) throw limit();
+      at++;
+    }
   };
   const expect = (c: number) => {
     if (bytes[at++] !== c) throw invalid();

@@ -167,14 +167,35 @@ export async function repositoryApi(
       }
     }
     if (rest[1] === "restore") {
+      if (request.method === "DELETE") {
+        const key = new URL(request.url).searchParams.get("operation") ?? "";
+        if (!IDEMPOTENCY_KEY.test(key)) return badRestoreKey();
+        const result = await auth.abortRestore(key);
+        if (result === "not_found")
+          return notFound("Restore operation not found");
+        if (result === "not_pending")
+          return jsonError(
+            409,
+            "restore_not_pending",
+            "The restore is no longer pending",
+          );
+        if (result === "busy")
+          return jsonError(
+            503,
+            "restore_in_progress",
+            "The restore is currently progressing; retry abort",
+          );
+        return restoreResponse(result);
+      }
       if (request.method === "GET") {
         const key = new URL(request.url).searchParams.get("operation") ?? "";
         const op = await auth.restoreStatus(key);
         return op
-          ? restoreResponse(op)
+          ? restoreResponse(op, true)
           : notFound("Restore operation not found");
       }
-      if (request.method !== "POST") return methodNotAllowed("POST, GET");
+      if (request.method !== "POST")
+        return methodNotAllowed("POST, GET, DELETE");
       return restore(request, env, id);
     }
     if (request.method !== "POST") return methodNotAllowed("POST");
@@ -262,22 +283,44 @@ async function createToken(
     : notFound("Repository not found");
 }
 
-function restoreResponse(op: RestoreOperation): Response {
-  const complete = op.phase === "complete";
+function badRestoreKey() {
+  return jsonError(
+    400,
+    "invalid_idempotency_key",
+    "A valid operation key is required",
+  );
+}
+function restoreResponse(op: RestoreOperation, inspection = false): Response {
+  const terminal = ["complete", "failed", "aborted"].includes(op.phase);
+  const status = terminal ? op.phase : "pending";
+  const http =
+    op.phase === "failed" && !inspection
+      ? op.error === "restore_unavailable"
+        ? 501
+        : 502
+      : terminal
+        ? 200
+        : 202;
   return Response.json(
     {
-      status: complete ? "complete" : "pending",
+      status,
       operation_id: op.operation_id,
       at: new Date(op.at).toISOString(),
       phase: op.phase,
+      action: op.action ?? "restore",
+      scheduled: op.scheduled ?? "unknown",
       ...(op.error ? { error: op.error } : {}),
       ...(op.bookmark ? { bookmark: op.bookmark } : {}),
       ...(op.undo_bookmark ? { undo_bookmark: op.undo_bookmark } : {}),
       ...(op.before_session ? { previous_session: op.before_session } : {}),
       ...(op.session ? { session: op.session } : {}),
-      ...(complete ? { tokens_removed: 0, refs: op.refs ?? [] } : {}),
+      ...(op.refs ? { refs: op.refs } : {}),
+      ...(op.repository_exists === undefined
+        ? {}
+        : { repository_exists: op.repository_exists }),
+      ...(op.phase === "complete" ? { tokens_removed: 0 } : {}),
     },
-    { status: complete ? 200 : 202 },
+    { status: http },
   );
 }
 async function restore(request: Request, env: Env, id: string) {
@@ -304,6 +347,12 @@ async function restore(request: Request, env: Env, id: string) {
   )
     return notFound("Repository not found");
   const result = await auth.restore(key, at);
+  if (result === "aborted")
+    return jsonError(
+      409,
+      "restore_aborted",
+      "This operation was aborted; use a new key for another restore",
+    );
   if (result === "invalid_time")
     return jsonError(400, "invalid_time", "at must be within the last 30 days");
   if (result === "key_reused")

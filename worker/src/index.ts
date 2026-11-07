@@ -6,7 +6,7 @@ import { executeCompaction } from "./compaction";
 import { devHooksEnabled } from "./dev";
 import { jsonError, methodNotAllowed } from "./errors";
 import { gitRoute } from "./git/service";
-import { JsonBodyError } from "./json-body";
+import { JsonBodyError, jsonBody } from "./json-body";
 import { diagnosticPack } from "./pack-ingest";
 import {
   authFor,
@@ -84,7 +84,24 @@ const handler = {
       const repo = env.REPOSITORIES.getByName(security[1]);
       if (security[2] === "checkpoint") {
         if (request.method !== "POST") return methodNotAllowed("POST");
-        return Response.json(await authFor(env, security[1]).devCheckpoint());
+        const input = await jsonBody(request, {
+          fields: ["scenario"],
+          allowEmpty: true,
+        });
+        const scenario = input.scenario ?? "valid";
+        if (
+          scenario !== "valid" &&
+          scenario !== "absent" &&
+          scenario !== "invalid-ref"
+        )
+          return jsonError(
+            400,
+            "invalid_request",
+            "Invalid checkpoint scenario",
+          );
+        return Response.json(
+          await authFor(env, security[1]).devCheckpoint(scenario),
+        );
       }
       if (request.method !== "GET") return methodNotAllowed("GET");
       return Response.json(await repo.securityState());

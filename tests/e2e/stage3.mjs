@@ -586,7 +586,7 @@ export function stage3({
     await s3check(
       target === "remote"
         ? "Stage3: restore returns refs to an earlier time"
-        : "Stage3: unavailable local restore remains pending and fenced",
+        : "Stage3: unavailable local restore releases its fence",
       async () => {
         if (target !== "remote") {
           const isolated = `e2e-${runId}-restore-unavailable`;
@@ -610,17 +610,16 @@ export function stage3({
                 at: new Date(Date.now() - 1000).toISOString(),
               }),
             }),
-            202,
-            "local restore remains pending",
+            501,
+            "local restore fails without scheduling",
           );
-          assert.equal(body.status, "pending");
+          assert.equal(body.status, "failed");
           assert.equal(body.error, "restore_unavailable");
-          const blocked = await expectStatus(
+          await expectStatus(
             await request(`/api/v1/repos/${isolated}`),
-            503,
-            "failed restore stays fenced",
+            200,
+            "unscheduled restore released its fence",
           );
-          assert.equal(blocked.error, "restore_in_progress");
           return;
         }
         const earlier = await remoteRefs();

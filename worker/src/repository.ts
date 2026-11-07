@@ -86,6 +86,8 @@ const DEV_FAULTS = new Set([
   "compact_pause_before_swap",
   "compact_release",
   "restore_restart_failure",
+  "restore_history_unavailable",
+  "restore_schedule_failure",
   "api_pause_after_preflight",
   "api_release",
   "api_mark_before_body",
@@ -94,7 +96,7 @@ const DEV_FAULTS = new Set([
 ]);
 
 export type RestorePreparation =
-  | { ok: true; bookmark: string; undoBookmark: string; session: string }
+  | { ok: true; bookmark: string; recoveryBookmark: string; session: string }
   | { ok: false };
 export type RebuildResult =
   | { ok: true; packs: number; objects: number; refs: number }
@@ -189,7 +191,28 @@ export class Repository extends DurableObject<Env> {
       const state = await auth.state();
       this.generation = state.generation;
       this.restoreFence = state.operation?.operation_id ?? null;
-      if (state.operation?.test && state.operation.phase === "restarting") {
+      const planRow = ctx.storage.sql
+        .exec<{ value: string }>(
+          "SELECT value FROM kv WHERE key='test:scheduled_restore'",
+        )
+        .toArray()[0];
+      const plan = planRow
+        ? (JSON.parse(planRow.value) as { id: string; bookmark: string })
+        : null;
+      if (plan && state.operation?.operation_id === plan.id) {
+        this.requireDev();
+        const snapshot = await auth.restoreTestImage(plan.id, plan.bookmark);
+        if (!snapshot) throw new Error("Restore checkpoint missing");
+        this.applyTestSnapshot(snapshot);
+        ctx.storage.sql.exec(
+          "DELETE FROM kv WHERE key='test:scheduled_restore'",
+        );
+      } else if (
+        state.operation?.test &&
+        state.operation.scheduled === undefined &&
+        state.operation.phase === "restarting"
+      ) {
+        // Compatibility with a local checkpoint prepared by the previous POC.
         this.requireDev();
         const snapshot = await auth.testSnapshot(state.operation.at);
         if (!snapshot) throw new Error("Restore checkpoint missing");
@@ -1248,29 +1271,73 @@ export class Repository extends DurableObject<Env> {
       generation: this.generation,
     };
   }
-  async prepareRestore(
+  /** Read-only preparation. A negative result proves no bookmark was armed. */
+  async readRestoreBookmarks(
     id: string,
     at: number,
     test = false,
   ): Promise<RestorePreparation> {
     if (this.restoreFence !== id) throw new Error("Restore fence required");
     try {
+      if (
+        devHooksEnabled(this.env) &&
+        (await this.takeFault("restore_history_unavailable"))
+      )
+        return { ok: false };
       if (test) {
         this.requireDev();
         return {
           ok: true,
           bookmark: `dev:${at}`,
-          undoBookmark: `dev:undo:${at}`,
+          recoveryBookmark: `dev:recovery:${id}`,
           session: this.session,
         };
       }
       const bookmark = await this.ctx.storage.getBookmarkForTime(at);
-      const undoBookmark =
-        await this.ctx.storage.onNextSessionRestoreBookmark(bookmark);
-      return { ok: true, bookmark, undoBookmark, session: this.session };
+      const recoveryBookmark = await this.ctx.storage.getCurrentBookmark();
+      return { ok: true, bookmark, recoveryBookmark, session: this.session };
     } catch {
       return { ok: false };
     }
+  }
+  async currentRestoreBookmark(id: string) {
+    if (this.restoreFence !== id) throw new Error("Restore fence required");
+    return {
+      bookmark: await this.ctx.storage.getCurrentBookmark(),
+      exists: this.exists(),
+    };
+  }
+  /** The coordinator records 'unknown' durably before invoking this RPC. */
+  async scheduleRestore(
+    id: string,
+    generation: number,
+    session: string,
+    bookmark: string,
+    test = false,
+  ) {
+    if (
+      this.restoreFence !== id ||
+      this.generation !== generation ||
+      this.session !== session
+    )
+      throw new Error("Restore session changed");
+    let undoBookmark: string;
+    if (test) {
+      this.requireDev();
+      this.ctx.storage.sql.exec(
+        "INSERT INTO kv(key,value) VALUES('test:scheduled_restore',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        JSON.stringify({ id, bookmark }),
+      );
+      undoBookmark = `dev:recovery:${id}`;
+    } else
+      undoBookmark =
+        await this.ctx.storage.onNextSessionRestoreBookmark(bookmark);
+    if (
+      devHooksEnabled(this.env) &&
+      (await this.takeFault("restore_schedule_failure"))
+    )
+      throw new Error("Injected lost scheduling response");
+    return { undoBookmark, session: this.session };
   }
   async restartForRestore(id: string, session: string) {
     if (this.restoreFence !== id || this.session !== session)
@@ -1282,16 +1349,23 @@ export class Repository extends DurableObject<Env> {
       throw new Error("Injected restart failure");
     this.ctx.abort("restore");
   }
-  async verifyRestore(id: string, before: string, generation: number) {
+  async verifyRestore(
+    id: string,
+    before: string,
+    generation: number,
+    allowAbsent = false,
+  ) {
     if (
       this.restoreFence !== id ||
       this.session === before ||
-      this.generation !== generation ||
-      !this.exists()
+      this.generation !== generation
     )
       return { ok: false as const };
     const refs = this.readRefs();
-    if (!refs) return { ok: false as const };
+    if (!refs)
+      return allowAbsent
+        ? { ok: true as const, session: this.session, refs: [], exists: false }
+        : { ok: false as const };
     for (const ref of refs.refs) {
       const object = this.object(ref.oid);
       if (
@@ -1305,6 +1379,7 @@ export class Repository extends DurableObject<Env> {
       ok: true as const,
       session: this.session,
       refs: refs.refs.map(({ name, oid }) => ({ name, oid })),
+      exists: true,
     };
   }
   async clearRestoreFence(id: string, session: string, generation: number) {
@@ -1343,9 +1418,12 @@ export class Repository extends DurableObject<Env> {
       this.barriers.delete(kind);
     }
   }
-  async restoreTestSnapshot(): Promise<RestoreSnapshot> {
+  async restoreTestSnapshot(restoreId?: string): Promise<RestoreSnapshot> {
     this.requireDev();
-    this.assertOpen();
+    if (restoreId !== undefined) {
+      if (this.restoreFence !== restoreId)
+        throw new Error("Restore fence required");
+    } else this.assertOpen();
     const snapshot: RestoreSnapshot = {};
     let count = 0;
     for (const table of RESTORE_TEST_TABLES) {

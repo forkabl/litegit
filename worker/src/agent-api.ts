@@ -15,6 +15,7 @@ import { OID, type PackMeta, validRefName, ZERO_OID } from "./git/types";
 import {
   COMMIT_JSON,
   jsonText,
+  MAX_COMMIT_BODY_BYTES,
   MAX_DECODED_BYTES,
   readJsonBytes,
 } from "./json-body";
@@ -24,7 +25,6 @@ import { isRestoreInProgress, RestoreInProgress } from "./restore-state";
 
 type Repo = DurableObjectStub<import("./repository").Repository>;
 
-const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const MAX_PATH_BYTES = 4096;
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -386,7 +386,8 @@ export async function postCommit(
     await repo.markBodyStarted();
   let body: Uint8Array | undefined = await readJsonBytes(
     request,
-    MAX_BODY_BYTES,
+    MAX_COMMIT_BODY_BYTES,
+    64 * 1024 * 1024, // Discard without retaining oversized request bodies.
   );
   // A restore aborts the old RPC session, so reacquire the stub after reading
   // a potentially slow body and reject its captured generation before work.

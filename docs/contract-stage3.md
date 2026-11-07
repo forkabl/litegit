@@ -5,7 +5,7 @@
   -> 201 {"id", "token" (returned once), "access", "ref_prefixes", "expires_at", "created_at"}
 - GET /api/v1/repos/{id}/tokens -> 200 {"tokens": [{id, access, ref_prefixes, expires_at, created_at}]} (never secrets)
 - DELETE /api/v1/repos/{id}/tokens/{token_id} -> 204; revocation is immediate for every later request.
-- Tokens are high-entropy random secrets with a recognizable prefix (lgt_), stored only as SHA-256 hashes in the repository's Durable Object; compare in constant time.
+- Tokens are high-entropy random secrets with a recognizable prefix (lgt_), stored only as SHA-256 hashes in the repository's separate auth Durable Object; compare in constant time.
 - Accepted as Bearer (API) or Basic password (Git). A token only works for its own repository (404 or 401 for others, without revealing existence).
 - read: info/refs + upload-pack, GET refs/files/operations. write: everything read can, plus receive-pack and POST commits. ref_prefixes (write only) restrict which refs may be created, updated, or deleted; violations get per-ref "ng <ref> permission denied" in report-status, or 403 {"error":"ref_forbidden"} from the API; nothing in the same push is applied (atomic).
 - Expired tokens -> 401. Admin token keeps full access to every repo.
@@ -27,19 +27,31 @@
 - Restore 200 includes `status: "complete"`, `operation_id`, `phase: "complete"`,
   `at`, `bookmark`, `undo_bookmark`, `previous_session`, `session`,
   `tokens_removed: 0`, and `refs`. Session IDs must differ.
-- Restore 202 includes `status: "pending"`, `operation_id`, `at`, `phase`, and
-  an optional stable `error`: `restore_unavailable`, `restart_unconfirmed`,
-  `verification_failed`, or `restore_failed`. The fence stays closed on failure.
-  A normal local restore uses this response instead of 501.
-- GET `/repos/{id}/admin/restore?operation=<Idempotency-Key>` returns that 200/202
-  operation, or 404. Admin only; available while fenced, as is restore POST.
-- During restore all other repository routes return JSON 503
-  `restore_in_progress`. Write transactions also reject the old generation
-  after the fence clears. Compaction and rebuild cannot publish through a fence.
+- Restore 202 includes `status: "pending"`, `operation_id`, `at`, `phase`,
+  `action`, `scheduled` (`no`, `unknown`, or `yes`), and an optional stable error:
+  `restore_unavailable`, `schedule_unconfirmed`, `restart_unconfirmed`,
+  `verification_failed`, or `restore_failed`. Unknown/scheduled failures stay fenced.
+- A preparation failure proven not to have scheduled anything releases the fence
+  and returns 501 `restore_unavailable` (including local PITR or history not ready)
+  or 502 `restore_failed`, with `status: "failed"` and `scheduled: "no"`.
+  The same key may retry the failed attempt; another key is also allowed.
+- GET `/repos/{id}/admin/restore?operation=<Idempotency-Key>` returns the operation:
+  200 for complete/failed/aborted, 202 for pending, 404 for unknown. Admin only.
+- DELETE that URL aborts a pending operation by scheduling its pre-restore
+  recovery bookmark, restarting, and verifying before clearing the fence. It
+  returns 200 `status: "aborted"` or 202 pending. Completed aborts replay;
+  POST of an aborted key is 409 `restore_aborted`. DELETE on an already failed
+  or complete operation is 409 `restore_not_pending`. Legacy unknown operations
+  lacking a saved recovery point preserve and verify current state instead.
+- During restore authenticated access to other repository routes returns JSON
+  503 `restore_in_progress`. Missing/malformed/invalid/revoked/expired credentials
+  remain 401, so the fence does not reveal repository existence. Malformed
+  credentials do not touch either DO. Writes reject old generations after release.
 - Restore/rebuild errors never return raw backend messages. Rebuild errors are
   409 `rebuild_conflict`, 500 `rebuild_verification_failed`, or 502
   `rebuild_storage_failed`.
 - API responses have `Cache-Control: no-store`. JSON inputs are structurally
   bounded before parsing: depth 8, 16,384 nodes, bounded strings, no duplicate
-  keys, and no unknown top-level fields. Budget violations return 413
+  keys, no unknown top-level fields, and at most 64 KiB of insignificant whitespace.
+  Commit JSON has a 12 MiB wire limit with 8 MiB decoded content. Budget violations return 413
   `json_limit_exceeded` (or `payload_too_large` for the byte limit).

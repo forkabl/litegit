@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { readdir } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
+import { join } from "node:path";
 import { createApiFetch } from "./api.mjs";
 import { responseJson } from "./stage3.mjs";
 
@@ -8,6 +10,7 @@ export async function securityChecks({
   adminToken,
   signal,
   runId,
+  scratch,
   check,
   request,
   redact,
@@ -64,12 +67,12 @@ export async function securityChecks({
     waitFor(`Security barrier ${name}`, async () =>
       (await state()).barriers.includes(name),
     );
-  async function token() {
+  async function token(extra = {}) {
     const created = await json(
       await request(`${path}/tokens`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: '{"access":"write"}',
+        body: JSON.stringify({ access: "write", ...extra }),
       }),
       201,
       "create token",
@@ -95,10 +98,63 @@ export async function securityChecks({
     ready = true;
   }
   await check(
+    "Security: malformed credentials never create Durable Objects",
+    async ({ skip }) => {
+      if (target !== "local")
+        skip("Local storage inspection requires the local target");
+      const databases = async () =>
+        (await readdir(join(scratch, "state"), { recursive: true }))
+          .filter(
+            (name) =>
+              name.includes("litegit-dev-Repository") &&
+              name.endsWith(".sqlite"),
+          )
+          .sort();
+      const before = await databases();
+      for (const [i, credential] of [
+        null,
+        "wrong-token",
+        "lgt_bad",
+        `lgt_${"a".repeat(16)}_short`,
+      ].entries()) {
+        const unknown = `e2e-${runId}-unknown-${i}`;
+        await json(
+          await request(`/api/v1/repos/${unknown}`, {}, credential),
+          401,
+          "malformed API credential",
+        );
+        const auth =
+          credential === null
+            ? {}
+            : {
+                Authorization: `Basic ${Buffer.from(`user:${credential}`).toString("base64")}`,
+              };
+        await json(
+          await request(
+            `/${unknown}.git/info/refs?service=git-upload-pack`,
+            { headers: auth },
+            null,
+          ),
+          401,
+          "malformed Git credential",
+        );
+      }
+      assert.deepEqual(
+        await databases(),
+        before,
+        "Malformed credentials created DO storage",
+      );
+    },
+  );
+  await check(
     "Security: hostile JSON is rejected before allocation",
     async () => {
       await setup();
       const cases = [
+        [
+          "whitespace",
+          `${" ".repeat(65537)}${JSON.stringify(commitBody(null))}`,
+        ],
         ["change count", `{"changes":[${"{},".repeat(200_000).slice(0, -1)}]}`],
         ["nesting", `{"changes":${"[".repeat(100)}0${"]".repeat(100)}}`],
         [
@@ -130,7 +186,7 @@ export async function securityChecks({
         );
         assert.equal(result.error, "json_limit_exceeded", label);
       }
-      const dense = `{"unexpected":[${"{},".repeat(5_000_000).slice(0, -1)}]}`;
+      const dense = `{"unexpected":[${"{},".repeat(4_000_000).slice(0, -1)}]}`;
       assert.equal(
         (
           await json(
@@ -149,11 +205,57 @@ export async function securityChecks({
         ).error,
         "invalid_request",
       );
+      const oversized = await json(
+        await request(
+          `${path}/commits`,
+          {
+            method: "POST",
+            headers: headers(`security:${runId}:wire-limit`),
+            body: " ".repeat(12 * 1024 * 1024 + 1),
+          },
+          writer,
+        ),
+        413,
+        "12 MiB wire limit",
+      );
+      assert.equal(oversized.error, "payload_too_large");
+      const literal = commitBody(null);
+      literal.message = " ".repeat(65537);
+      await json(
+        await post(literal),
+        409,
+        "whitespace inside strings is content",
+      );
+      const compact = JSON.stringify(commitBody(null));
+      await json(
+        await request(
+          `${path}/commits`,
+          {
+            method: "POST",
+            headers: headers(`security:${runId}:white-boundary`),
+            body: `${" ".repeat(65536)}${compact}`,
+          },
+          writer,
+        ),
+        409,
+        "64 KiB whitespace boundary",
+      );
+      const large = commitBody(
+        null,
+        "concurrent.bin",
+        Buffer.alloc(7 * 1024 * 1024),
+      );
+      for (const response of await Promise.all([post(large), post(large)]))
+        await json(
+          response,
+          409,
+          "concurrent near-limit JSON remains available",
+        );
       const combined = commitBody(head);
       combined.changes = [0, 1].map((i) => ({
         op: "put",
         path: `large-${i}`,
-        content_base64: Buffer.alloc(5 * 1024 * 1024).toString("base64"),
+        content_base64: Buffer.alloc(4 * 1024 * 1024 + 1024).toString("base64"),
       }));
       assert.equal(
         (await json(await post(combined), 413, "decoded aggregate budget"))
@@ -260,6 +362,9 @@ export async function securityChecks({
         skip("Local PITR simulation; Stage3 exercises real remote recovery");
       await setup();
       const revoked = await token();
+      const expired = await token({
+        expires_at: new Date(Date.now() - 1000).toISOString(),
+      });
       const checkpoint = await json(
         await request(`/_diag/repos/${id}/security/checkpoint`, {
           method: "POST",
@@ -370,7 +475,6 @@ export async function securityChecks({
           [`${path}/tokens/${fresh.id}`, "DELETE", undefined],
           [`${path}/admin/rebuild-objects`, "POST", undefined],
           [`${path}/admin/compact`, "POST", undefined],
-          [`${path}/refs`, "GET", null],
           [`/_diag/repos/${id}/security`, "GET", undefined],
         ])
           assert.equal(
@@ -383,6 +487,35 @@ export async function securityChecks({
             ).error,
             "restore_in_progress",
           );
+        for (const credential of [
+          null,
+          "wrong-token",
+          "lgt_bad",
+          revoked.token,
+          expired.token,
+          writer.slice(0, -1) + (writer.endsWith("A") ? "B" : "A"),
+        ]) {
+          await json(
+            await request(`${path}/refs`, {}, credential),
+            401,
+            "restore state is not revealed to invalid credentials",
+          );
+          const authorization =
+            credential === null
+              ? {}
+              : {
+                  Authorization: `Basic ${Buffer.from(`user:${credential}`).toString("base64")}`,
+                };
+          await json(
+            await request(
+              `/${id}.git/info/refs?service=git-upload-pack`,
+              { headers: authorization },
+              null,
+            ),
+            401,
+            "Git restore state is not revealed",
+          );
+        }
         await json(
           await request(
             `/${id}.git/info/refs?service=git-upload-pack`,
@@ -505,6 +638,299 @@ export async function securityChecks({
         200,
         "fence released after verification",
       );
+    },
+  );
+  await check(
+    "Security: unavailable restore releases its fence immediately",
+    async ({ skip }) => {
+      if (target !== "local") skip("Real remote PITR may be available");
+      const isolated = `e2e-${runId}-unavailable`;
+      const api = `/api/v1/repos/${isolated}`;
+      await json(
+        await request("/api/v1/repos", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: isolated }),
+        }),
+        201,
+        "create unavailable fixture",
+      );
+      const at = new Date(Date.now() - 1000).toISOString();
+      for (const key of [
+        `unscheduled:${runId}`,
+        `unscheduled:${runId}`,
+        `another:${runId}`,
+      ]) {
+        const error = await json(
+          await request(`${api}/admin/restore`, {
+            method: "POST",
+            headers: headers(key),
+            body: JSON.stringify({ at }),
+          }),
+          501,
+          "nothing scheduled",
+        );
+        assert.equal(error.error, "restore_unavailable");
+        assert.equal(error.status, "failed");
+        await json(
+          await request(api),
+          200,
+          "repository is immediately available",
+        );
+      }
+    },
+  );
+  await check(
+    "Security: history-not-ready failure releases and can retry",
+    async ({ skip }) => {
+      if (target !== "local") skip("Needs a dev checkpoint");
+      await setup();
+      const checkpoint = await json(
+        await request(`/_diag/repos/${id}/security/checkpoint`, {
+          method: "POST",
+        }),
+        200,
+        "history checkpoint",
+      );
+      const key = `history:${runId}`;
+      const restore = () =>
+        request(`${path}/admin/restore`, {
+          method: "POST",
+          headers: headers(key),
+          body: JSON.stringify({ at: checkpoint.at }),
+        });
+      await arm("restore_history_unavailable");
+      const failed = await json(
+        await restore(),
+        501,
+        "history not yet available",
+      );
+      assert.equal(failed.status, "failed");
+      assert.equal(failed.scheduled, "no");
+      const { Litegit } = await import("../../sdks/typescript/dist/index.js");
+      const client = new Litegit({
+        baseUrl: baseUrl(),
+        token: adminToken,
+        fetch: createApiFetch(signal),
+      });
+      const inspected = await client.restoreStatus(id, key);
+      assert.equal(inspected.status, "failed");
+      assert.equal(inspected.error, "restore_unavailable");
+      await json(
+        await request(`${path}/refs`, {}, writer),
+        200,
+        "history error released the fence",
+      );
+      const retried = await json(
+        await restore(),
+        200,
+        "same-key retry when history is ready",
+      );
+      assert.equal(retried.status, "complete");
+    },
+  );
+  await check(
+    "Security: failed verification and absent targets can be aborted",
+    async ({ skip }) => {
+      if (target !== "local") skip("Needs dev checkpoint fault images");
+      await setup();
+      for (const scenario of ["absent", "invalid-ref"]) {
+        const before = await json(
+          await request(`${path}/refs`, {}, writer),
+          200,
+          "refs before failure",
+        );
+        if (scenario === "invalid-ref") await arm("restore_restart_failure");
+        const checkpoint = await json(
+          await request(`/_diag/repos/${id}/security/checkpoint`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ scenario }),
+          }),
+          200,
+          "fault image",
+        );
+        const key = `abort:${runId}:${scenario}`;
+        const restore = () =>
+          request(`${path}/admin/restore`, {
+            method: "POST",
+            headers: headers(key),
+            body: JSON.stringify({ at: checkpoint.at }),
+          });
+        let failed = await json(
+          await restore(),
+          202,
+          "bad restored state remains fenced",
+        );
+        if (failed.error === "restart_unconfirmed")
+          failed = await json(
+            await restore(),
+            202,
+            "retry reaches the failing verification",
+          );
+        assert.equal(failed.error, "verification_failed");
+        assert.equal(failed.scheduled, "yes");
+        await json(
+          await request(`${path}/refs`, {}, writer),
+          503,
+          "failed verification is not unfenced",
+        );
+        const abort = () =>
+          request(
+            `${path}/admin/restore?operation=${encodeURIComponent(key)}`,
+            { method: "DELETE" },
+          );
+        let response = await abort();
+        if (scenario === "invalid-ref") {
+          const pendingAbort = await json(
+            response,
+            202,
+            "failed abort restart remains fenced",
+          );
+          assert.equal(pendingAbort.action, "abort");
+          assert.equal(pendingAbort.error, "restart_unconfirmed");
+          await json(
+            await request(`${path}/refs`, {}, writer),
+            503,
+            "pending abort never releases early",
+          );
+          response = await abort();
+        }
+        const aborted = await json(
+          response,
+          200,
+          "abort restores known pre-restore state",
+        );
+        assert.equal(aborted.status, "aborted");
+        assert.equal(aborted.action, "abort");
+        assert.notEqual(aborted.session, aborted.previous_session);
+        assert.equal(aborted.repository_exists, true);
+        assert.deepEqual(
+          await json(
+            await request(`${path}/refs`, {}, writer),
+            200,
+            "serves after abort",
+          ),
+          before,
+        );
+        assert.deepEqual(
+          await json(await abort(), 200, "idempotent abort"),
+          aborted,
+        );
+        const { Litegit } = await import("../../sdks/typescript/dist/index.js");
+        const client = new Litegit({
+          baseUrl: baseUrl(),
+          token: adminToken,
+          fetch: createApiFetch(signal),
+        });
+        assert.deepEqual(await client.abortRestore(id, key), aborted);
+        assert.equal(
+          (
+            await json(
+              await restore(),
+              409,
+              "old restore cannot undo its abort",
+            )
+          ).error,
+          "restore_aborted",
+        );
+      }
+      const checkpoint = await json(
+        await request(`/_diag/repos/${id}/security/checkpoint`, {
+          method: "POST",
+        }),
+        200,
+        "new valid checkpoint",
+      );
+      await json(
+        await request(`${path}/admin/restore`, {
+          method: "POST",
+          headers: headers(`after-abort:${runId}`),
+          body: JSON.stringify({ at: checkpoint.at }),
+        }),
+        200,
+        "new restore allowed after abort",
+      );
+    },
+  );
+  await check(
+    "Security: unknown scheduling stays fenced until a verified abort",
+    async ({ skip }) => {
+      if (target !== "local") skip("Needs dev lost-response hook");
+      await setup();
+      const checkpoint = await json(
+        await request(`/_diag/repos/${id}/security/checkpoint`, {
+          method: "POST",
+        }),
+        200,
+        "uncertain checkpoint",
+      );
+      const current = (
+        await json(
+          await request(`${path}/refs`, {}, writer),
+          200,
+          "current refs",
+        )
+      ).refs.find((r) => r.name === "refs/heads/main").oid;
+      head = (
+        await json(
+          await post(
+            commitBody(current, "after-checkpoint.txt", "must survive abort\n"),
+          ),
+          201,
+          "pre-restore recovery state",
+        )
+      ).commit;
+      await arm("restore_schedule_failure");
+      const key = `uncertain:${runId}`;
+      const pending = await json(
+        await request(`${path}/admin/restore`, {
+          method: "POST",
+          headers: headers(key),
+          body: JSON.stringify({ at: checkpoint.at }),
+        }),
+        202,
+        "lost schedule response",
+      );
+      assert.equal(pending.error, "schedule_unconfirmed");
+      assert.equal(pending.scheduled, "unknown");
+      await json(
+        await request(`${path}/refs`, {}, writer),
+        503,
+        "uncertain scheduling never releases",
+      );
+      await restartWorker();
+      await json(
+        await request(`${path}/refs`, {}, writer),
+        503,
+        "unknown outcome remains fenced after restart",
+      );
+      const aborted = await json(
+        await request(
+          `${path}/admin/restore?operation=${encodeURIComponent(key)}`,
+          { method: "DELETE" },
+        ),
+        200,
+        "verified abort after uncertain outcome",
+      );
+      assert.equal(aborted.status, "aborted");
+      assert.notEqual(aborted.session, aborted.previous_session);
+      const refs = await json(
+        await request(`${path}/refs`, {}, writer),
+        200,
+        "original state restored by abort",
+      );
+      assert.equal(
+        refs.refs.find((r) => r.name === "refs/heads/main").oid,
+        head,
+      );
+      const file = await request(
+        `${path}/files?ref=main&path=after-checkpoint.txt`,
+        {},
+        writer,
+      );
+      assert.equal(file.status, 200);
+      assert.equal(await file.text(), "must survive abort\n");
     },
   );
 }

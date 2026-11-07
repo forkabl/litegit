@@ -1031,6 +1031,7 @@ try {
       adminToken: config.ADMIN_TOKEN,
       signal: interrupt.signal,
       runId,
+      scratch,
       check,
       request,
       redact,

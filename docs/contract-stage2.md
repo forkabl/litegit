@@ -14,7 +14,7 @@ Auth: `Authorization: Bearer <token>` (admin or repository-scoped token; writes 
   - 201 {"commit","tree","branch","parents":[...],"operation_id"}
   - 409 {"error":"conflict","current_head":"<oid>|null"} if the branch is not at expected_head. Never overwrites.
   - Same key + same body (same token and repo) -> replay of the original response (same commit). Same key + different body -> 422 {"error":"idempotency_key_reused"}.
-  - 400 for invalid paths (empty segment, ".", "..", leading or trailing "/", ".git" segment case-insensitive, NUL, backslash, over 4096 bytes), deleting a missing path, duplicate paths in one request, put of a path whose parent is a file. 413 if the JSON body exceeds 32 MiB or a file exceeds 8 MiB.
+  - 400 for invalid paths (empty segment, ".", "..", leading or trailing "/", ".git" segment case-insensitive, NUL, backslash, over 4096 bytes), deleting a missing path, duplicate paths in one request, put of a path whose parent is a file. 413 if the JSON body exceeds 12 MiB or a file exceeds 8 MiB.
   - Author/committer timestamps: server time, UTC.
 - GET /repos/{id}/operations/{idempotency_key} -> 200 {"status":"committed","result":{...same as 201 body}} or 404 {"error":"not_found"} if no committed operation with that key exists for this token and repo.
 
@@ -22,11 +22,13 @@ Commits created by the API go through the same Durable Object push transaction a
 
 ## Security integration update
 
-- All API responses use `Cache-Control: no-store`. A pending repository restore
-  returns 503 `restore_in_progress`; the admin restore endpoint remains usable.
+- All API responses use `Cache-Control: no-store`. Authenticated requests during
+  a pending restore return 503 `restore_in_progress`; invalid credentials remain
+  401. The admin restore endpoint remains usable to inspect, retry, or abort.
 - Commit JSON is scanned before parsing. Limits: depth 8, 16,384 nodes, 1,024
   changes, 1 MiB message, bounded strings, and 8 MiB decoded file content across
-  the entire request. The 32 MiB wire limit remains. Structural/content budgets
+  the entire request, within a 12 MiB wire body. Insignificant whitespace is
+  capped at 64 KiB; spaces inside strings count as content. Structural/content budgets
   return 413 `json_limit_exceeded`; duplicate keys and unknown fields are 400.
 - The DO reads the actor's operation and branch head in one synchronous
   preflight. Replay and 422 key reuse take priority over 409. The final commit

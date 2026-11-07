@@ -17,22 +17,32 @@ export function authFor(env: Env, repoId: string) {
 export type RestorePhase =
   | "fencing"
   | "preparing"
+  | "scheduling"
   | "restarting"
   | "verifying"
   | "releasing"
-  | "complete";
+  | "complete"
+  | "failed"
+  | "aborted";
 export interface RestoreOperation {
   operation_id: string;
   key: string;
   at: number;
   generation: number;
   phase: RestorePhase;
+  action?: "restore" | "abort";
+  scheduled?: "no" | "unknown" | "yes";
+  completion?: "complete" | "failed" | "aborted";
+  recovery_bookmark?: string;
+  allow_absent?: boolean;
+  repository_exists?: boolean;
   before_session?: string;
   session?: string;
   bookmark?: string;
   undo_bookmark?: string;
   error?:
     | "restore_unavailable"
+    | "schedule_unconfirmed"
     | "restart_unconfirmed"
     | "verification_failed"
     | "restore_failed";

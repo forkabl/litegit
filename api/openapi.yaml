@@ -9,9 +9,11 @@ info:
 
     All API responses use Cache-Control: no-store. JSON is checked before parsing:
     maximum depth 8, 16,384 nodes, 1,024 changes, and bounded strings. Commit content
-    totals at most 8 MiB decoded. Smaller control endpoints have 4 or 16 KiB bodies.
-    A repository under restore returns 503 restore_in_progress, except the admin
-    restore endpoint used to inspect and retry the pending operation.
+    totals at most 8 MiB decoded within a 12 MiB wire body. Insignificant JSON
+    whitespace is capped at 64 KiB. Smaller control endpoints have 4 or 16 KiB bodies.
+    Authenticated access to a repository under restore returns 503
+    restore_in_progress, except the admin restore controls. Invalid credentials
+    return 401 without revealing the fence; malformed credentials do not access DOs.
 
     Errors are JSON objects with a machine-readable `error` and an optional
     human-readable `message`. Requests larger than about 100 MB may be rejected
@@ -228,7 +230,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ConflictError"
         "413":
-          description: The JSON body exceeds 32 MiB, a structural budget is exceeded, or decoded content exceeds 8 MiB in total.
+          description: The JSON body exceeds 12 MiB, a structural budget is exceeded, or decoded content exceeds 8 MiB in total.
           content:
             application/json:
               schema:
@@ -361,11 +363,14 @@ paths:
         "503":
           $ref: "#/components/responses/RestoreInProgress"
         "200":
-          description: Completed restore.
+          description: Completed, aborted, or unscheduled failed operation.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RestoreResult"
+                oneOf:
+                  - $ref: "#/components/schemas/RestoreResult"
+                  - $ref: "#/components/schemas/RestoreAborted"
+                  - $ref: "#/components/schemas/RestoreFailed"
         "202":
           description: Restore pending; the repository remains fenced.
           content:
@@ -385,10 +390,13 @@ paths:
       description: |
         Uses Durable Object point-in-time recovery behind a durable fence in a
         separate auth object. Tokens and revocations are never rolled back.
-        Requires a new Repository session and verified refs before releasing the
-        fence. On failure returns a pending operation and stays fenced. Repeat
-        the same key and timestamp to resume; completed requests replay their
-        result. A plain local restore is pending with restore_unavailable.
+        Preparation only reads bookmarks. If it fails before scheduling, the
+        fence is released and an error is returned (501 for unavailable history
+        or local PITR). Once scheduling may have occurred, failures stay pending
+        and fenced. Retry the same key and timestamp or use DELETE to abort back
+        to the captured pre-restore state. Scheduled recovery requires a new,
+        verified Repository session before reopening. Unscheduled failed attempts
+        may be retried with the same key; an aborted operation needs a new key.
       parameters:
         - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
@@ -407,7 +415,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/RestoreResult"
+                oneOf:
+                  - $ref: "#/components/schemas/RestoreResult"
+                  - $ref: "#/components/schemas/RestoreAborted"
         "202":
           description: Restore pending; retry with the same key and timestamp.
           content:
@@ -428,6 +438,70 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/IdempotencyKeyReusedError"
+        "409":
+          description: This operation was aborted; use a new key for another restore.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "501":
+          description: Nothing was scheduled because PITR or history is unavailable. The repository is unfenced.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestoreFailed"
+        "502":
+          description: Preparation failed before scheduling. The repository is unfenced.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestoreFailed"
+    delete:
+      operationId: abortRestore
+      tags: [admin]
+      summary: Abort a pending restore and recover a verified state
+      description: |
+        Reschedules the captured pre-restore bookmark, restarts, and verifies a
+        new session before releasing the fence. Unknown scheduling outcomes are
+        never simply unfenced. Legacy operations without a recovery bookmark
+        preserve and verify the current state instead. Repeat DELETE to resume
+        a pending abort or replay its completed result. An abort never rewinds
+        tokens. A previously failed unscheduled operation is already unfenced.
+      parameters:
+        - name: operation
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/IdempotencyKey"
+      responses:
+        "200":
+          description: Abort completed and the repository is unfenced.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestoreAborted"
+        "202":
+          description: Abort pending; the fence remains until recovery is verified.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestorePending"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The operation is no longer pending and needs no abort.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
   /api/v1/repos/{id}/admin/rebuild-objects:
     parameters:
       - $ref: "#/components/parameters/RepositoryId"
@@ -500,7 +574,7 @@ components:
         $ref: "#/components/schemas/IdempotencyKey"
   responses:
     RestoreInProgress:
-      description: A restore is pending. All repository access is fenced; the admin may retry or inspect the restore endpoint.
+      description: A restore is pending. Authenticated repository access is fenced; the admin may retry, inspect, or abort through the restore endpoint.
       content:
         application/json:
           schema:
@@ -778,6 +852,15 @@ components:
           enum: [complete]
         operation_id:
           type: string
+        action:
+          type: string
+          enum: [restore, abort]
+        scheduled:
+          type: string
+          enum: ["no", unknown, "yes"]
+          description: Knowledge of whether the latest attempt armed a bookmark.
+        repository_exists:
+          type: boolean
         at:
           type: string
           format: date-time
@@ -813,15 +896,24 @@ components:
           enum: [pending]
         operation_id:
           type: string
+        action:
+          type: string
+          enum: [restore, abort]
+        scheduled:
+          type: string
+          enum: ["no", unknown, "yes"]
+          description: Knowledge of whether the latest attempt armed a bookmark.
+        repository_exists:
+          type: boolean
         at:
           type: string
           format: date-time
         phase:
           type: string
-          enum: [fencing, preparing, restarting, verifying, releasing]
+          enum: [fencing, preparing, scheduling, restarting, verifying, releasing]
         error:
           type: string
-          enum: [restore_unavailable, restart_unconfirmed, verification_failed, restore_failed]
+          enum: [restore_unavailable, schedule_unconfirmed, restart_unconfirmed, verification_failed, restore_failed]
         bookmark:
           type: string
         undo_bookmark:
@@ -830,6 +922,71 @@ components:
           type: string
         session:
           type: string
+    RestoreFailed:
+      type: object
+      required: [status, operation_id, at, phase, error, scheduled]
+      properties:
+        status:
+          type: string
+          enum: [failed]
+        operation_id:
+          type: string
+        at:
+          type: string
+          format: date-time
+        phase:
+          type: string
+          enum: [failed]
+        action:
+          type: string
+          enum: [restore]
+        error:
+          type: string
+          enum: [restore_unavailable, restore_failed]
+        scheduled:
+          type: string
+          enum: ["no"]
+        session:
+          type: string
+          description: The unchanged session whose fence was released.
+    RestoreAborted:
+      type: object
+      required: [status, operation_id, at, phase, action, scheduled]
+      properties:
+        status:
+          type: string
+          enum: [aborted]
+        operation_id:
+          type: string
+        at:
+          type: string
+          format: date-time
+          description: The original restore target that was aborted.
+        phase:
+          type: string
+          enum: [aborted]
+        action:
+          type: string
+          enum: [abort]
+        scheduled:
+          type: string
+          enum: ["no", "yes"]
+        bookmark:
+          type: string
+          description: The recovery bookmark used by the abort.
+        undo_bookmark:
+          type: string
+        previous_session:
+          type: string
+        session:
+          type: string
+        repository_exists:
+          type: boolean
+          description: False only when an abort of a legacy unknown operation preserves a known absent repository.
+        refs:
+          type: array
+          items:
+            $ref: "#/components/schemas/Ref"
     RebuildResult:
       type: object
       required: [packs, objects, refs]

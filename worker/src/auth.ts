@@ -1,5 +1,5 @@
 import { authFor, RestoreInProgress } from "./restore-state";
-import type { TokenGrant } from "./tokens";
+import { TOKEN_PATTERN, type TokenGrant } from "./tokens";
 
 /** Who a request acts as: the admin, or a token of one repository. */
 export type Principal =
@@ -35,27 +35,32 @@ export async function principalFor(
   repoId: string | null,
   allowRestore = false,
 ): Promise<Principal | null> {
-  const admin =
-    credential !== undefined &&
-    (await tokenMatches(credential, env.ADMIN_TOKEN));
+  if (credential === undefined) return null;
+  const admin = await tokenMatches(credential, env.ADMIN_TOKEN);
+  if (!admin && !TOKEN_PATTERN.test(credential)) return null;
   if (!repoId) return admin ? { kind: "admin" } : null;
   const auth = authFor(env, repoId);
-  // A pending operation must remain visible even when the restored Repository
-  // cannot initialize. Never require that object's startup to inspect the fence.
-  let state = await auth.state();
-  if (allowRestore && admin)
+  if (admin) {
+    let state = await auth.state();
+    if (allowRestore) return { kind: "admin", generation: state.generation };
+    if (state.operation) throw new RestoreInProgress();
+    await env.REPOSITORIES.getByName(repoId).initializeAuth();
+    state = await auth.state();
+    if (state.operation) throw new RestoreInProgress();
     return { kind: "admin", generation: state.generation };
+  }
+  // A shaped credential may need the one-time legacy import. Once imported,
+  // unknown/revoked/expired tokens never inspect repository or restore state.
+  let grant = await auth.verifyToken(credential);
+  if (!grant && (await auth.needsImport())) {
+    await env.REPOSITORIES.getByName(repoId).initializeAuth();
+    grant = await auth.verifyToken(credential);
+  }
+  if (!grant) return null;
+  const state = await auth.state();
   if (state.operation) throw new RestoreInProgress();
-  const exists = await env.REPOSITORIES.getByName(repoId).initializeAuth();
-  state = await auth.state();
-  if (state.operation) throw new RestoreInProgress();
-  if (admin) return { kind: "admin", generation: state.generation };
-  if (!exists || credential === undefined || !credential.startsWith("lgt_"))
-    return null;
-  const grant = await auth.verifyToken(credential);
-  return grant
-    ? { kind: "token", ...grant, generation: state.generation }
-    : null;
+  if (!(await env.REPOSITORIES.getByName(repoId).initializeAuth())) return null;
+  return { kind: "token", ...grant, generation: state.generation };
 }
 
 export async function authorized(

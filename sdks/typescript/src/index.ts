@@ -12,7 +12,13 @@ export type Token = components["schemas"]["Token"];
 export type CreatedToken = components["schemas"]["CreatedToken"];
 export type RestoreResult = components["schemas"]["RestoreResult"];
 export type RestorePending = components["schemas"]["RestorePending"];
-export type RestoreOperation = RestoreResult | RestorePending;
+export type RestoreFailed = components["schemas"]["RestoreFailed"];
+export type RestoreAborted = components["schemas"]["RestoreAborted"];
+export type RestoreOperation =
+  | RestoreResult
+  | RestorePending
+  | RestoreFailed
+  | RestoreAborted;
 export type RebuildResult = components["schemas"]["RebuildResult"];
 
 export interface TokenInput {
@@ -228,7 +234,8 @@ export class Litegit {
     if (!response.ok) ok(undefined, error, response, "revokeToken");
   }
 
-  /** Admin-only recovery. Pending results stay fenced; retry the same key/at. */
+  /** Admin-only recovery. Unscheduled failures throw and release the fence.
+   * Pending results stay fenced; retry the same key/at or call abortRestore. */
   async restore(
     id: string,
     at: Date | string,
@@ -257,6 +264,20 @@ export class Litegit {
       },
     );
     return ok(data, error, response, "restoreStatus");
+  }
+
+  /** Recover the pre-restore state before releasing a pending restore's fence. */
+  async abortRestore(
+    id: string,
+    idempotencyKey: string,
+  ): Promise<RestoreOperation> {
+    const { data, error, response } = await this.raw.DELETE(
+      "/api/v1/repos/{id}/admin/restore",
+      {
+        params: { path: { id }, query: { operation: idempotencyKey } },
+      },
+    );
+    return ok(data, error, response, "abortRestore");
   }
 
   async rebuildObjects(id: string): Promise<RebuildResult> {

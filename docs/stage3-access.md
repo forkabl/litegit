@@ -36,36 +36,50 @@ revoked or expired tokens remain invalid: authorization is not rewound.
 last 30 days. Repeating the same key and timestamp resumes the operation or
 returns its completed result; changing the timestamp for that key returns 422.
 
-1. The auth object durably records the operation, increments a restore
-   generation, and closes access. Repository requests return JSON 503
-   `restore_in_progress`, including token management, Git, diagnostics, rebuild,
-   and compaction. Admin restore requests remain available to inspect or retry.
-2. The current Repository session is fenced before preparing PITR. Ref and
-   metadata writers refresh the durable fence before their synchronous
-   transaction check. Requests capture a generation;
-   stale requests cannot commit even after recovery has reopened the repository.
-3. Prepare PITR and record the preparing session's random in-memory ID and the
-   bookmarks in the auth object. Request a restart. An RPC exception alone is
-   insufficient: require a different Repository session ID before proceeding.
-4. Repository construction reads the auth fence under `blockConcurrencyWhile`
-   before serving requests. It discards restored legacy token rows and abandons
-   restored/in-flight compaction jobs. Verify repository existence, current ref
-   targets, branch types, and tag peeling in the fenced session.
-5. Clear the verified Repository session's fence, then atomically complete the
-   auth operation and clear its fence. Old generations remain invalid.
+1. The auth object records the operation, increments the generation, and closes
+   authenticated access. Missing, malformed, wrong, revoked, and expired
+   credentials still get 401 without revealing the fence. Malformed credentials
+   return before either DO is touched. Admin recovery controls remain available.
+2. Fence the Repository session, then read the requested bookmark and a current
+   recovery bookmark. This preparation performs no scheduling. If it fails,
+   release the unchanged session and return an error: 501 `restore_unavailable`
+   for unavailable history or local PITR, otherwise 502 `restore_failed`.
+3. Persist the target and recovery bookmarks in the auth object. Record
+   scheduling as `unknown` before calling `onNextSessionRestoreBookmark`. An RPC
+   failure here stays fenced because a bookmark may have been armed. A successful
+   response records `yes`, then requests a restart.
+4. Require a different in-memory Repository session ID. Construction reads the
+   auth fence under `blockConcurrencyWhile`. Verify the restored repository,
+   ref targets, branch types, and tag peeling before clearing the session and
+   auth fences. Old write generations remain rejected.
 
-Success returns 200 with `status: complete`, refs, bookmarks, and the old/new
-session IDs. `tokens_removed` remains zero for compatibility. Any recovery failure
-returns 202 with `status: pending`, its operation ID, phase, and a stable error
-code; access stays fenced. Retry the same POST to continue. GET the same endpoint
-with `?operation=<Idempotency-Key>` to inspect its state. Errors never include raw
-backend exception text. If the underlying problem persists, so does the fence.
+Success returns 200 `status: complete`. A scheduling/restart/verification failure
+returns 202 `status: pending`, with a stable error and scheduling knowledge.
+Retry the same key and timestamp to resume. An unscheduled failure returns
+`status: failed` with no fence; retrying that key starts another attempt, and a
+new key is also allowed. GET the endpoint with
+`?operation=<Idempotency-Key>` to inspect any outcome (200 terminal, 202 pending).
 
-Real PITR is remote-only. A normal local restore remains pending with
-`restore_unavailable`; test it on an isolated repository. Remote PITR history can
-take 30 to 60 seconds to become available. Tokens and the fence remain outside
-PITR even when a Worker or either object restarts during recovery. Reads whose
-response bodies were already sent cannot be recalled.
+DELETE the same URL with `?operation=<Idempotency-Key>` to abort a pending
+operation. It keeps the fence, schedules the captured pre-restore bookmark,
+restarts, and verifies a new session before returning 200 `status: aborted`.
+Thus a target before repository creation or a failed verification can be undone.
+Repeat DELETE if the abort is pending or its response was lost. Repeated completed
+aborts replay their result; POST of an aborted key returns 409 `restore_aborted`.
+Use a new key for another restore. Aborting an already failed/complete operation
+returns 409 `restore_not_pending` because it is already unfenced.
+
+Legacy operations without explicit scheduling knowledge are treated as unknown,
+never as unscheduled merely because a receipt is missing. If they have no saved
+recovery bookmark, abort explicitly preserves the current bookmark and still
+restarts and verifies it. A known absent repository is permitted only in that
+fallback; it then serves 404 instead of remaining fenced. An actual PITR service
+failure during recovery stays pending until that service is available.
+
+Real PITR is remote-only. A normal local restore now fails and releases its fence
+immediately. Remote PITR history may take 30 to 60 seconds to become available;
+this is also a retryable, unfenced failure before scheduling. Neither restore
+nor abort changes tokens or revocations. Reads already sent cannot be recalled.
 
 ## Rebuild
 
@@ -81,8 +95,10 @@ an in-flight rebuild. Public errors are `rebuild_conflict`,
 Every JSON input is scanned before `JSON.parse`: depth at most 8, at most 16,384
 nodes, no duplicate keys or unknown top-level fields, and bounded strings. API
 commits allow at most 1,024 changes, a 1 MiB message, and 8 MiB of decoded file
-content in total. The wire limit remains 32 MiB; repository creation allows 4 KiB
-and other control inputs 16 KiB. Limits return a typed JSON 413. All API
+content in total. The wire limit is 12 MiB, and insignificant whitespace is
+limited to 64 KiB before decoding the whole body. Whitespace inside strings is
+content, not padding. Repository creation allows 4 KiB and other control inputs
+16 KiB. Limits return a typed JSON 413. All API
 responses, including files, tokens, and errors, use `Cache-Control: no-store`.
 
 The commit preflight reads an operation and its branch head together without an
@@ -100,12 +116,16 @@ Existing wipe, digest, lost-response, and compaction hooks remain. Additional
 hooks provide API/push barriers and a one-shot `restore_restart_failure` before
 the abort RPC executes. A local-only E2E fixture uses
 `POST /_diag/repos/{id}/security/checkpoint` to save a small metadata checkpoint
-outside Repository. When requested by its timestamp, a new Repository session
-applies that checkpoint under its constructor gate. This simulates PITR and
+outside Repository. A simulated scheduling RPC writes an explicit local marker;
+only an armed marker is applied by a new session under its constructor gate.
+Recovery images are captured before scheduling and stored outside Repository.
+Fixtures can model an absent repository or an invalid ref, and a one-shot
+`restore_schedule_failure` loses the response after arming the marker. This simulates PITR and
 includes historical token rows to verify that migration cannot revive them;
 it is not a substitute for the remote PITR acceptance check.
 
 `Security:` checks cover hostile JSON, duplicate commit races, pending restores,
 old API/Git grants, a body completed after recovery, token revocation, and fences
-surviving a Worker restart. `Stage3:` still exercises real PITR remotely. No unit
+surviving a Worker restart, safe preparation failures, verified aborts, invalid
+credential privacy/storage isolation, and bounded concurrent JSON requests. `Stage3:` still exercises real PITR remotely. No unit
 tests are used.
