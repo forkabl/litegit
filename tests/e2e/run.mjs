@@ -275,24 +275,32 @@ async function cleanupPrefix() {
   );
 }
 
+// Thrown by `skip(reason)`; the check is reported as SKIP, never PASS.
+class SkipCheck extends Error {}
+const skip = (reason) => {
+  throw new SkipCheck(reason);
+};
+
 async function check(name, run) {
   // --only <prefix> selects checks by name; cleanup always runs.
   if (values.only && !cleaningUp && !name.startsWith(values.only)) return;
   if (interrupted && !cleaningUp) throw new Error("Interrupted");
   const start = performance.now();
+  const ms = () => (performance.now() - start).toFixed(1);
   try {
-    await run();
-    checks.push({
-      check: name,
-      result: "PASS",
-      ms: (performance.now() - start).toFixed(1),
-    });
+    await run({ skip });
+    checks.push({ check: name, result: "PASS", ms: ms() });
   } catch (error) {
-    checks.push({
-      check: name,
-      result: "FAIL",
-      ms: (performance.now() - start).toFixed(1),
-    });
+    if (error instanceof SkipCheck) {
+      checks.push({
+        check: name,
+        result: "SKIP",
+        ms: ms(),
+        reason: error.message,
+      });
+      return;
+    }
+    checks.push({ check: name, result: "FAIL", ms: ms() });
     throw error;
   }
 }
@@ -958,15 +966,17 @@ try {
     }
   }
   if (scratch) await rm(scratch, { recursive: true, force: true });
+  const count = (result) =>
+    checks.filter((row) => row.result === result).length;
   const labelWidth = Math.max(50, ...checks.map((row) => row.check.length));
   console.log(`${"Check".padEnd(labelWidth)} Result       ms`);
   for (const row of checks)
     console.log(
-      `${row.check.padEnd(labelWidth)} ${row.result.padEnd(6)} ${row.ms.padStart(8)}`,
+      `${row.check.padEnd(labelWidth)} ${row.result.padEnd(6)} ${row.ms.padStart(8)}${row.reason ? `  (${row.reason})` : ""}`,
     );
   failed ||= interrupted;
   console.log(
-    `${failed ? "FAIL" : "PASS"}: ${checks.length} checks (${values.target})`,
+    `${failed ? "FAIL" : "PASS"}: ${count("PASS")} passed, ${count("FAIL")} failed, ${count("SKIP")} skipped (${values.target})`,
   );
   process.exitCode = failed ? 1 : 0;
 }

@@ -273,9 +273,9 @@ export function stage3({
   }
 
   const s3check = (name, run) =>
-    check(name, async () => {
+    check(name, async (context) => {
       await setup();
-      await run();
+      await run(context);
     });
 
   async function checks() {
@@ -544,9 +544,8 @@ export function stage3({
 
     await s3check(
       "Stage3: rebuild-objects restores the object table",
-      async () => {
-        if (!(await devHooks()))
-          return skip("dev hooks disabled on this deployment");
+      async ({ skip }) => {
+        if (!(await devHooks())) skip("dev hooks disabled on this deployment");
         const digest = async () =>
           expectStatus(
             await request(`/_diag/repos/${repoA}/objects`),
@@ -704,9 +703,8 @@ export function stage3({
 
     await s3check(
       "Stage3: lost commit response is resolved by reading refs",
-      async () => {
-        if (!(await devHooks()))
-          return skip("dev hooks disabled on this deployment");
+      async ({ skip }) => {
+        if (!(await devHooks())) skip("dev hooks disabled on this deployment");
         await expectStatus(
           await request(
             `/_diag/repos/${repoA}/faults/drop_response_after_commit`,
@@ -743,10 +741,10 @@ export function stage3({
     });
     await s3check(
       "Stage3: fetch after a lost response sees the commit (needs clone)",
-      async () => {
+      async ({ skip }) => {
         const dir = join(work, "fetch-clone");
         await git(["clone", "-q", urlOf(repoA), dir]);
-        if (!(await devHooks())) return;
+        if (!(await devHooks())) skip("dev hooks disabled on this deployment");
         await expectStatus(
           await request(
             `/_diag/repos/${repoA}/faults/drop_response_after_commit`,
@@ -767,11 +765,6 @@ export function stage3({
         });
       },
     );
-  }
-
-  // A skipped check passes, and its reason is printed.
-  function skip(reason) {
-    console.log(`Skipped: ${reason}`);
   }
 
   return { checks, cloneChecks };

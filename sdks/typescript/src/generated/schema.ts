@@ -38,6 +38,54 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/repos/{id}/admin/rebuild-objects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rebuild the object table from the stored packs
+         * @description Re-indexes every registered pack from the bucket, requires each index to
+         *     match the stored one, and replaces the object table in one verified
+         *     transaction.
+         */
+        post: operations["rebuildObjects"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{id}/admin/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restore a repository to an earlier time
+         * @description Uses Durable Object point-in-time recovery. Tokens revoked after the
+         *     restore point stay revoked; tokens created after it are removed.
+         *     Unavailable in local development.
+         */
+        post: operations["restoreRepository"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/repos/{id}/commits": {
         parameters: {
             query?: never;
@@ -124,6 +172,52 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/repos/{id}/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        /** List repository tokens, without secrets */
+        get: operations["listTokens"];
+        put?: never;
+        /**
+         * Create a repository token
+         * @description The secret is returned only in this response.
+         */
+        post: operations["createToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{id}/tokens/{token_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+                token_id: components["schemas"]["TokenId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Revoke a repository token
+         * @description Revocation applies to every later request.
+         */
+        delete: operations["revokeToken"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 };
 export type webhooks = Record<string, never>;
 export type components = {
@@ -153,8 +247,17 @@ export type components = {
             /** @constant */
             error: "conflict";
         };
+        CreatedToken: components["schemas"]["Token"] & {
+            /** @description The secret. Returned only once. */
+            token: string;
+        };
         CreateRepositoryRequest: {
             id: components["schemas"]["RepositoryId"];
+        };
+        CreateTokenRequest: {
+            access: components["schemas"]["TokenAccess"];
+            expires_at?: string | null;
+            ref_prefixes?: components["schemas"]["RefPrefixes"];
         };
         DeleteChange: {
             /**
@@ -209,11 +312,18 @@ export type components = {
             op: "put";
             path: components["schemas"]["Path"];
         };
+        RebuildResult: {
+            objects: number;
+            packs: number;
+            refs: number;
+        };
         Ref: {
             /** @description Full ref name, for example `refs/heads/main`. */
             name: string;
             oid: components["schemas"]["ObjectId"];
         };
+        /** @description Write tokens only. Refs outside these prefixes cannot be created, updated, or deleted. */
+        RefPrefixes: string[] | null;
         Refs: {
             /**
              * @description Ref that HEAD points to.
@@ -231,10 +341,49 @@ export type components = {
             remote_url: string;
         };
         RepositoryId: string;
+        RestoreRequest: {
+            /**
+             * Format: date-time
+             * @description A time within the last 30 days.
+             */
+            at: string;
+        };
+        RestoreResult: {
+            /** Format: date-time */
+            at: string;
+            bookmark: string;
+            refs: components["schemas"]["Ref"][];
+            tokens_removed: number;
+            /** @description Restoring to this bookmark undoes the restore. */
+            undo_bookmark: string;
+        };
+        Token: {
+            access: components["schemas"]["TokenAccess"];
+            /** Format: date-time */
+            created_at: string;
+            expires_at: string | null;
+            id: components["schemas"]["TokenId"];
+            ref_prefixes: components["schemas"]["RefPrefixes"];
+        };
+        /** @enum {string} */
+        TokenAccess: "read" | "write";
+        TokenId: string;
+        TokenList: {
+            tokens: components["schemas"]["Token"][];
+        };
     };
     responses: {
         /** @description The request is invalid. */
         BadRequest: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description The token is valid but lacks access, for example a repository token on an admin route. */
+        Forbidden: {
             headers: {
                 [name: string]: unknown;
             };
@@ -274,7 +423,9 @@ export type SchemaChange = components['schemas']['Change'];
 export type SchemaCommitRequest = components['schemas']['CommitRequest'];
 export type SchemaCommitResult = components['schemas']['CommitResult'];
 export type SchemaConflictError = components['schemas']['ConflictError'];
+export type SchemaCreatedToken = components['schemas']['CreatedToken'];
 export type SchemaCreateRepositoryRequest = components['schemas']['CreateRepositoryRequest'];
+export type SchemaCreateTokenRequest = components['schemas']['CreateTokenRequest'];
 export type SchemaDeleteChange = components['schemas']['DeleteChange'];
 export type SchemaError = components['schemas']['Error'];
 export type SchemaFileMode = components['schemas']['FileMode'];
@@ -286,11 +437,20 @@ export type SchemaOperation = components['schemas']['Operation'];
 export type SchemaPath = components['schemas']['Path'];
 export type SchemaPerson = components['schemas']['Person'];
 export type SchemaPutChange = components['schemas']['PutChange'];
+export type SchemaRebuildResult = components['schemas']['RebuildResult'];
 export type SchemaRef = components['schemas']['Ref'];
+export type SchemaRefPrefixes = components['schemas']['RefPrefixes'];
 export type SchemaRefs = components['schemas']['Refs'];
 export type SchemaRepository = components['schemas']['Repository'];
 export type SchemaRepositoryId = components['schemas']['RepositoryId'];
+export type SchemaRestoreRequest = components['schemas']['RestoreRequest'];
+export type SchemaRestoreResult = components['schemas']['RestoreResult'];
+export type SchemaToken = components['schemas']['Token'];
+export type SchemaTokenAccess = components['schemas']['TokenAccess'];
+export type SchemaTokenId = components['schemas']['TokenId'];
+export type SchemaTokenList = components['schemas']['TokenList'];
 export type ResponseBadRequest = components['responses']['BadRequest'];
+export type ResponseForbidden = components['responses']['Forbidden'];
 export type ResponseNotFound = components['responses']['NotFound'];
 export type ResponseUnauthorized = components['responses']['Unauthorized'];
 export type ParameterIdempotencyKey = components['parameters']['IdempotencyKey'];
@@ -329,7 +489,8 @@ export interface operations {
                 content: {
                     /**
                      * @example {
-                     *       "error": "Repository exists"
+                     *       "error": "repository_exists",
+                     *       "message": "Repository already exists"
                      *     }
                      */
                     "application/json": components["schemas"]["Error"];
@@ -359,6 +520,97 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    rebuildObjects: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Object table rebuilt. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RebuildResult"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description The pack set changed during the rebuild; retry. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description The rebuilt table failed verification; nothing changed. */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            /** @description A stored pack could not be read or re-indexed. */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+        };
+    };
+    restoreRepository: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RestoreRequest"];
+            };
+        };
+        responses: {
+            /** @description Repository restored. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description Point-in-time recovery is unavailable, as in local development. */
+            501: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     createCommit: {
@@ -402,6 +654,18 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            /**
+             * @description The token cannot write (`forbidden`), or the branch is outside the
+             *     token's ref prefixes (`ref_forbidden`).
+             */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
             404: components["responses"]["NotFound"];
             /** @description The branch is not at `expected_head`. */
             409: {
@@ -533,6 +797,85 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    listTokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Every token of the repository. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    createToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Token created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreatedToken"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+        };
+    };
+    revokeToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+                token_id: components["schemas"]["TokenId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Token revoked. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
         };
     };

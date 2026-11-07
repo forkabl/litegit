@@ -24,6 +24,10 @@ tags:
     description: Read refs and files.
   - name: commits
     description: Commit file changes and resolve operations.
+  - name: tokens
+    description: Manage repository tokens. Admin token only.
+  - name: admin
+    description: Restore and rebuild repositories. Admin token only.
 paths:
   /api/v1/repos:
     post:
@@ -54,7 +58,8 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
               example:
-                error: Repository exists
+                error: repository_exists
+                message: Repository already exists
   /api/v1/repos/{id}:
     parameters:
       - $ref: "#/components/parameters/RepositoryId"
@@ -188,6 +193,14 @@ paths:
                 $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            The token cannot write (`forbidden`), or the branch is outside the
+            token's ref prefixes (`ref_forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
@@ -235,12 +248,164 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/NotFoundError"
+  /api/v1/repos/{id}/tokens:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    post:
+      operationId: createToken
+      tags: [tokens]
+      summary: Create a repository token
+      description: The secret is returned only in this response.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTokenRequest"
+      responses:
+        "201":
+          description: Token created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatedToken"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    get:
+      operationId: listTokens
+      tags: [tokens]
+      summary: List repository tokens, without secrets
+      responses:
+        "200":
+          description: Every token of the repository.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/repos/{id}/tokens/{token_id}:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+      - name: token_id
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/TokenId"
+    delete:
+      operationId: revokeToken
+      tags: [tokens]
+      summary: Revoke a repository token
+      description: Revocation applies to every later request.
+      responses:
+        "204":
+          description: Token revoked.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/repos/{id}/admin/restore:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    post:
+      operationId: restoreRepository
+      tags: [admin]
+      summary: Restore a repository to an earlier time
+      description: |
+        Uses Durable Object point-in-time recovery. Tokens revoked after the
+        restore point stay revoked; tokens created after it are removed.
+        Unavailable in local development.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RestoreRequest"
+      responses:
+        "200":
+          description: Repository restored.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestoreResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "501":
+          description: Point-in-time recovery is unavailable, as in local development.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/v1/repos/{id}/admin/rebuild-objects:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    post:
+      operationId: rebuildObjects
+      tags: [admin]
+      summary: Rebuild the object table from the stored packs
+      description: |
+        Re-indexes every registered pack from the bucket, requires each index to
+        match the stored one, and replaces the object table in one verified
+        transaction.
+      responses:
+        "200":
+          description: Object table rebuilt.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RebuildResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The pack set changed during the rebuild; retry.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: The rebuilt table failed verification; nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: A stored pack could not be read or re-indexed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
-      description: Admin token in Stage 2. Repository-scoped tokens arrive in Stage 3.
+      description: |
+        The admin token, or a repository token (`lgt_...`) for its own
+        repository. Read tokens may read; write tokens may also commit, within
+        their ref prefixes. Repository creation, token management, restore,
+        and rebuild need the admin token.
   parameters:
     RepositoryId:
       name: id
@@ -264,6 +429,12 @@ components:
             $ref: "#/components/schemas/Error"
     Unauthorized:
       description: Missing or invalid token.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: The token is valid but lacks access, for example a repository token on an admin route.
       content:
         application/json:
           schema:
@@ -429,6 +600,114 @@ components:
           const: committed
         result:
           $ref: "#/components/schemas/CommitResult"
+    TokenId:
+      type: string
+      pattern: "^[0-9a-f]{16}$"
+    TokenAccess:
+      type: string
+      enum: [read, write]
+    RefPrefixes:
+      description: Write tokens only. Refs outside these prefixes cannot be created, updated, or deleted.
+      oneOf:
+        - type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            type: string
+            pattern: "^refs/"
+            maxLength: 256
+        - type: "null"
+    CreateTokenRequest:
+      type: object
+      additionalProperties: false
+      required: [access]
+      properties:
+        access:
+          $ref: "#/components/schemas/TokenAccess"
+        ref_prefixes:
+          $ref: "#/components/schemas/RefPrefixes"
+        expires_at:
+          oneOf:
+            - type: string
+              format: date-time
+            - type: "null"
+    Token:
+      type: object
+      required: [id, access, ref_prefixes, expires_at, created_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/TokenId"
+        access:
+          $ref: "#/components/schemas/TokenAccess"
+        ref_prefixes:
+          $ref: "#/components/schemas/RefPrefixes"
+        expires_at:
+          oneOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        created_at:
+          type: string
+          format: date-time
+    CreatedToken:
+      allOf:
+        - $ref: "#/components/schemas/Token"
+        - type: object
+          required: [token]
+          properties:
+            token:
+              type: string
+              pattern: "^lgt_[0-9a-f]{16}_[A-Za-z0-9_-]{43}$"
+              description: The secret. Returned only once.
+    TokenList:
+      type: object
+      required: [tokens]
+      properties:
+        tokens:
+          type: array
+          items:
+            $ref: "#/components/schemas/Token"
+    RestoreRequest:
+      type: object
+      additionalProperties: false
+      required: [at]
+      properties:
+        at:
+          type: string
+          format: date-time
+          description: A time within the last 30 days.
+    RestoreResult:
+      type: object
+      required: [at, bookmark, undo_bookmark, tokens_removed, refs]
+      properties:
+        at:
+          type: string
+          format: date-time
+        bookmark:
+          type: string
+        undo_bookmark:
+          type: string
+          description: Restoring to this bookmark undoes the restore.
+        tokens_removed:
+          type: integer
+          minimum: 0
+        refs:
+          type: array
+          items:
+            $ref: "#/components/schemas/Ref"
+    RebuildResult:
+      type: object
+      required: [packs, objects, refs]
+      properties:
+        packs:
+          type: integer
+          minimum: 0
+        objects:
+          type: integer
+          minimum: 0
+        refs:
+          type: integer
+          minimum: 0
     Error:
       type: object
       required: [error]

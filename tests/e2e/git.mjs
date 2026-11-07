@@ -737,7 +737,7 @@ export async function gitChecks({
   for (const corpus of await corpusRepos()) {
     const name = `Git: corpus ${corpus.name}`;
     if (!existsSync(corpus.path)) {
-      await check(`${name} skipped (not found)`, async () => {});
+      await check(name, ({ skip }) => skip(`not found at ${corpus.path}`));
       continue;
     }
     const sourceDir = join(work, `corpus-${corpus.name}.git`);
@@ -749,7 +749,7 @@ export async function gitChecks({
     );
     const bytes = (Number(stats["size-pack"]) + Number(stats.size)) * 1024;
     if (bytes > MAX_CORPUS_PACK_BYTES) {
-      await check(`${name} skipped (pack over 95 MiB)`, async () => {});
+      await check(name, ({ skip }) => skip("pack over 95 MiB"));
       continue;
     }
     await check(`${name} push, mirror clone matches`, async () => {

@@ -33,9 +33,19 @@ export async function apiChecks({
   const work = join(scratch, "api");
   const home = join(work, "home");
   const basic = `Basic ${Buffer.from(`${USERNAME}:${token}`).toString("base64")}`;
-  const clean = (text) => redact(String(text).replaceAll(basic, "[redacted]"));
+  const secrets = new Set([basic]);
+  const clean = (text) => {
+    let result = redact(String(text));
+    for (const secret of secrets)
+      result = result.replaceAll(secret, "[redacted]");
+    return result;
+  };
   let sdk;
+  // Admin client; `writer` and `reader` use repository tokens where the
+  // contract allows them (docs/contract-stage3.md).
   let client;
+  let writer;
+  let reader;
   let env;
 
   // Loaded lazily so `--only` runs of other suites do not need a built SDK.
@@ -148,6 +158,7 @@ export async function apiChecks({
 
   // Runs an SDK call that must fail and returns the typed error.
   async function rejects(promise, status, label) {
+    const allowed = Array.isArray(status) ? status : [status];
     try {
       const value = await promise;
       assert.fail(
@@ -161,10 +172,9 @@ export async function apiChecks({
           clean(`${label}: ${error.message}${cause ? ` (${cause})` : ""}`),
         );
       }
-      assert.equal(
-        error.status,
-        status,
-        `${label}: expected HTTP ${status}, got ${error.status} ${clean(JSON.stringify(error.body)).slice(0, 300)}`,
+      assert.ok(
+        allowed.includes(error.status),
+        `${label}: expected HTTP ${allowed.join(" or ")}, got ${error.status} ${clean(JSON.stringify(error.body)).slice(0, 300)}`,
       );
       return error;
     }
@@ -179,7 +189,7 @@ export async function apiChecks({
   }
 
   async function headOf(repo, branch = "main") {
-    const refs = await client.refs(repo);
+    const refs = await reader.refs(repo);
     return (
       refs.refs.find((ref) => ref.name === `refs/heads/${branch}`)?.oid ?? null
     );
@@ -209,9 +219,9 @@ export async function apiChecks({
 
   // Every check sets up lazily, so name filters can select any subset.
   const apiCheck = (name, run) =>
-    check(name, async () => {
+    check(name, async (context) => {
       await setup();
-      await run();
+      await run(context);
     });
 
   const repo = repoId("api");
@@ -263,153 +273,214 @@ export async function apiChecks({
       await rejects(call(), 404, `${label} on unknown repo`);
   });
 
-  await apiCheck("API: commit to empty repo, git clone matches", async () => {
+  await apiCheck("API: create repo and repository tokens", async () => {
     const created = await client.createRepo(repo);
     remoteUrl = created.remote_url;
     assert.equal(remoteUrl, new URL(`/${repo}.git`, baseUrl).href);
-    const before = Date.now();
-    first = await client.commit(repo, {
-      idempotencyKey: key("initial"),
-      branch: "main",
-      expectedHead: null,
-      message,
-      author,
-      changes: Object.entries(files).map(([path, bytes]) =>
-        putChange(path, bytes, path === "bin/run.sh" ? true : undefined),
-      ),
+    const write = await client.createToken(repo, { access: "write" });
+    const read = await client.createToken(repo, {
+      access: "read",
+      expiresAt: new Date(Date.now() + 60 * 60_000),
     });
-    assert.match(first.commit, /^[0-9a-f]{40}$/);
-    assert.match(first.tree, /^[0-9a-f]{40}$/);
-    assert.equal(first.branch, "main");
-    assert.deepEqual(first.parents, []);
-    assert.equal(typeof first.operation_id, "string");
-    await git(["clone", "-q", remoteUrl, clone]);
-    assert.equal(
-      await gitText(["rev-parse", "HEAD"], { cwd: clone }),
-      first.commit,
-    );
-    assert.equal(
-      await gitText(["rev-parse", "HEAD^{tree}"], { cwd: clone }),
-      first.tree,
-    );
-    for (const [path, bytes] of Object.entries(files))
-      assert.deepEqual(await readFile(join(clone, path)), bytes, path);
-    assert.ok(
-      (await lstat(join(clone, "bin/run.sh"))).mode & 0o100,
-      "bin/run.sh executable",
-    );
-    assert.match(
-      await gitText(["ls-tree", "HEAD", "bin/run.sh"], { cwd: clone }),
-      /^100755 blob /,
-    );
-    const [an, ae, cn, ce, at, ...body] = (
-      await gitText(["log", "-1", "--format=%an%n%ae%n%cn%n%ce%n%aI%n%B"], {
-        cwd: clone,
-      })
-    ).split("\n");
+    for (const created of [write, read]) {
+      secrets.add(created.token);
+      assert.match(created.token, /^lgt_[0-9a-f]{16}_/);
+    }
+    const listed = await client.listTokens(repo);
     assert.deepEqual(
-      [an, ae, cn, ce],
-      [author.name, author.email, author.name, author.email],
+      listed.map((t) => t.id).sort(),
+      [write.id, read.id].sort(),
     );
-    assert.equal(body.join("\n").trim(), message);
-    assert.match(at, /(\+00:00|Z)$/, `author time ${at} is not UTC`);
-    const skew = Math.abs(Date.parse(at) - before);
-    assert.ok(
-      skew < 10 * 60_000,
-      `author time ${at} is ${skew} ms from local time`,
+    assert.ok(!JSON.stringify(listed).includes("lgt_"), "list leaks a secret");
+    writer = new sdk.Litegit({
+      baseUrl,
+      token: write.token,
+      fetch: timedFetch,
+    });
+    reader = new sdk.Litegit({ baseUrl, token: read.token, fetch: timedFetch });
+    assert.equal((await reader.getRepo(repo)).id, repo);
+    await rejects(
+      reader.listTokens(repo),
+      403,
+      "token management with a read token",
     );
-    await fsck(clone);
+    await rejects(
+      writer.createRepo(repoId("by-token")),
+      401,
+      "create repo with a token",
+    );
+    // Git interop pushes as the write token.
+    env.LITEGIT_E2E_PASSWORD = write.token;
   });
+
+  await apiCheck("API: read token cannot commit (403 or 401)", async () => {
+    const before = await git(["ls-remote", remoteUrl]);
+    const error = await rejects(
+      reader.commit(repo, {
+        idempotencyKey: key("read-only"),
+        branch: "main",
+        expectedHead: null,
+        message: "Should be denied",
+        author,
+        changes: [putChange("denied.txt", "denied")],
+      }),
+      [403, 401],
+      "commit with a read token",
+    );
+    assert.equal(typeof error.code, "string");
+    assert.equal((await git(["ls-remote", remoteUrl])).stdout, before.stdout);
+  });
+
+  await apiCheck(
+    "API: commit to empty repo, git clone matches (needs Stage 2 server, clone)",
+    async () => {
+      const before = Date.now();
+      first = await writer.commit(repo, {
+        idempotencyKey: key("initial"),
+        branch: "main",
+        expectedHead: null,
+        message,
+        author,
+        changes: Object.entries(files).map(([path, bytes]) =>
+          putChange(path, bytes, path === "bin/run.sh" ? true : undefined),
+        ),
+      });
+      assert.match(first.commit, /^[0-9a-f]{40}$/);
+      assert.match(first.tree, /^[0-9a-f]{40}$/);
+      assert.equal(first.branch, "main");
+      assert.deepEqual(first.parents, []);
+      assert.equal(typeof first.operation_id, "string");
+      await git(["clone", "-q", remoteUrl, clone]);
+      assert.equal(
+        await gitText(["rev-parse", "HEAD"], { cwd: clone }),
+        first.commit,
+      );
+      assert.equal(
+        await gitText(["rev-parse", "HEAD^{tree}"], { cwd: clone }),
+        first.tree,
+      );
+      for (const [path, bytes] of Object.entries(files))
+        assert.deepEqual(await readFile(join(clone, path)), bytes, path);
+      assert.ok(
+        (await lstat(join(clone, "bin/run.sh"))).mode & 0o100,
+        "bin/run.sh executable",
+      );
+      assert.match(
+        await gitText(["ls-tree", "HEAD", "bin/run.sh"], { cwd: clone }),
+        /^100755 blob /,
+      );
+      const [an, ae, cn, ce, at, ...body] = (
+        await gitText(["log", "-1", "--format=%an%n%ae%n%cn%n%ce%n%aI%n%B"], {
+          cwd: clone,
+        })
+      ).split("\n");
+      assert.deepEqual(
+        [an, ae, cn, ce],
+        [author.name, author.email, author.name, author.email],
+      );
+      assert.equal(body.join("\n").trim(), message);
+      assert.match(at, /(\+00:00|Z)$/, `author time ${at} is not UTC`);
+      const skew = Math.abs(Date.parse(at) - before);
+      assert.ok(
+        skew < 10 * 60_000,
+        `author time ${at} is ${skew} ms from local time`,
+      );
+      await fsck(clone);
+    },
+  );
 
   let pushed;
   let older;
-  await apiCheck("API: read refs and files", async () => {
-    await symlink("nested/deep/path/data.txt", join(clone, "link"));
-    await writeFile(join(clone, "pushed.txt"), "pushed by git\n");
-    await git(["add", "-A"], { cwd: clone });
-    await git(["commit", "-q", "-m", "Add symlink via git"], { cwd: clone });
-    await git(["push", "-q", "origin", "main"], { cwd: clone });
-    await git(["push", "-q", "origin", "main:feature"], { cwd: clone });
-    pushed = await gitText(["rev-parse", "HEAD"], { cwd: clone });
-    older = first.commit;
-    const refs = await client.refs(repo);
-    assert.equal(refs.head, "refs/heads/main");
-    assert.deepEqual(
-      Object.fromEntries(refs.refs.map((ref) => [ref.name, ref.oid])),
-      { "refs/heads/main": pushed, "refs/heads/feature": pushed },
-    );
-    const blob = (rev, path) =>
-      gitText(["rev-parse", `${rev}:${path}`], { cwd: clone });
-    for (const [ref, path, mode, bytes, commit] of [
-      [
-        "main",
-        "nested/deep/path/data.txt",
-        "100644",
-        files["nested/deep/path/data.txt"],
-        pushed,
-      ],
-      ["main", "bin/run.sh", "100755", files["bin/run.sh"], pushed],
-      [
-        "main",
-        "assets/random.bin",
-        "100644",
-        files["assets/random.bin"],
-        pushed,
-      ],
-      [
-        "main",
-        "link",
-        "120000",
-        Buffer.from("nested/deep/path/data.txt"),
-        pushed,
-      ],
-      [
-        "refs/heads/feature",
-        "pushed.txt",
-        "100644",
-        Buffer.from("pushed by git\n"),
-        pushed,
-      ],
-      [older, "README.md", "100644", files["README.md"], older],
-    ]) {
-      const label = `${ref}:${path}`;
-      const file = await client.readFile(repo, { ref, path });
-      assert.deepEqual(Buffer.from(file.bytes), bytes, `${label} bytes`);
-      assert.equal(file.mode, mode, `${label} mode`);
-      assert.equal(file.commit, commit, `${label} commit`);
-      assert.equal(file.blob, await blob(commit, path), `${label} blob`);
-    }
-    const response = await request(
-      `/api/v1/repos/${repo}/files?ref=main&path=README.md`,
-    );
-    assert.equal(response.status, 200);
-    assert.match(
-      response.headers.get("content-type") ?? "",
-      /^application\/octet-stream/,
-    );
-    await response.body?.cancel();
-    for (const [ref, path] of [
-      [older, "pushed.txt"],
-      ["main", "missing.txt"],
-      ["no-such-branch", "README.md"],
-      ["0".repeat(40), "README.md"],
-    ]) {
-      const error = await rejects(
-        client.readFile(repo, { ref, path }),
-        404,
-        `${ref}:${path}`,
+  await apiCheck(
+    "API: read refs and files (needs Stage 2 server, clone)",
+    async () => {
+      await symlink("nested/deep/path/data.txt", join(clone, "link"));
+      await writeFile(join(clone, "pushed.txt"), "pushed by git\n");
+      await git(["add", "-A"], { cwd: clone });
+      await git(["commit", "-q", "-m", "Add symlink via git"], { cwd: clone });
+      await git(["push", "-q", "origin", "main"], { cwd: clone });
+      await git(["push", "-q", "origin", "main:feature"], { cwd: clone });
+      pushed = await gitText(["rev-parse", "HEAD"], { cwd: clone });
+      older = first.commit;
+      const refs = await reader.refs(repo);
+      assert.equal(refs.head, "refs/heads/main");
+      assert.deepEqual(
+        Object.fromEntries(refs.refs.map((ref) => [ref.name, ref.oid])),
+        { "refs/heads/main": pushed, "refs/heads/feature": pushed },
       );
-      assert.equal(error.code, "not_found", `${ref}:${path} error code`);
-    }
-    await rejects(
-      client.readFile(repo, { ref: "main", path: "../README.md" }),
-      400,
-      "invalid read path",
-    );
-  });
+      const blob = (rev, path) =>
+        gitText(["rev-parse", `${rev}:${path}`], { cwd: clone });
+      for (const [ref, path, mode, bytes, commit] of [
+        [
+          "main",
+          "nested/deep/path/data.txt",
+          "100644",
+          files["nested/deep/path/data.txt"],
+          pushed,
+        ],
+        ["main", "bin/run.sh", "100755", files["bin/run.sh"], pushed],
+        [
+          "main",
+          "assets/random.bin",
+          "100644",
+          files["assets/random.bin"],
+          pushed,
+        ],
+        [
+          "main",
+          "link",
+          "120000",
+          Buffer.from("nested/deep/path/data.txt"),
+          pushed,
+        ],
+        [
+          "refs/heads/feature",
+          "pushed.txt",
+          "100644",
+          Buffer.from("pushed by git\n"),
+          pushed,
+        ],
+        [older, "README.md", "100644", files["README.md"], older],
+      ]) {
+        const label = `${ref}:${path}`;
+        const file = await reader.readFile(repo, { ref, path });
+        assert.deepEqual(Buffer.from(file.bytes), bytes, `${label} bytes`);
+        assert.equal(file.mode, mode, `${label} mode`);
+        assert.equal(file.commit, commit, `${label} commit`);
+        assert.equal(file.blob, await blob(commit, path), `${label} blob`);
+      }
+      const response = await request(
+        `/api/v1/repos/${repo}/files?ref=main&path=README.md`,
+      );
+      assert.equal(response.status, 200);
+      assert.match(
+        response.headers.get("content-type") ?? "",
+        /^application\/octet-stream/,
+      );
+      await response.body?.cancel();
+      for (const [ref, path] of [
+        [older, "pushed.txt"],
+        ["main", "missing.txt"],
+        ["no-such-branch", "README.md"],
+        ["0".repeat(40), "README.md"],
+      ]) {
+        const error = await rejects(
+          reader.readFile(repo, { ref, path }),
+          404,
+          `${ref}:${path}`,
+        );
+        assert.equal(error.code, "not_found", `${ref}:${path} error code`);
+      }
+      await rejects(
+        reader.readFile(repo, { ref: "main", path: "../README.md" }),
+        400,
+        "invalid read path",
+      );
+    },
+  );
 
   const commitOn = (expectedHead, changes, idempotencyKey = key("commit")) =>
-    client.commit(repo, {
+    writer.commit(repo, {
       idempotencyKey,
       branch: "main",
       expectedHead,
@@ -418,245 +489,274 @@ export async function apiChecks({
       changes,
     });
 
-  await apiCheck("API: stale expected_head is 409, ref unchanged", async () => {
-    for (const expectedHead of [older, null]) {
-      const error = await rejects(
-        commitOn(expectedHead, [putChange("stale.txt", "stale")]),
-        409,
-        `expected_head ${expectedHead}`,
-      );
-      assert.ok(error instanceof sdk.ConflictError, "ConflictError type");
-      assert.equal(error.code, "conflict");
-      assert.equal(error.currentHead, pushed);
-      assert.equal(await headOf(repo), pushed, "ref changed after 409");
-    }
-  });
+  await apiCheck(
+    "API: stale expected_head is 409, ref unchanged (needs Stage 2 server)",
+    async () => {
+      for (const expectedHead of [older, null]) {
+        const error = await rejects(
+          commitOn(expectedHead, [putChange("stale.txt", "stale")]),
+          409,
+          `expected_head ${expectedHead}`,
+        );
+        assert.ok(error instanceof sdk.ConflictError, "ConflictError type");
+        assert.equal(error.code, "conflict");
+        assert.equal(error.currentHead, pushed);
+        assert.equal(await headOf(repo), pushed, "ref changed after 409");
+      }
+    },
+  );
 
   let head = pushed;
-  await apiCheck("API: concurrent commits, exactly one 201", async () => {
-    const results = await Promise.allSettled(
-      Array.from({ length: 4 }, (_, i) =>
-        commitOn(head, [putChange(`race/${i}.txt`, `race ${i}`)]),
-      ),
-    );
-    const winners = results.filter((result) => result.status === "fulfilled");
-    assert.equal(
-      winners.length,
-      1,
-      `Expected one 201: ${results.map((result) => (result.status === "fulfilled" ? "201" : `${result.reason.status ?? result.reason.message}`)).join(", ")}`,
-    );
-    for (const result of results)
-      if (result.status === "rejected") {
-        assert.ok(
-          result.reason instanceof sdk.ConflictError,
-          `Loser: ${result.reason.message}`,
-        );
-        assert.equal(result.reason.currentHead, winners[0].value.commit);
-      }
-    head = winners[0].value.commit;
-    assert.deepEqual(winners[0].value.parents, [pushed]);
-    assert.equal(await headOf(repo), head);
-  });
-
-  await apiCheck("API: idempotent replay, 422 reuse, operations", async () => {
-    const idempotencyKey = key("replay");
-    const changes = [putChange("replay.txt", "once")];
-    const original = await commitOn(head, changes, idempotencyKey);
-    head = original.commit;
-    const replay = await commitOn(original.parents[0], changes, idempotencyKey);
-    assert.deepEqual(replay, original, "replay differs from original");
-    assert.equal(
-      await headOf(repo),
-      original.commit,
-      "replay created a commit",
-    );
-    // Replays still return the original after the branch has moved on.
-    head = (await commitOn(head, [putChange("after.txt", "after")])).commit;
-    assert.deepEqual(
-      await commitOn(original.parents[0], changes, idempotencyKey),
-      original,
-      "replay after branch moved",
-    );
-    const reused = await rejects(
-      commitOn(
-        original.parents[0],
-        [putChange("replay.txt", "different")],
-        idempotencyKey,
-      ),
-      422,
-      "same key, different body",
-    );
-    assert.ok(reused instanceof sdk.IdempotencyKeyReusedError);
-    assert.equal(reused.code, "idempotency_key_reused");
-    assert.deepEqual(await client.operation(repo, idempotencyKey), {
-      status: "committed",
-      result: original,
-    });
-    const unknown = await rejects(
-      client.operation(repo, key("unknown")),
-      404,
-      "unknown key",
-    );
-    assert.equal(unknown.code, "not_found");
-    assert.equal(await headOf(repo), head);
-  });
-
-  await apiCheck("API: delete, invalid input 400, oversized 413", async () => {
-    const deleted = await commitOn(head, [
-      { op: "delete", path: "pushed.txt" },
-    ]);
-    head = deleted.commit;
-    await rejects(
-      client.readFile(repo, { ref: "main", path: "pushed.txt" }),
-      404,
-      "deleted file",
-    );
-    const invalidPaths = [
-      "",
-      "a//b",
-      ".",
-      "./a",
-      "a/./b",
-      "..",
-      "../a",
-      "a/..",
-      "/a",
-      "a/",
-      ".git",
-      ".git/config",
-      "a/.GIT/b",
-      "a/.Git",
-      "a\u0000b",
-      "a\\b",
-      "x".repeat(4097),
-    ];
-    for (const path of invalidPaths)
-      await rejects(
-        commitOn(head, [putChange(path, "x")]),
-        400,
-        `put ${JSON.stringify(path).slice(0, 40)}`,
-      );
-    for (const [label, changes] of [
-      ["delete missing", [{ op: "delete", path: "missing.txt" }]],
-      ["duplicate put", [putChange("dup.txt", "a"), putChange("dup.txt", "b")]],
-      [
-        "put and delete same path",
-        [putChange("README.md", "a"), { op: "delete", path: "README.md" }],
-      ],
-      ["parent is a file", [putChange("README.md/child.txt", "x")]],
-    ])
-      await rejects(commitOn(head, changes), 400, label);
-    await rejects(
-      commitOn(head, [putChange("too-big.bin", Buffer.alloc(8 * MiB + 1))]),
-      413,
-      "file over 8 MiB",
-    );
-    await rejects(
-      commitOn(
-        head,
+  await apiCheck(
+    "API: concurrent commits, exactly one 201 (needs Stage 2 server)",
+    async () => {
+      const results = await Promise.allSettled(
         Array.from({ length: 4 }, (_, i) =>
-          putChange(`big/${i}.bin`, Buffer.alloc(7 * MiB, i)),
+          commitOn(head, [putChange(`race/${i}.txt`, `race ${i}`)]),
         ),
-      ),
-      413,
-      "JSON body over 32 MiB",
-    );
-    // Malformed requests the typed SDK cannot express.
-    const body = JSON.stringify({
-      branch: "main",
-      expected_head: head,
-      message: "raw",
-      author,
-      changes: [{ op: "put", path: "raw.txt", content_base64: "cmF3" }],
-    });
-    for (const [label, headers, payload] of [
-      ["missing Idempotency-Key", {}, body],
-      ["invalid Idempotency-Key", { "Idempotency-Key": "bad key!" }, body],
-      [
-        "Idempotency-Key over 128",
-        { "Idempotency-Key": "k".repeat(129) },
-        body,
-      ],
-      ["malformed JSON", { "Idempotency-Key": key("raw") }, "{"],
-      [
-        "missing changes",
-        { "Idempotency-Key": key("raw") },
-        JSON.stringify({
-          branch: "main",
-          expected_head: head,
-          message: "m",
-          author,
-        }),
-      ],
-      [
-        "invalid base64",
-        { "Idempotency-Key": key("raw") },
-        body.replace("cmF3", "***"),
-      ],
-    ]) {
-      const response = await request(`/api/v1/repos/${repo}/commits`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...headers },
-        body: payload,
-      });
-      const text = await response.text();
-      assert.equal(
-        response.status,
-        400,
-        `${label}: HTTP ${response.status} ${clean(text).slice(0, 300)}`,
       );
+      const winners = results.filter((result) => result.status === "fulfilled");
       assert.equal(
-        typeof JSON.parse(text).error,
-        "string",
-        `${label}: JSON error`,
+        winners.length,
+        1,
+        `Expected one 201: ${results.map((result) => (result.status === "fulfilled" ? "201" : `${result.reason.status ?? result.reason.message}`)).join(", ")}`,
       );
-    }
-    assert.equal(await headOf(repo), head, "rejected requests moved the ref");
-  });
+      for (const result of results)
+        if (result.status === "rejected") {
+          assert.ok(
+            result.reason instanceof sdk.ConflictError,
+            `Loser: ${result.reason.message}`,
+          );
+          assert.equal(result.reason.currentHead, winners[0].value.commit);
+        }
+      head = winners[0].value.commit;
+      assert.deepEqual(winners[0].value.parents, [pushed]);
+      assert.equal(await headOf(repo), head);
+    },
+  );
 
-  await apiCheck("API: git push, API commit, git fetch and push", async () => {
-    await git(["fetch", "-q", "origin"], { cwd: clone });
-    await git(["reset", "-q", "--hard", "origin/main"], { cwd: clone });
-    await writeFile(join(clone, "from-git.txt"), "git side\n");
-    await git(["add", "-A"], { cwd: clone });
-    await git(["commit", "-q", "-m", "Commit from git"], { cwd: clone });
-    await git(["push", "-q", "origin", "main"], { cwd: clone });
-    const gitCommit = await gitText(["rev-parse", "HEAD"], { cwd: clone });
-    assert.equal(await headOf(repo), gitCommit);
-    const api = await commitOn(gitCommit, [
-      putChange("from-api.txt", "api side\n"),
-      putChange("nested/deep/path/data.txt", "edited by api\n"),
-    ]);
-    assert.deepEqual(api.parents, [gitCommit]);
-    await git(["fetch", "-q", "origin"], { cwd: clone });
-    assert.equal(
-      await gitText(["rev-parse", "origin/main"], { cwd: clone }),
-      api.commit,
-    );
-    await git(["merge", "-q", "--ff-only", "origin/main"], { cwd: clone });
-    assert.equal(
-      await readFile(join(clone, "from-api.txt"), "utf8"),
-      "api side\n",
-    );
-    assert.equal(
-      await readFile(join(clone, "nested/deep/path/data.txt"), "utf8"),
-      "edited by api\n",
-    );
-    assert.equal(
-      await readlink(join(clone, "link")),
-      "nested/deep/path/data.txt",
-    );
-    await fsck(clone);
-    await writeFile(join(clone, "after-api.txt"), "git on top of api\n");
-    await git(["add", "-A"], { cwd: clone });
-    await git(["commit", "-q", "-m", "Commit on top of API"], { cwd: clone });
-    await git(["push", "-q", "origin", "main"], { cwd: clone });
-    const final = await gitText(["rev-parse", "HEAD"], { cwd: clone });
-    assert.equal(await headOf(repo), final);
-    const fresh = join(work, "fresh");
-    await mkdir(dirname(fresh), { recursive: true });
-    await git(["clone", "-q", remoteUrl, fresh]);
-    assert.equal(await gitText(["rev-parse", "HEAD"], { cwd: fresh }), final);
-    await fsck(fresh);
-  });
+  await apiCheck(
+    "API: idempotent replay, 422 reuse, operations (needs Stage 2 server)",
+    async () => {
+      const idempotencyKey = key("replay");
+      const changes = [putChange("replay.txt", "once")];
+      const original = await commitOn(head, changes, idempotencyKey);
+      head = original.commit;
+      const replay = await commitOn(
+        original.parents[0],
+        changes,
+        idempotencyKey,
+      );
+      assert.deepEqual(replay, original, "replay differs from original");
+      assert.equal(
+        await headOf(repo),
+        original.commit,
+        "replay created a commit",
+      );
+      // Replays still return the original after the branch has moved on.
+      head = (await commitOn(head, [putChange("after.txt", "after")])).commit;
+      assert.deepEqual(
+        await commitOn(original.parents[0], changes, idempotencyKey),
+        original,
+        "replay after branch moved",
+      );
+      const reused = await rejects(
+        commitOn(
+          original.parents[0],
+          [putChange("replay.txt", "different")],
+          idempotencyKey,
+        ),
+        422,
+        "same key, different body",
+      );
+      assert.ok(reused instanceof sdk.IdempotencyKeyReusedError);
+      assert.equal(reused.code, "idempotency_key_reused");
+      // Operations are scoped to the token that committed them.
+      for (const other of [reader, client])
+        await rejects(
+          other.operation(repo, idempotencyKey),
+          404,
+          "operation of another token",
+        );
+      assert.deepEqual(await writer.operation(repo, idempotencyKey), {
+        status: "committed",
+        result: original,
+      });
+      const unknown = await rejects(
+        writer.operation(repo, key("unknown")),
+        404,
+        "unknown key",
+      );
+      assert.equal(unknown.code, "not_found");
+      assert.equal(await headOf(repo), head);
+    },
+  );
+
+  await apiCheck(
+    "API: delete, invalid input 400, oversized 413 (needs Stage 2 server)",
+    async () => {
+      const deleted = await commitOn(head, [
+        { op: "delete", path: "pushed.txt" },
+      ]);
+      head = deleted.commit;
+      await rejects(
+        reader.readFile(repo, { ref: "main", path: "pushed.txt" }),
+        404,
+        "deleted file",
+      );
+      const invalidPaths = [
+        "",
+        "a//b",
+        ".",
+        "./a",
+        "a/./b",
+        "..",
+        "../a",
+        "a/..",
+        "/a",
+        "a/",
+        ".git",
+        ".git/config",
+        "a/.GIT/b",
+        "a/.Git",
+        "a\u0000b",
+        "a\\b",
+        "x".repeat(4097),
+      ];
+      for (const path of invalidPaths)
+        await rejects(
+          commitOn(head, [putChange(path, "x")]),
+          400,
+          `put ${JSON.stringify(path).slice(0, 40)}`,
+        );
+      for (const [label, changes] of [
+        ["delete missing", [{ op: "delete", path: "missing.txt" }]],
+        [
+          "duplicate put",
+          [putChange("dup.txt", "a"), putChange("dup.txt", "b")],
+        ],
+        [
+          "put and delete same path",
+          [putChange("README.md", "a"), { op: "delete", path: "README.md" }],
+        ],
+        ["parent is a file", [putChange("README.md/child.txt", "x")]],
+      ])
+        await rejects(commitOn(head, changes), 400, label);
+      await rejects(
+        commitOn(head, [putChange("too-big.bin", Buffer.alloc(8 * MiB + 1))]),
+        413,
+        "file over 8 MiB",
+      );
+      await rejects(
+        commitOn(
+          head,
+          Array.from({ length: 4 }, (_, i) =>
+            putChange(`big/${i}.bin`, Buffer.alloc(7 * MiB, i)),
+          ),
+        ),
+        413,
+        "JSON body over 32 MiB",
+      );
+      // Malformed requests the typed SDK cannot express.
+      const body = JSON.stringify({
+        branch: "main",
+        expected_head: head,
+        message: "raw",
+        author,
+        changes: [{ op: "put", path: "raw.txt", content_base64: "cmF3" }],
+      });
+      for (const [label, headers, payload] of [
+        ["missing Idempotency-Key", {}, body],
+        ["invalid Idempotency-Key", { "Idempotency-Key": "bad key!" }, body],
+        [
+          "Idempotency-Key over 128",
+          { "Idempotency-Key": "k".repeat(129) },
+          body,
+        ],
+        ["malformed JSON", { "Idempotency-Key": key("raw") }, "{"],
+        [
+          "missing changes",
+          { "Idempotency-Key": key("raw") },
+          JSON.stringify({
+            branch: "main",
+            expected_head: head,
+            message: "m",
+            author,
+          }),
+        ],
+        [
+          "invalid base64",
+          { "Idempotency-Key": key("raw") },
+          body.replace("cmF3", "***"),
+        ],
+      ]) {
+        const response = await request(`/api/v1/repos/${repo}/commits`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...headers },
+          body: payload,
+        });
+        const text = await response.text();
+        assert.equal(
+          response.status,
+          400,
+          `${label}: HTTP ${response.status} ${clean(text).slice(0, 300)}`,
+        );
+        assert.equal(
+          typeof JSON.parse(text).error,
+          "string",
+          `${label}: JSON error`,
+        );
+      }
+      assert.equal(await headOf(repo), head, "rejected requests moved the ref");
+    },
+  );
+
+  await apiCheck(
+    "API: git push, API commit, git fetch and push (needs Stage 2 server, clone)",
+    async () => {
+      await git(["fetch", "-q", "origin"], { cwd: clone });
+      await git(["reset", "-q", "--hard", "origin/main"], { cwd: clone });
+      await writeFile(join(clone, "from-git.txt"), "git side\n");
+      await git(["add", "-A"], { cwd: clone });
+      await git(["commit", "-q", "-m", "Commit from git"], { cwd: clone });
+      await git(["push", "-q", "origin", "main"], { cwd: clone });
+      const gitCommit = await gitText(["rev-parse", "HEAD"], { cwd: clone });
+      assert.equal(await headOf(repo), gitCommit);
+      const api = await commitOn(gitCommit, [
+        putChange("from-api.txt", "api side\n"),
+        putChange("nested/deep/path/data.txt", "edited by api\n"),
+      ]);
+      assert.deepEqual(api.parents, [gitCommit]);
+      await git(["fetch", "-q", "origin"], { cwd: clone });
+      assert.equal(
+        await gitText(["rev-parse", "origin/main"], { cwd: clone }),
+        api.commit,
+      );
+      await git(["merge", "-q", "--ff-only", "origin/main"], { cwd: clone });
+      assert.equal(
+        await readFile(join(clone, "from-api.txt"), "utf8"),
+        "api side\n",
+      );
+      assert.equal(
+        await readFile(join(clone, "nested/deep/path/data.txt"), "utf8"),
+        "edited by api\n",
+      );
+      assert.equal(
+        await readlink(join(clone, "link")),
+        "nested/deep/path/data.txt",
+      );
+      await fsck(clone);
+      await writeFile(join(clone, "after-api.txt"), "git on top of api\n");
+      await git(["add", "-A"], { cwd: clone });
+      await git(["commit", "-q", "-m", "Commit on top of API"], { cwd: clone });
+      await git(["push", "-q", "origin", "main"], { cwd: clone });
+      const final = await gitText(["rev-parse", "HEAD"], { cwd: clone });
+      assert.equal(await headOf(repo), final);
+      const fresh = join(work, "fresh");
+      await mkdir(dirname(fresh), { recursive: true });
+      await git(["clone", "-q", remoteUrl, fresh]);
+      assert.equal(await gitText(["rev-parse", "HEAD"], { cwd: fresh }), final);
+      await fsck(fresh);
+    },
+  );
 }

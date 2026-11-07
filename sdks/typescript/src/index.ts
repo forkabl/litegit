@@ -8,6 +8,17 @@ export type Person = components["schemas"]["Person"];
 export type CommitResult = components["schemas"]["CommitResult"];
 export type Operation = components["schemas"]["Operation"];
 export type FileMode = components["schemas"]["FileMode"];
+export type Token = components["schemas"]["Token"];
+export type CreatedToken = components["schemas"]["CreatedToken"];
+export type RestoreResult = components["schemas"]["RestoreResult"];
+export type RebuildResult = components["schemas"]["RebuildResult"];
+
+export interface TokenInput {
+  access: "read" | "write";
+  /** Write tokens only, for example `["refs/heads/agent/"]`. */
+  refPrefixes?: string[];
+  expiresAt?: Date | string;
+}
 
 export interface LitegitOptions {
   /** Worker origin, for example `https://litegit.example.workers.dev`. */
@@ -173,6 +184,66 @@ export class Litegit {
       },
     );
     return ok(data, error, response, "commit");
+  }
+
+  /** Admin token only. The returned `token` secret is shown only once. */
+  async createToken(id: string, input: TokenInput): Promise<CreatedToken> {
+    const { data, error, response } = await this.raw.POST(
+      "/api/v1/repos/{id}/tokens",
+      {
+        params: { path: { id } },
+        body: {
+          access: input.access,
+          ...(input.refPrefixes ? { ref_prefixes: input.refPrefixes } : {}),
+          ...(input.expiresAt
+            ? {
+                expires_at:
+                  input.expiresAt instanceof Date
+                    ? input.expiresAt.toISOString()
+                    : input.expiresAt,
+              }
+            : {}),
+        },
+      },
+    );
+    return ok(data, error, response, "createToken");
+  }
+
+  async listTokens(id: string): Promise<Token[]> {
+    const { data, error, response } = await this.raw.GET(
+      "/api/v1/repos/{id}/tokens",
+      { params: { path: { id } } },
+    );
+    return ok(data, error, response, "listTokens").tokens;
+  }
+
+  /** Revocation applies to every later request. */
+  async revokeToken(id: string, tokenId: string): Promise<void> {
+    const { error, response } = await this.raw.DELETE(
+      "/api/v1/repos/{id}/tokens/{token_id}",
+      { params: { path: { id, token_id: tokenId } } },
+    );
+    if (!response.ok) ok(undefined, error, response, "revokeToken");
+  }
+
+  /** Point-in-time restore. Admin token only; unavailable locally (501). */
+  async restore(id: string, at: Date | string): Promise<RestoreResult> {
+    const { data, error, response } = await this.raw.POST(
+      "/api/v1/repos/{id}/admin/restore",
+      {
+        params: { path: { id } },
+        body: { at: at instanceof Date ? at.toISOString() : at },
+      },
+    );
+    return ok(data, error, response, "restore");
+  }
+
+  async rebuildObjects(id: string): Promise<RebuildResult> {
+    const { data, error, response } = await this.raw.POST(
+      "/api/v1/repos/{id}/admin/rebuild-objects",
+      { params: { path: { id } } },
+    );
+    return ok(data, error, response, "rebuildObjects");
   }
 
   async operation(id: string, idempotencyKey: string): Promise<Operation> {
