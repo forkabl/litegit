@@ -47,3 +47,8 @@ run = [
 description = "Run only the Git checks against a local or remote Worker"
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Git:"]
+
+[tasks."e2e:stage3"]
+description = "Run only the Stage 3 token, restore, and failure checks"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Stage3:"]

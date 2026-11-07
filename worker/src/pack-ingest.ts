@@ -363,6 +363,108 @@ async function classify(
   });
 }
 
+/** Answers the core's pass-2 range requests from aligned stored-pack windows. */
+async function resolveRanges(
+  indexer: PackIndexer,
+  windows: PackWindows,
+  packBytes: number,
+  sample: () => void,
+): Promise<void> {
+  for (;;) {
+    const json = indexer.next_request();
+    sample();
+    if (json === undefined) break;
+    const { offset, length }: { offset: number; length: number } =
+      JSON.parse(json);
+    if (
+      !Number.isSafeInteger(offset) ||
+      !Number.isSafeInteger(length) ||
+      offset < 0 ||
+      length <= 0 ||
+      offset + length > packBytes
+    ) {
+      throw new PackIngestError(
+        "CoreRange",
+        "Core requested an invalid pack range",
+        500,
+      );
+    }
+    const base = Math.floor(offset / WINDOW_BYTES) * WINDOW_BYTES;
+    const window = await windows.window(base);
+    if (offset + length > base + window.byteLength)
+      throw new PackIngestError(
+        "CoreRange",
+        "Core range crosses cache window",
+        500,
+      );
+    indexer.provide(window.subarray(offset - base, offset - base + length));
+    sample();
+  }
+}
+
+/** Re-indexes a registered pack from the bucket with the same core, range
+ * reads, and classification as ingest, and requires the stored idx to match
+ * byte for byte. Used to rebuild a repository's object table. */
+export async function indexStoredPack(
+  packKey: string,
+  idxKey: string,
+  env: Env,
+): Promise<PackEntry[]> {
+  const s3 = new IngestS3(env);
+  const indexer = new PackIndexer(
+    JSON.stringify({ max_compressed_bytes: MAX_PACK_BYTES }),
+  );
+  let output: ReturnType<PackIndexer["finish"]> | undefined;
+  const sample = () => {};
+  try {
+    const response = await checked(await s3.request("GET", packKey));
+    let packBytes = 0;
+    if (!response.body) throw indexError("Stored pack has no body");
+    for await (const chunk of response.body) {
+      for (let offset = 0; offset < chunk.byteLength; offset += CHUNK_BYTES)
+        indexer.push(chunk.subarray(offset, offset + CHUNK_BYTES));
+      packBytes += chunk.byteLength;
+    }
+    indexer.end_input();
+    const windows = new PackWindows(s3, packKey, packBytes);
+    await resolveRanges(indexer, windows, packBytes, sample);
+    output = indexer.finish();
+    const summary: Summary = JSON.parse(output.summary());
+    const idx = output.idx();
+    const storedIdx = new Uint8Array(
+      await (await checked(await s3.request("GET", idxKey))).arrayBuffer(),
+    );
+    if (
+      storedIdx.byteLength !== idx.byteLength ||
+      storedIdx.some((byte, i) => byte !== idx[i])
+    )
+      throw new PackIngestError(
+        "IndexMismatch",
+        "Re-indexed pack does not match its stored idx",
+        500,
+      );
+    const entries = await classify(idx, packBytes, windows);
+    if (entries.length !== summary.objects)
+      throw indexError("Index and summary object counts differ");
+    return entries;
+  } catch (error) {
+    if (error instanceof PackIngestError) throw error;
+    const typed = coreError(error);
+    if (typed) throw typed;
+    console.error(
+      JSON.stringify({
+        event: "pack-reindex-failed",
+        packKey,
+        reason: describeError(error),
+      }),
+    );
+    throw new PackIngestError("Storage", "Stored pack re-index failed", 502);
+  } finally {
+    output?.free();
+    indexer.free();
+  }
+}
+
 /** Caller authenticates and registers the returned objects before moving refs.
  * Each call owns unique keys, including retries and concurrent calls sharing a prefix.
  */
@@ -430,36 +532,7 @@ export async function ingestPack(
     await s3.upload(packKey, indexed, ctx);
     const pass1End = performance.now();
     const windows = new PackWindows(s3, packKey, packBytes);
-    for (;;) {
-      const json = indexer.next_request();
-      sample();
-      if (json === undefined) break;
-      const { offset, length }: { offset: number; length: number } =
-        JSON.parse(json);
-      if (
-        !Number.isSafeInteger(offset) ||
-        !Number.isSafeInteger(length) ||
-        offset < 0 ||
-        length <= 0 ||
-        offset + length > packBytes
-      ) {
-        throw new PackIngestError(
-          "CoreRange",
-          "Core requested an invalid pack range",
-          500,
-        );
-      }
-      const base = Math.floor(offset / WINDOW_BYTES) * WINDOW_BYTES;
-      const window = await windows.window(base);
-      if (offset + length > base + window.byteLength)
-        throw new PackIngestError(
-          "CoreRange",
-          "Core range crosses cache window",
-          500,
-        );
-      indexer.provide(window.subarray(offset - base, offset - base + length));
-      sample();
-    }
+    await resolveRanges(indexer, windows, packBytes, sample);
     output = indexer.finish();
     sample();
     const summary: Summary = JSON.parse(output.summary());

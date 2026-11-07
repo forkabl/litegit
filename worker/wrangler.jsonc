@@ -5,6 +5,8 @@
   "compatibility_date": "2026-11-07",
   // Pack indexing is CPU-heavy. Paid-plan POC ceiling; wall/S3 time is separate.
   "limits": { "cpu_ms": 300000 },
+  // Development hooks need ENVIRONMENT=dev, set only in local env files.
+  "vars": { "ENVIRONMENT": "production" },
   "secrets": {
     "required": [
       "ADMIN_TOKEN",

@@ -1,4 +1,4 @@
-import { ingestPack } from "../pack-ingest";
+import { ingestPack, MAX_PACK_BYTES } from "../pack-ingest";
 import { type ObjectRow, PackNotImplementedError, REPO_ID } from "./types";
 
 export interface IngestedPack {
@@ -54,16 +54,23 @@ export class S3PackIngest implements PackIngest {
           if (next.done) controller.close();
           else controller.enqueue(next.value);
         },
-        cancel: (reason) => reader.cancel(reason),
+        // Not forwarded: a failed ingest drains the input below instead.
+        cancel: () => {},
       },
       { highWaterMark: 0 },
     );
-    const result = await ingestPack(
-      body,
-      `repos/${this.repoId}/packs`,
-      this.env,
-      this.ctx,
-    );
+    let result: Awaited<ReturnType<typeof ingestPack>>;
+    try {
+      result = await ingestPack(
+        body,
+        `repos/${this.repoId}/packs`,
+        this.env,
+        this.ctx,
+      );
+    } catch (error) {
+      await drain(reader);
+      throw error;
+    }
     const packId = result.packKey.slice(
       result.packKey.lastIndexOf("/") + 1,
       -".pack".length,
@@ -83,6 +90,23 @@ export class S3PackIngest implements PackIngest {
         }),
       ),
     };
+  }
+}
+
+/** Discards the rest of a rejected upload, up to MAX_PACK_BYTES, so the client
+ * finishes sending and reads the status report instead of a broken pipe. */
+async function drain(reader: ReadableStreamDefaultReader<Uint8Array>) {
+  let discarded = 0;
+  try {
+    while (discarded <= MAX_PACK_BYTES) {
+      const next = await reader.read();
+      if (next.done) return;
+      discarded += next.value.byteLength;
+    }
+  } catch {
+    /* The client may have gone away. */
+  } finally {
+    await reader.cancel().catch(() => {});
   }
 }
 

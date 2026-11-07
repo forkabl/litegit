@@ -2,6 +2,7 @@ import { initSync, Sha1Hasher } from "../../core/pkg/litegit_core.js";
 import coreModule from "../../core/pkg/litegit_core_bg.wasm";
 import { repositoryApi } from "./api";
 import { authorized } from "./auth";
+import { devHooksEnabled } from "./dev";
 import { jsonError, methodNotAllowed } from "./errors";
 import { gitRoute } from "./git/service";
 import { diagnosticPack } from "./pack-ingest";
@@ -17,8 +18,27 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ): Promise<Response> {
-    if (/^\/[^/]+\.git(?:\/|$)/.test(new URL(request.url).pathname)) {
+    const rawPath = new URL(request.url).pathname;
+    if (/^\/[^/]+\.git(?:\/|$)/.test(rawPath)) {
       return gitRoute(request, env, ctx);
+    }
+    // The repository API authenticates admin and repository tokens itself.
+    if (rawPath === "/api/v1/repos" || rawPath.startsWith("/api/v1/repos/")) {
+      let apiPath: string;
+      try {
+        apiPath = decodeURIComponent(rawPath);
+      } catch {
+        return jsonError(400, "invalid_path", "Invalid path encoding");
+      }
+      try {
+        return await repositoryApi(request, env, apiPath);
+      } catch {
+        return jsonError(
+          502,
+          "repository_request_failed",
+          "Repository request failed",
+        );
+      }
     }
     if (!(await authorized(request, env.ADMIN_TOKEN))) {
       return jsonError(401, "unauthorized", "Missing or invalid token", {
@@ -30,18 +50,6 @@ export default {
       pathname = decodeURIComponent(new URL(request.url).pathname);
     } catch {
       return jsonError(400, "invalid_path", "Invalid path encoding");
-    }
-
-    if (pathname === "/api/v1/repos" || pathname.startsWith("/api/v1/repos/")) {
-      try {
-        return await repositoryApi(request, env, pathname);
-      } catch {
-        return jsonError(
-          502,
-          "repository_request_failed",
-          "Repository request failed",
-        );
-      }
     }
 
     if (pathname.startsWith("/_diag/packs/")) {
@@ -117,6 +125,28 @@ export default {
           "Storage request failed",
         );
       }
+    }
+
+    const hook =
+      /^\/_diag\/repos\/([a-z0-9-]{1,64})\/(objects|objects\/wipe|faults\/[a-z_]{1,64})$/.exec(
+        pathname,
+      );
+    if (hook?.[1] && hook[2]) {
+      // Admin-authenticated above; also requires ENVIRONMENT=dev.
+      if (!devHooksEnabled(env))
+        return jsonError(404, "not_found", "Not found");
+      const repo = env.REPOSITORIES.getByName(hook[1]);
+      if (hook[2] === "objects") {
+        if (request.method !== "GET") return methodNotAllowed("GET");
+        return Response.json(await repo.objectsDigest());
+      }
+      if (request.method !== "POST") return methodNotAllowed("POST");
+      if (hook[2] === "objects/wipe")
+        return Response.json({ deleted: await repo.wipeObjects() });
+      const fault = hook[2].slice("faults/".length);
+      return (await repo.setFault(fault))
+        ? Response.json({ fault, armed: true })
+        : jsonError(400, "unknown_fault", "Unknown fault");
     }
 
     if (pathname.startsWith("/_diag/repos/")) {

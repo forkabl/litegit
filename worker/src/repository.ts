@@ -12,6 +12,16 @@ import {
   validRefName,
   ZERO_OID,
 } from "./git/types";
+import {
+  fromHex,
+  newToken,
+  TOKEN_PATTERN,
+  type TokenAccess,
+  type TokenDescription,
+  type TokenGrant,
+  toHex,
+  tokenDigest,
+} from "./tokens";
 
 const MIGRATIONS = [
   `CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -36,7 +46,55 @@ const MIGRATIONS = [
    DROP TABLE objects;
    ALTER TABLE objects_v2 RENAME TO objects;
    CREATE INDEX objects_by_pack ON objects(pack_id, offset);`,
+  // Repository tokens, stored as SHA-256 hashes; times are epoch milliseconds.
+  `CREATE TABLE tokens (id TEXT PRIMARY KEY, hash TEXT NOT NULL,
+     access TEXT NOT NULL CHECK (access IN ('read', 'write')),
+     ref_prefixes TEXT, expires_at INTEGER, created_at INTEGER NOT NULL);`,
 ];
+const DEV_FAULTS = new Set(["drop_response_after_commit"]);
+
+export type RestorePreparation =
+  | { ok: true; bookmark: string; undoBookmark: string }
+  | { ok: false; message: string };
+export type RebuildResult =
+  | { ok: true; packs: number; objects: number; refs: number }
+  | { ok: false; error: "conflict" | "verification_failed"; message: string };
+
+// A type alias, not an interface, so it satisfies the SQL row constraint.
+type TokenRow = {
+  id: string;
+  hash: string;
+  access: TokenAccess;
+  ref_prefixes: string | null;
+  expires_at: number | null;
+  created_at: number;
+};
+function describeToken(row: TokenRow): TokenDescription {
+  return {
+    id: row.id,
+    access: row.access,
+    ref_prefixes: row.ref_prefixes ? JSON.parse(row.ref_prefixes) : null,
+    expires_at:
+      row.expires_at === null ? null : new Date(row.expires_at).toISOString(),
+    created_at: new Date(row.created_at).toISOString(),
+  };
+}
+function invalidRow(row: ObjectRow, packSize: number): boolean {
+  return (
+    !OID.test(row.oid) ||
+    row.oid === ZERO_OID ||
+    !Number.isSafeInteger(row.offset) ||
+    !Number.isSafeInteger(row.endOffset) ||
+    row.offset < 12 ||
+    row.endOffset <= row.offset ||
+    row.endOffset > packSize - 20 ||
+    !["commit", "tree", "blob", "tag"].includes(row.type) ||
+    (row.tagTarget !== undefined &&
+      (!OID.test(row.tagTarget) ||
+        row.tagTarget === ZERO_OID ||
+        row.type !== "tag"))
+  );
+}
 const MAX_TAG_DEPTH = 64;
 
 export class Repository extends DurableObject<Env> {
@@ -137,6 +195,8 @@ export class Repository extends DurableObject<Env> {
     packMeta: PackMeta | null,
     objectRows: ObjectRow[],
     refUpdates: RefUpdate[],
+    // Write tokens may be limited to ref prefixes; null means any ref.
+    refPrefixes: readonly string[] | null = null,
   ): Promise<RefResult[]> {
     const rejectAll = (message: string): RefResult[] =>
       refUpdates.map(({ name }) => ({ name, ok: false, message }));
@@ -179,23 +239,9 @@ export class Repository extends DurableObject<Env> {
             packMeta.idxKey !== packMeta.key.replace(/\.pack$/, ".idx")
           )
             return rejectAll("invalid pack metadata");
-          for (const row of objectRows) {
-            if (
-              !OID.test(row.oid) ||
-              row.oid === ZERO_OID ||
-              !Number.isSafeInteger(row.offset) ||
-              !Number.isSafeInteger(row.endOffset) ||
-              row.offset < 12 ||
-              row.endOffset <= row.offset ||
-              row.endOffset > packMeta.size - 20 ||
-              !["commit", "tree", "blob", "tag"].includes(row.type) ||
-              (row.tagTarget !== undefined &&
-                (!OID.test(row.tagTarget) ||
-                  row.tagTarget === ZERO_OID ||
-                  row.type !== "tag"))
-            )
+          for (const row of objectRows)
+            if (invalidRow(row, packMeta.size))
               return rejectAll("invalid object metadata");
-          }
         }
         // Fully peel annotated tags through new rows and stored objects.
         const peeled = new Map<string, string>();
@@ -264,6 +310,10 @@ export class Repository extends DurableObject<Env> {
             }
           }
         }
+        if (refPrefixes)
+          for (const update of refUpdates)
+            if (!refPrefixes.some((prefix) => update.name.startsWith(prefix)))
+              errors.set(update.name, "permission denied");
         for (const name of finalNames) {
           const components = name.split("/");
           for (let i = 1; i < components.length; i++) {
@@ -314,6 +364,277 @@ export class Repository extends DurableObject<Env> {
     } catch {
       return rejectAll("repository transaction failed");
     }
+  }
+
+  /** Peels a stored tag through stored objects only. */
+  private peelStored(oid: string): string | undefined {
+    let current = oid;
+    for (let depth = 0; depth < MAX_TAG_DEPTH; depth++) {
+      const stored = this.object(current);
+      if (!stored) return undefined;
+      if (stored.type !== "tag") return current;
+      if (!stored.tagTarget) return undefined;
+      current = stored.tagTarget;
+    }
+    return undefined;
+  }
+
+  private exists(): boolean {
+    return (
+      this.ctx.storage.sql
+        .exec("SELECT 1 FROM repository WHERE singleton = 1")
+        .toArray().length === 1
+    );
+  }
+
+  // Tokens. Management is admin-only in the Worker.
+  async createToken(
+    access: TokenAccess,
+    refPrefixes: string[] | null,
+    expiresAt: number | null,
+  ): Promise<(TokenDescription & { token: string }) | null> {
+    if (!this.exists()) return null;
+    const { id, token } = newToken();
+    const row: TokenRow = {
+      id,
+      hash: toHex(await tokenDigest(token)),
+      access,
+      ref_prefixes: refPrefixes ? JSON.stringify(refPrefixes) : null,
+      expires_at: expiresAt,
+      created_at: Date.now(),
+    };
+    this.ctx.storage.sql.exec(
+      "INSERT INTO tokens (id, hash, access, ref_prefixes, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      row.id,
+      row.hash,
+      row.access,
+      row.ref_prefixes,
+      row.expires_at,
+      row.created_at,
+    );
+    return { ...describeToken(row), token };
+  }
+
+  async listTokens(): Promise<TokenDescription[] | null> {
+    if (!this.exists()) return null;
+    return this.ctx.storage.sql
+      .exec<TokenRow>("SELECT * FROM tokens ORDER BY created_at, id")
+      .toArray()
+      .map(describeToken);
+  }
+
+  async revokeToken(id: string): Promise<boolean> {
+    return (
+      this.ctx.storage.sql
+        .exec("DELETE FROM tokens WHERE id = ? RETURNING id", id)
+        .toArray().length === 1
+    );
+  }
+
+  /** Returns the grant for a valid, unexpired token of this repository. */
+  async verifyToken(token: string): Promise<TokenGrant | null> {
+    const id = TOKEN_PATTERN.exec(token)?.[1];
+    const supplied = await tokenDigest(token);
+    const row = id
+      ? this.ctx.storage.sql
+          .exec<TokenRow>("SELECT * FROM tokens WHERE id = ?", id)
+          .toArray()[0]
+      : undefined;
+    // Compare a digest even for unknown IDs so both paths do the same work.
+    const expected = row ? fromHex(row.hash) : new Uint8Array(32);
+    const matches = crypto.subtle.timingSafeEqual(supplied, expected);
+    if (!row || !matches || !this.exists()) return null;
+    if (row.expires_at !== null && row.expires_at <= Date.now()) return null;
+    return {
+      id: row.id,
+      access: row.access,
+      refPrefixes: row.ref_prefixes ? JSON.parse(row.ref_prefixes) : null,
+    };
+  }
+
+  async tokenIds(): Promise<string[]> {
+    return this.ctx.storage.sql
+      .exec<{ id: string }>("SELECT id FROM tokens")
+      .toArray()
+      .map((row) => row.id);
+  }
+
+  /** After a restore, removes tokens that did not exist just before it, so
+   * tokens revoked after the restore point are not revived. */
+  async reconcileTokens(liveIds: string[]): Promise<number> {
+    const live = new Set(liveIds);
+    let removed = 0;
+    for (const id of await this.tokenIds())
+      if (!live.has(id)) {
+        this.ctx.storage.sql.exec("DELETE FROM tokens WHERE id = ?", id);
+        removed++;
+      }
+    return removed;
+  }
+
+  // Point-in-time recovery: https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api
+  async prepareRestore(at: number): Promise<RestorePreparation> {
+    try {
+      const bookmark = await this.ctx.storage.getBookmarkForTime(at);
+      const undoBookmark =
+        await this.ctx.storage.onNextSessionRestoreBookmark(bookmark);
+      return { ok: true, bookmark, undoBookmark };
+    } catch (error) {
+      return {
+        ok: false,
+        message: (error instanceof Error ? error.message : String(error)).slice(
+          0,
+          200,
+        ),
+      };
+    }
+  }
+
+  /** Restarts the object so a prepared restore takes effect. Callers see
+   * this call fail, then use a new stub. */
+  async restart(): Promise<void> {
+    this.ctx.abort("restore");
+  }
+
+  async listPacks(): Promise<
+    {
+      id: string;
+      key: string;
+      idxKey: string;
+      objectCount: number;
+      size: number;
+    }[]
+  > {
+    return this.ctx.storage.sql
+      .exec<{
+        id: string;
+        key: string;
+        idx_key: string;
+        object_count: number;
+        size: number;
+      }>(
+        "SELECT id, key, idx_key, object_count, size FROM packs WHERE state = 'live' ORDER BY rowid",
+      )
+      .toArray()
+      .map((row) => ({
+        id: row.id,
+        key: row.key,
+        idxKey: row.idx_key,
+        objectCount: row.object_count,
+        size: row.size,
+      }));
+  }
+
+  /** Replaces the object table with rows re-indexed from every live pack, in
+   * registration order, then verifies it. Any failure leaves it unchanged. */
+  async rebuildObjects(
+    packs: { id: string; rows: ObjectRow[] }[],
+  ): Promise<RebuildResult> {
+    const failure = (
+      error: "conflict" | "verification_failed",
+      message: string,
+    ): RebuildResult => ({ ok: false, error, message });
+    try {
+      return this.ctx.storage.transactionSync(() => {
+        const sql = this.ctx.storage.sql;
+        const live = sql
+          .exec<{ id: string; size: number; object_count: number }>(
+            "SELECT id, size, object_count FROM packs WHERE state = 'live' ORDER BY rowid",
+          )
+          .toArray();
+        if (
+          live.length !== packs.length ||
+          live.some((pack, i) => pack.id !== packs[i]?.id)
+        )
+          return failure("conflict", "The pack set changed during rebuild");
+        sql.exec("DELETE FROM objects");
+        for (const [i, pack] of packs.entries()) {
+          const meta = live[i];
+          if (!meta || pack.rows.length !== meta.object_count)
+            throw new Error(`pack ${pack.id} object count differs`);
+          for (const row of pack.rows) {
+            if (invalidRow(row, meta.size))
+              throw new Error(`pack ${pack.id} has invalid object metadata`);
+            sql.exec(
+              "INSERT INTO objects (oid, pack_id, offset, end_offset, type, tag_target) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(oid) DO NOTHING",
+              row.oid,
+              pack.id,
+              row.offset,
+              row.endOffset,
+              row.type,
+              row.tagTarget ?? null,
+            );
+          }
+        }
+        for (const { oid } of sql
+          .exec<{ oid: string }>("SELECT oid FROM objects WHERE type = 'tag'")
+          .toArray()) {
+          const peeled = this.peelStored(oid);
+          if (peeled)
+            sql.exec(
+              "UPDATE objects SET peeled_oid = ? WHERE oid = ?",
+              peeled,
+              oid,
+            );
+        }
+        const refs = sql
+          .exec<{ name: string; oid: string }>("SELECT name, oid FROM refs")
+          .toArray();
+        for (const ref of refs) {
+          const object = this.object(ref.oid);
+          if (!object) throw new Error(`ref ${ref.name} target is missing`);
+          if (ref.name.startsWith("refs/heads/") && object.type !== "commit")
+            throw new Error(`ref ${ref.name} target is not a commit`);
+          if (object.type === "tag" && !this.peelStored(ref.oid))
+            throw new Error(`ref ${ref.name} tag cannot be peeled`);
+        }
+        const objects = sql
+          .exec<{ count: number }>("SELECT COUNT(*) AS count FROM objects")
+          .one().count;
+        return { ok: true, packs: packs.length, objects, refs: refs.length };
+      });
+    } catch (error) {
+      return failure(
+        "verification_failed",
+        (error instanceof Error ? error.message : String(error)).slice(0, 200),
+      );
+    }
+  }
+
+  // Development-only hooks. The Worker exposes them only when ENVIRONMENT=dev.
+  async wipeObjects(): Promise<number> {
+    return this.ctx.storage.sql.exec("DELETE FROM objects").rowsWritten;
+  }
+
+  /** Row count and a SHA-256 over every object row, for comparing tables. */
+  async objectsDigest(): Promise<{ objects: number; digest: string }> {
+    const rows = this.ctx.storage.sql
+      .exec<Record<string, string | number | null>>(
+        "SELECT oid, pack_id, offset, end_offset, type, tag_target, peeled_oid FROM objects ORDER BY oid",
+      )
+      .toArray();
+    const text = rows.map((row) => Object.values(row).join(" ")).join("\n");
+    return {
+      objects: rows.length,
+      digest: toHex(
+        await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
+      ),
+    };
+  }
+
+  async setFault(name: string): Promise<boolean> {
+    if (!DEV_FAULTS.has(name)) return false;
+    await this.put(`fault:${name}`, "1");
+    return true;
+  }
+
+  /** Consumes a one-shot fault. */
+  async takeFault(name: string): Promise<boolean> {
+    return (
+      this.ctx.storage.sql
+        .exec("DELETE FROM kv WHERE key = ? RETURNING key", `fault:${name}`)
+        .toArray().length === 1
+    );
   }
 
   async put(key: string, value: string): Promise<void> {

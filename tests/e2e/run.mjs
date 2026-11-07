@@ -14,6 +14,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { gitChecks } from "./git.mjs";
+import { stage3 } from "./stage3.mjs";
 import { packChecks, preparePacks } from "./worker-packs.mjs";
 
 const { values } = parseArgs({
@@ -402,6 +403,8 @@ try {
       S3_BUCKET: "litegit-dev",
       S3_ACCESS_KEY_ID: `litegit-${randomBytes(8).toString("hex")}`,
       S3_SECRET_ACCESS_KEY: randomBytes(32).toString("hex"),
+      // Enables the development-only fault and object-table hooks locally.
+      ENVIRONMENT: "dev",
     });
     console.log("Starting local S3 and Wrangler...");
     composeStarted = true;
@@ -881,6 +884,25 @@ try {
       bytes: bytes.length,
     });
   });
+  const stage3Checks = stage3({
+    baseUrl: () => baseUrl,
+    token: config.ADMIN_TOKEN,
+    runId,
+    scratch,
+    target: values.target,
+    check,
+    request,
+    redact,
+    signal: interrupt.signal,
+    s3Xml,
+    xmlValues,
+    waitFor,
+    restartWorker: async (overrides) => {
+      await stopWorker();
+      await startWorker(overrides);
+    },
+  });
+  await stage3Checks.checks();
   await gitChecks({
     baseUrl,
     token: config.ADMIN_TOKEN,
@@ -891,6 +913,7 @@ try {
     redact,
     signal: interrupt.signal,
   });
+  await stage3Checks.cloneChecks();
 } catch (error) {
   failed = true;
   console.error(redact(error.message));

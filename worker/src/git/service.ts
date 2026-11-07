@@ -1,4 +1,5 @@
-import { basicAuthorized } from "../auth";
+import { basicCredential, principalFor } from "../auth";
+import { devHooksEnabled } from "../dev";
 import { PackIngestError } from "../pack-ingest";
 import {
   type PackIngest,
@@ -158,6 +159,9 @@ export async function receivePack(
   repo: DurableObjectStub<import("../repository").Repository>,
   repoId: string,
   ingest: PackIngest,
+  refPrefixes: readonly string[] | null = null,
+  // Dev-only fault: report success to nobody after the commit is durable.
+  dropResponseAfterCommit?: () => Promise<boolean>,
 ): Promise<Response> {
   const reader = new PacketReader(body);
   const updates: RefUpdate[] = [];
@@ -208,7 +212,12 @@ export async function receivePack(
               size: ingested.size,
               state: "live",
             };
-      results = await repo.commitPush(meta, ingested.objects, updates);
+      results = await repo.commitPush(
+        meta,
+        ingested.objects,
+        updates,
+        refPrefixes,
+      );
     } catch (error) {
       // The unpack status is one pkt-line; typed errors carry safe messages.
       unpack =
@@ -223,6 +232,18 @@ export async function receivePack(
         message: "unpacker error",
       }));
     }
+    if (
+      dropResponseAfterCommit &&
+      results.every((result) => result.ok) &&
+      (await dropResponseAfterCommit())
+    )
+      return gitResponse(
+        "git-receive-pack",
+        new ReadableStream({
+          start: (controller) =>
+            controller.error(new Error("Injected lost response")),
+        }),
+      );
     return gitResponse("git-receive-pack", reportStatus(unpack, results, caps));
   } catch (error) {
     return protocolError(
@@ -396,22 +417,28 @@ export async function gitRoute(
   env: Env,
   ctx: ExecutionContext,
 ): Promise<Response> {
-  if (!(await basicAuthorized(request, env.ADMIN_TOKEN)))
-    return errorResponse("Unauthorized", 401, {
-      "WWW-Authenticate": 'Basic realm="litegit"',
-    });
   const url = new URL(request.url);
-  let pathname: string;
+  let pathname: string | undefined;
   try {
     pathname = decodeURIComponent(url.pathname);
   } catch {
-    return errorResponse("Invalid path", 400);
+    pathname = undefined;
   }
-  const match = /^\/([^/]+)\.git(?:\/(.*))?$/.exec(pathname);
-  if (!match?.[1] || !REPO_ID.test(match[1]))
-    return errorResponse("Not found", 404);
-  const repoId = match[1];
-  const path = match[2] ?? "";
+  const match = pathname ? /^\/([^/]+)\.git(?:\/(.*))?$/.exec(pathname) : null;
+  const repoId = match?.[1] && REPO_ID.test(match[1]) ? match[1] : null;
+  const principal = await principalFor(basicCredential(request), env, repoId);
+  if (!principal)
+    return errorResponse("Unauthorized", 401, {
+      "WWW-Authenticate": 'Basic realm="litegit"',
+    });
+  if (!repoId) return errorResponse("Not found", 404);
+  const path = match?.[2] ?? "";
+  const pushing =
+    path === "git-receive-pack" ||
+    (path === "info/refs" &&
+      url.searchParams.get("service") === "git-receive-pack");
+  if (pushing && principal.kind === "token" && principal.access !== "write")
+    return errorResponse("Forbidden: this token is read-only", 403);
   try {
     const repo = env.REPOSITORIES.getByName(repoId);
     const refs = await repo.getRefs();
@@ -456,6 +483,10 @@ export async function gitRoute(
           repo,
           repoId,
           new S3PackIngest(repoId, env, ctx),
+          principal.kind === "token" ? principal.refPrefixes : null,
+          devHooksEnabled(env)
+            ? () => repo.takeFault("drop_response_after_commit")
+            : undefined,
         )
       : await uploadPack(body, repo, refs, new UnimplementedPackSource());
   } catch {
