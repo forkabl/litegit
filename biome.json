@@ -1,7 +1,15 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.6/schema.json",
   "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
-  "files": { "includes": ["worker/**", "tests/e2e/**", "biome.json"] },
+  "files": {
+    "includes": [
+      "worker/**",
+      "tests/e2e/**",
+      "sdks/typescript/**",
+      "!sdks/typescript/src/generated",
+      "biome.json"
+    ]
+  },
   "formatter": { "indentStyle": "space" },
   "linter": { "rules": { "preset": "recommended" } }
 }

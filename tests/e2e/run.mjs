@@ -13,6 +13,7 @@ import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { apiChecks } from "./api.mjs";
 import { gitChecks } from "./git.mjs";
 import { stage3 } from "./stage3.mjs";
 import { packChecks, preparePacks } from "./worker-packs.mjs";
@@ -914,6 +915,16 @@ try {
     signal: interrupt.signal,
   });
   await stage3Checks.cloneChecks();
+  await apiChecks({
+    baseUrl,
+    token: config.ADMIN_TOKEN,
+    runId,
+    scratch,
+    check,
+    request,
+    redact,
+    signal: interrupt.signal,
+  });
 } catch (error) {
   failed = true;
   console.error(redact(error.message));

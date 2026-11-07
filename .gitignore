@@ -6,3 +6,4 @@ target/
 !.dev.vars.example
 .env*
 /worker/worker-configuration.d.ts
+/sdks/typescript/dist/

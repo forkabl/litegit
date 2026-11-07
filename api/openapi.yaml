@@ -1,0 +1,471 @@
+openapi: 3.1.0
+info:
+  title: Litegit API
+  version: 0.2.0
+  summary: Repository, ref, file, and commit operations for Litegit.
+  description: |
+    JSON API for agents. Git clients use smart HTTP on `/<repo-id>.git` with
+    HTTP Basic auth; that protocol is not described here.
+
+    Errors are JSON objects with a machine-readable `error` and an optional
+    human-readable `message`. Requests larger than about 100 MB may be rejected
+    by the Cloudflare edge with a non-JSON 413 before reaching the Worker.
+
+    Contracts: `docs/contract-stage1.md` and `docs/contract-stage2.md`.
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local Wrangler development server
+security:
+  - bearerAuth: []
+tags:
+  - name: repositories
+    description: Create and look up repositories.
+  - name: content
+    description: Read refs and files.
+  - name: commits
+    description: Commit file changes and resolve operations.
+paths:
+  /api/v1/repos:
+    post:
+      operationId: createRepository
+      tags: [repositories]
+      summary: Create a repository
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRepositoryRequest"
+      responses:
+        "201":
+          description: Repository created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Repository"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: A repository with this ID already exists.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: Repository exists
+  /api/v1/repos/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    get:
+      operationId: getRepository
+      tags: [repositories]
+      summary: Look up a repository
+      responses:
+        "200":
+          description: The repository.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Repository"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/repos/{id}/refs:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    get:
+      operationId: getRefs
+      tags: [content]
+      summary: Read the current refs
+      responses:
+        "200":
+          description: The symbolic HEAD and all refs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refs"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/repos/{id}/files:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    get:
+      operationId: readFile
+      tags: [content]
+      summary: Read a file at a ref or commit
+      parameters:
+        - name: ref
+          in: query
+          required: true
+          description: Branch name, full ref name, or 40-hex commit ID.
+          schema:
+            type: string
+            minLength: 1
+          example: main
+        - name: path
+          in: query
+          required: true
+          description: Repository-relative file path.
+          schema:
+            $ref: "#/components/schemas/Path"
+      responses:
+        "200":
+          description: Raw file bytes. For symlinks, the link target.
+          headers:
+            X-Litegit-Commit:
+              description: Commit the ref resolved to.
+              required: true
+              schema:
+                $ref: "#/components/schemas/ObjectId"
+            X-Litegit-Blob:
+              description: Blob ID of the file.
+              required: true
+              schema:
+                $ref: "#/components/schemas/ObjectId"
+            X-Litegit-Mode:
+              description: Git file mode.
+              required: true
+              schema:
+                $ref: "#/components/schemas/FileMode"
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                contentMediaType: application/octet-stream
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: The repository, ref, or path does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotFoundError"
+  /api/v1/repos/{id}/commits:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    post:
+      operationId: createCommit
+      tags: [commits]
+      summary: Commit file changes to a branch
+      description: |
+        The branch must be at `expected_head`; `null` means the branch must not
+        exist yet. A stale head is a conflict, never an overwrite. Author and
+        committer timestamps are server time in UTC. The commit goes through the
+        same Durable Object transaction as a git push.
+
+        A repeated request with the same idempotency key and body, for the same
+        token and repository, replays the original response.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CommitRequest"
+      responses:
+        "201":
+          description: Commit created, or the replay of an earlier response.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitResult"
+        "400":
+          description: |
+            Invalid request: a missing or malformed idempotency key, malformed
+            JSON, an invalid path, deleting a missing path, a duplicate path, or
+            a put whose parent path is a file.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The branch is not at `expected_head`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConflictError"
+        "413":
+          description: The JSON body exceeds 32 MiB or a file exceeds 8 MiB.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: The idempotency key was used with a different body.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyKeyReusedError"
+  /api/v1/repos/{id}/operations/{idempotency_key}:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+      - name: idempotency_key
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/IdempotencyKey"
+    get:
+      operationId: getOperation
+      tags: [commits]
+      summary: Resolve a committed operation by idempotency key
+      responses:
+        "200":
+          description: The committed operation and its original result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Operation"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No committed operation with this key exists for this token and repository.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotFoundError"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Admin token in Stage 2. Repository-scoped tokens arrive in Stage 3.
+  parameters:
+    RepositoryId:
+      name: id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/RepositoryId"
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Scoped to the token and repository, and bound to a hash of the request body.
+      schema:
+        $ref: "#/components/schemas/IdempotencyKey"
+  responses:
+    BadRequest:
+      description: The request is invalid.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: Missing or invalid token.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: The repository does not exist.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    RepositoryId:
+      type: string
+      pattern: "^[a-z0-9-]{1,64}$"
+    IdempotencyKey:
+      type: string
+      pattern: "^[A-Za-z0-9._:-]{1,128}$"
+    ObjectId:
+      type: string
+      pattern: "^[0-9a-f]{40}$"
+    FileMode:
+      type: string
+      enum: ["100644", "100755", "120000"]
+    Path:
+      type: string
+      minLength: 1
+      maxLength: 4096
+      description: |
+        Repository-relative path. Rejected with 400: empty segments, `.`, `..`,
+        a leading or trailing `/`, a `.git` segment in any case, NUL, backslash,
+        or more than 4096 bytes.
+    CreateRepositoryRequest:
+      type: object
+      additionalProperties: false
+      required: [id]
+      properties:
+        id:
+          $ref: "#/components/schemas/RepositoryId"
+    Repository:
+      type: object
+      required: [id, remote_url]
+      properties:
+        id:
+          $ref: "#/components/schemas/RepositoryId"
+        remote_url:
+          type: string
+          format: uri
+          description: Git smart HTTP remote, `<origin>/<repo-id>.git`.
+    Ref:
+      type: object
+      required: [name, oid]
+      properties:
+        name:
+          type: string
+          description: Full ref name, for example `refs/heads/main`.
+        oid:
+          $ref: "#/components/schemas/ObjectId"
+    Refs:
+      type: object
+      required: [head, refs]
+      properties:
+        head:
+          type: string
+          description: Ref that HEAD points to.
+          example: refs/heads/main
+        refs:
+          type: array
+          items:
+            $ref: "#/components/schemas/Ref"
+    Person:
+      type: object
+      additionalProperties: false
+      required: [name, email]
+      properties:
+        name:
+          type: string
+          minLength: 1
+        email:
+          type: string
+    PutChange:
+      type: object
+      additionalProperties: false
+      required: [op, path, content_base64]
+      properties:
+        op:
+          type: string
+          const: put
+        path:
+          $ref: "#/components/schemas/Path"
+        content_base64:
+          type: string
+          contentEncoding: base64
+          description: File content. A file may not exceed 8 MiB.
+        executable:
+          type: boolean
+          default: false
+    DeleteChange:
+      type: object
+      additionalProperties: false
+      required: [op, path]
+      properties:
+        op:
+          type: string
+          const: delete
+        path:
+          $ref: "#/components/schemas/Path"
+    Change:
+      oneOf:
+        - $ref: "#/components/schemas/PutChange"
+        - $ref: "#/components/schemas/DeleteChange"
+      discriminator:
+        propertyName: op
+        mapping:
+          put: "#/components/schemas/PutChange"
+          delete: "#/components/schemas/DeleteChange"
+    CommitRequest:
+      type: object
+      additionalProperties: false
+      required: [branch, expected_head, message, author, changes]
+      properties:
+        branch:
+          type: string
+          minLength: 1
+          example: main
+        expected_head:
+          description: Current branch commit, or null if the branch must not exist yet.
+          oneOf:
+            - $ref: "#/components/schemas/ObjectId"
+            - type: "null"
+        message:
+          type: string
+        author:
+          $ref: "#/components/schemas/Person"
+        committer:
+          $ref: "#/components/schemas/Person"
+        changes:
+          type: array
+          description: Paths must be unique within one request.
+          items:
+            $ref: "#/components/schemas/Change"
+    CommitResult:
+      type: object
+      required: [commit, tree, branch, parents, operation_id]
+      properties:
+        commit:
+          $ref: "#/components/schemas/ObjectId"
+        tree:
+          $ref: "#/components/schemas/ObjectId"
+        branch:
+          type: string
+        parents:
+          type: array
+          items:
+            $ref: "#/components/schemas/ObjectId"
+        operation_id:
+          type: string
+    Operation:
+      type: object
+      required: [status, result]
+      properties:
+        status:
+          type: string
+          const: committed
+        result:
+          $ref: "#/components/schemas/CommitResult"
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: Machine-readable error code.
+        message:
+          type: string
+          description: Human-readable detail.
+    NotFoundError:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - type: object
+          properties:
+            error:
+              type: string
+              const: not_found
+    ConflictError:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - type: object
+          required: [error, current_head]
+          properties:
+            error:
+              type: string
+              const: conflict
+            current_head:
+              description: Current branch commit, or null if the branch does not exist.
+              oneOf:
+                - $ref: "#/components/schemas/ObjectId"
+                - type: "null"
+    IdempotencyKeyReusedError:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - type: object
+          properties:
+            error:
+              type: string
+              const: idempotency_key_reused

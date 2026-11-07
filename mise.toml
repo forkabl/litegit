@@ -14,13 +14,26 @@ run = [
   "wasm-bindgen core/target/wasm32-unknown-unknown/release/litegit_core.wasm --target web --out-dir core/pkg --out-name litegit_core",
 ]
 
+[tasks."sdk:generate"]
+description = "Regenerate the TypeScript SDK types from api/openapi.yaml"
+run = ["npm ci --prefix sdks/typescript", "npm run generate --prefix sdks/typescript"]
+
+[tasks."sdk:build"]
+description = "Install and build the TypeScript SDK"
+run = ["npm ci --prefix sdks/typescript", "npm run build --prefix sdks/typescript"]
+
+[tasks."e2e:api"]
+description = "Run only the agent API checks against a local or remote Worker"
+depends = ["build:core", "sdk:build"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only API:"]
+
 [tasks.dev]
 description = "Build the core and start the local Worker"
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "npm run types --prefix worker", "npm run dev --prefix worker"]
 
 [tasks.check]
-description = "Check formatting, lint, types, and native Rust tests"
+description = "Check formatting, lint, types, native Rust tests, the API spec, and SDK drift"
 depends = ["build:core"]
 run = [
   "cargo fmt --manifest-path core/Cargo.toml --check",
@@ -28,11 +41,13 @@ run = [
   "cargo test --manifest-path core/Cargo.toml --locked",
   "npm ci --prefix worker",
   "npm run check --prefix worker",
+  "npm ci --prefix sdks/typescript",
+  "npm run check --prefix sdks/typescript",
 ]
 
 [tasks.e2e]
 description = "Run the local or remote acceptance suite"
-depends = ["build:core"]
+depends = ["build:core", "sdk:build"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs"]
 
 [tasks."e2e:core"]
