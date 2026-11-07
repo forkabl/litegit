@@ -14,11 +14,14 @@ type Event =
   | { kind: "chunk"; length: number }
   | { kind: "done"; summary: Record<string, number | string> };
 export class S3PackSource implements PackSource {
+  private readonly s3: S3Client;
   constructor(
     private readonly repoId: string,
     private readonly env: Env,
     private readonly repo: Repo,
-  ) {}
+  ) {
+    this.s3 = new S3Client(env);
+  }
   async fullClone(
     wants: readonly string[],
   ): Promise<ReadableStream<Uint8Array> | null> {
@@ -33,7 +36,7 @@ export class S3PackSource implements PackSource {
       const fault =
         devHooksEnabled(this.env) &&
         (await this.repo.takeFault("compact_clone_get"));
-      const response = await new S3Client(this.env).request(
+      const response = await this.s3.request(
         "GET",
         candidate.key + (fault ? ".missing" : ""),
       );
@@ -58,7 +61,9 @@ export class S3PackSource implements PackSource {
     haves: readonly string[],
   ): Promise<ReadableStream<Uint8Array>> {
     const count = await this.repo.packReadObjectCount();
-    const host = new PackReadHost(this.repoId, this.env, this.repo);
+    const host = new PackReadHost(this.repoId, this.env, this.repo, {
+      s3: this.s3,
+    });
     let generator: PackGenerator;
     try {
       generator = new PackGenerator(
@@ -73,16 +78,16 @@ export class S3PackSource implements PackSource {
         }),
       );
     } catch {
-      host.close();
+      await host.close();
       throw new PackGenerationError("cannot initialize pack generator");
     }
     const hostRepoId = this.repoId;
     let live = true;
-    const release = () => {
+    const release = async () => {
       if (live) {
         live = false;
         generator.free();
-        host.close();
+        await host.close();
       }
     };
     return new ReadableStream<Uint8Array>(
@@ -107,7 +112,7 @@ export class S3PackSource implements PackSource {
                 return;
               } else if (event.kind === "done") {
                 controller.close();
-                release();
+                await release();
                 return;
               } else
                 throw new PackGenerationError("unknown pack generator event");
@@ -125,14 +130,18 @@ export class S3PackSource implements PackSource {
                 event: "pack-generation-failed",
                 repoId: hostRepoId,
                 code,
+                message:
+                  error instanceof Error
+                    ? error.message
+                    : String(error).slice(0, 200),
               }),
             );
-            release();
+            await release();
             controller.error(new PackGenerationError("pack generation failed"));
           }
         },
-        cancel() {
-          release();
+        async cancel() {
+          await release();
         },
       },
       { highWaterMark: 0 },
@@ -148,10 +157,12 @@ export async function reachableObjectCount(
   repo: Repo,
   tips: readonly string[],
   requestBudget: number,
+  s3?: S3Client,
 ): Promise<{ objects: number; s3Requests: number; s3ReadBytes: number }> {
   const count = await repo.packReadObjectCount();
   const host = new PackReadHost(repoId, env, repo, {
     requestBudget,
+    ...(s3 ? { s3 } : {}),
     concurrency: 2,
     cacheBytes: 4 * 1024 * 1024,
   });
@@ -183,6 +194,6 @@ export async function reachableObjectCount(
     }
   } finally {
     generator.free();
-    host.close();
+    await host.close();
   }
 }

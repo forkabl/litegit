@@ -67,7 +67,7 @@ export class ObjectStore {
   }
 
   close() {
-    this.host.close();
+    return this.host.close();
   }
 
   private async answer(

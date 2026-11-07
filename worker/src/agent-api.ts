@@ -148,7 +148,7 @@ export async function getFile(
   } catch (error) {
     return readFailure(error);
   } finally {
-    store.close();
+    await store.close();
   }
 }
 
@@ -494,7 +494,7 @@ export async function postCommit(
       throw new RestoreInProgress();
     return builderFailure(error);
   } finally {
-    store.close();
+    await store.close();
   }
   let ingested: Awaited<ReturnType<S3PackIngest["ingest"]>>;
   try {

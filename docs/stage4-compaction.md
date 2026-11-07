@@ -57,7 +57,8 @@
   below 2 GiB; source-size sum is checked before scheduling. The core separately
   bounds metadata/output and rejects depth over 128 during preflight and streaming.
   Unique-count admission happens at `seal()` before ranges or uploads. Failed
-  source sets back off for 24 hours; automatic policy skips those pairs and can
+  source sets back off for 24 hours for deterministic failures (five minutes
+  after exhausted temporary storage failures); automatic policy skips those pairs and can
   merge other eligible pairs. Changed source sets can be tried immediately.
   At most 128 failure fingerprints and 32 recent terminal jobs are retained
   (failed jobs referenced by those 128 entries are also kept). Expired active
@@ -166,6 +167,8 @@ For the existing `litegit-dev` deployment:
    This builds Wasm, deploys `litegit-dev-compaction` first with only the five S3
    secrets, then deploys `litegit-dev` with the private RPC binding. The filtered
    temporary secrets file is removed. Existing DO data and namespaces are reused.
+   Add `--environment dev` only for a development deployment that should expose
+   the dev-only test hooks.
 3. Run the remote E2E and journey commands with the existing remote environment.
    No token setup is needed on the private Worker and no public route is added.
 
@@ -312,3 +315,85 @@ For the existing deployment the final command remains
 `mise run deploy -- --secrets-file /absolute/path/litegit-secrets.json`.
 The task deploys the private compactor before the public Worker, applying the v2
 auth migration on the latter. No deployment, push or remote run was performed.
+
+## Remote I/O incident investigation
+
+The dev deployment was reproduced end to end with tails on both scripts before
+changing behavior. The first Stage 4 run failed on packs of 1,063 and 1,146 bytes:
+the range GET returned HTTP 500, the host was still open, and Content-Range was
+absent. Six direct signed reads of that same object then returned exact HTTP 206
+responses in 83-221 ms. This rules out stored range clamping or a closed host for
+that reproduction. The old client disabled every retry, so transient storage
+responses and header timeouts immediately became fatal pack/job errors and entered
+the deterministic 24-hour source-set backoff. A genuine later R2 response was
+HTTP 429 `ServiceUnavailable`, with one active lease, no queued calls, and zero
+application queue time. It recovered through the retry path. A six-slot deadlock
+was not demonstrated as the cause of the original HTTP 500.
+
+There was also an RPC ownership defect. The compactor forwarded a result received
+from the Repository RPC through its own RPC boundary. Old-version tail events
+showed successful work retained for minutes and eventually canceled (one version
+had 15 canceled calls lasting 1,259-1,578 seconds). The data-only reply version's
+first 15 calls all ended `ok` in 414-1,206 ms. `compact()` now returns a JSON string;
+the alarm decodes and validates it rather than retaining forwarded RPC resources.
+See [RPC lifetime rules](https://developers.cloudflare.com/workers/runtime-apis/rpc/lifecycle/).
+
+- One four-lease budget covers overlapping S3 work, including source reads and
+  multipart parts. A response owns its lease until EOF or cancellation. Request
+  header timers start only after admission. Failure paths drain or abort old
+  attempts before releasing their leases.
+- GET/HEAD/DELETE and replayable PUT bodies have up to three attempts with jittered
+  backoff for transient status/transport failures. Multipart initiation/completion
+  POST is never automatically replayed. Actual attempts count against the S3
+  request budget, including retries. Logs contain safe status/code/ray/timing and
+  queue/active counters, never credentials or object contents.
+- Pack read hosts and ingest read-ahead abort and drain outstanding work on close.
+  Their owners await shutdown. Expected cancellation is distinct from a storage
+  failure, and speculative reads cannot outlive final idx writes or responses.
+- The admin/dev-only `/_diag/io/e2e/<run>/` probe uses real signed storage plus
+  controlled failures. It checks GET/PUT retry, non-replayed POST, a queued fifth
+  request behind four body owners, cancellation, lease release and drained close.
+- The remote recovery fixture now uses the existing Stage 3 drill's measured
+  75-second margins on both sides of its PITR point and polls pending completion.
+  Its former 1.25-second margin produced a separate, reproduced history-not-ready
+  501 on a newly created repository.
+
+The conservative body-owning budget also works with runtimes that count only
+connections waiting for headers. The service-binding call chain shares the
+[platform connection limit](https://developers.cloudflare.com/workers/platform/limits/#simultaneous-open-connections).
+
+### Remote verification (2026-11-08)
+
+Both development scripts were deployed with `--environment dev` using a fresh
+private temporary directory and mode-0600 secrets JSON. The directory and filtered
+compactor secrets file were removed immediately after deployment. The final
+versions stayed unchanged between the two consecutive full runs:
+
+- Public: `8de69f91-bf3c-4ce8-b47a-31ff1db23723`.
+- Compactor: `b1cadc3e-1ad3-4246-9de4-52174d904797`.
+
+| Validation | Result |
+| --- | --- |
+| `mise run check` | Pass |
+| Local I/O regression probe | Pass |
+| Local full suite | 89 passed, 0 failed, 0 skipped |
+| Local journey | 9 passed, 0 failed |
+| Local and remote automatic compaction after data-only RPC change | Pass |
+| Remote Stage 4 group | 14 passed, 0 failed, 0 skipped |
+| Full remote run 1 | 78 passed, 0 failed, 8 local-only skips |
+| Full remote run 2, consecutive on the same versions | 78 passed, 0 failed, the same 8 skips |
+| Final remote journey | 9 passed, 0 failed, 0 skipped; stored-clone header confirmed |
+
+The eight remote skips are existing local-storage inspection, local restart,
+barrier, and PITR fault-image simulations. Real remote PITR ran in both full
+suites. The final compactor version's tail recorded 84 calls, all `ok`, with
+durations from 223 ms to 11,858 ms including the large corpus. No failed range,
+host-close fatal, or header timeout recurred in the two final runs.
+
+Evidence is under `/tmp/litegit-remote-debug.j5eWTu/`: `baseline-stage4.log`,
+`baseline-full.log`, `direct-r2.log`, sanitized `tail-main.log` and
+`tail-compaction.log`, `rpc-lifetimes.json`, `final-full-1.log`,
+`final-full-2.log`, and `final-journey.log`. The final journey transcript is
+`worker/.wrangler/journeys/64b9b2b3-f80a-4973-8554-65d683771ea2.json`.
+Both tail sessions were closed after validation. The user's detailed range and
+side-band diagnostics, plus the dev-deployment option, were preserved.

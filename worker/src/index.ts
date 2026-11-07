@@ -13,6 +13,7 @@ import {
   RestoreInProgress,
 } from "./restore-state";
 import { S3Client } from "./s3";
+import { storageProbe } from "./s3-probe";
 
 export { Repository } from "./repository";
 export { RepositoryAuth } from "./repository-auth";
@@ -103,6 +104,13 @@ const handler = {
       }
       if (request.method !== "GET") return methodNotAllowed("GET");
       return Response.json(await repo.securityState());
+    }
+
+    if (pathname.startsWith("/_diag/io/")) {
+      if (!devHooksEnabled(env))
+        return jsonError(404, "not_found", "Not found");
+      if (request.method !== "POST") return methodNotAllowed("POST");
+      return storageProbe(pathname.slice("/_diag/io/".length), env);
     }
 
     if (pathname.startsWith("/_diag/packs/")) {

@@ -556,6 +556,26 @@ try {
         }
       }
     });
+    await check(
+      "S3 I/O: shared budget, retries, cancellation and close",
+      async ({ skip }) => {
+        const response = await request(`/_diag/io/${prefix}`, {
+          method: "POST",
+        });
+        if (response.status === 404) {
+          skip("requires dev hooks");
+          return;
+        }
+        assert.equal(response.status, 200, await response.clone().text());
+        const value = await response.json();
+        assert.equal(value.peak, 4);
+        assert.equal(value.active, 0);
+        assert.equal(value.queued, 0);
+        assert.ok(value.retries >= 2);
+        assert.equal(value.postCalls, 1);
+        assert.equal(value.closed, true);
+      },
+    );
     await check("Auth: admin token", async () => {
       const response = await request("/missing");
       assert.equal(response.status, 404);

@@ -12,11 +12,14 @@ const { values } = parseArgs({
     plan: { type: "boolean" },
     "main-name": { type: "string" },
     "compaction-name": { type: "string" },
+    environment: { type: "string" },
   },
 });
 const config = await configurations({
   mainName: values["main-name"],
   compactionName: values["compaction-name"],
+  // Development deployments can enable dev-only hooks with --environment dev.
+  vars: values.environment ? { ENVIRONMENT: values.environment } : undefined,
 });
 const main = JSON.parse(await readFile(config.main, "utf8"));
 const compaction = JSON.parse(await readFile(config.compaction, "utf8"));

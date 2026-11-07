@@ -1,4 +1,17 @@
 import { AwsClient } from "aws4fetch";
+import { StorageBudget, StorageCancelled } from "./s3-io";
+
+export { StorageCancelled } from "./s3-io";
+export class StorageFailure extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+    readonly status: number | null = null,
+  ) {
+    super(message);
+    this.name = "StorageFailure";
+  }
+}
 
 export type StorageEnv = Pick<
   Env,
@@ -36,6 +49,9 @@ function escapeXml(value: string): string {
 
 export class S3Client {
   private readonly aws: AwsClient;
+  readonly budget = new StorageBudget();
+  requests = 0;
+  retries = 0;
 
   constructor(private readonly env: StorageEnv) {
     this.aws = new AwsClient({
@@ -55,6 +71,106 @@ export class S3Client {
     return url;
   }
 
+  /** A test seam for injecting transport failures before real signed S3 I/O. */
+  protected send(request: Request): Promise<Response> {
+    return fetch(request);
+  }
+
+  private lease(
+    response: Response,
+    release: () => void,
+    signal: AbortSignal,
+    cancelled: () => Error,
+    stop: () => void,
+  ): Response {
+    if (!response.body) {
+      stop();
+      release();
+      return response;
+    }
+    const reader = response.body.getReader();
+    let live = true;
+    let released = false;
+    let control: ReadableStreamDefaultController<Uint8Array>;
+    const done = () => {
+      if (released) return;
+      released = true;
+      live = false;
+      signal.removeEventListener("abort", cancel);
+      stop();
+      release();
+    };
+    const cancel = () => {
+      if (!live) return;
+      live = false;
+      control.error(cancelled());
+      void reader
+        .cancel()
+        .catch(() => {})
+        .finally(done);
+    };
+    const body = new ReadableStream<Uint8Array>(
+      {
+        start(controller) {
+          control = controller;
+        },
+        async pull(controller) {
+          try {
+            const next = await reader.read();
+            if (!live) return;
+            if (next.done) {
+              done();
+              controller.close();
+            } else controller.enqueue(next.value);
+          } catch {
+            const active = live;
+            done();
+            if (active)
+              controller.error(
+                signal.aborted
+                  ? cancelled()
+                  : new StorageFailure("Storage response body failed", true),
+              );
+          }
+        },
+        async cancel(reason) {
+          live = false;
+          try {
+            await reader.cancel(reason);
+          } finally {
+            done();
+          }
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
+    return new Response(body, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  }
+
+  private async errorCode(response: Response): Promise<string> {
+    const reader = response.body?.getReader();
+    let text = "";
+    try {
+      while (reader && text.length < 4096) {
+        const next = await reader.read();
+        if (next.done) break;
+        text += new TextDecoder().decode(
+          next.value.subarray(0, 4096 - text.length),
+        );
+      }
+      return text.match(/<Code>([^<]{1,100})<\/Code>/)?.[1] ?? "none";
+    } finally {
+      await reader?.cancel().catch(() => {});
+      reader?.releaseLock();
+    }
+  }
+
   async request(
     method: string,
     key: string,
@@ -62,26 +178,149 @@ export class S3Client {
     init: RequestInit = {},
     timeout: "headers" | "total" = "headers",
   ): Promise<Response> {
-    const controller = new AbortController();
-    const timer =
-      timeout === "headers"
-        ? setTimeout(() => controller.abort(), 30_000)
-        : undefined;
-    try {
-      return await this.aws.fetch(this.url(key, query), {
-        ...init,
-        method,
-        // Never forward signed credentials to a redirect target.
-        redirect: "manual",
-        signal:
-          timeout === "headers"
-            ? controller.signal
-            : AbortSignal.timeout(25_000),
+    const deadline =
+      timeout === "total" ? AbortSignal.timeout(25000) : undefined;
+    const caller = init.signal ?? undefined;
+    const signal =
+      caller && deadline
+        ? AbortSignal.any([caller, deadline])
+        : (caller ?? deadline);
+    const body = init.body;
+    const replayable =
+      body == null ||
+      typeof body === "string" ||
+      body instanceof ArrayBuffer ||
+      ArrayBuffer.isView(body);
+    const safe =
+      ["GET", "HEAD", "DELETE"].includes(method) ||
+      (method === "PUT" && replayable);
+    const attempts = safe ? 3 : 1;
+    let failure: StorageFailure | undefined;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      if (caller?.aborted) throw new StorageCancelled();
+      if (deadline?.aborted)
+        throw new StorageFailure("Storage operation deadline exceeded", true);
+      const queuedAt = performance.now();
+      // Header timers start after admission, never while waiting for our queue.
+      const release = await this.budget.acquire(signal).catch((error) => {
+        if (caller?.aborted) throw new StorageCancelled();
+        if (deadline?.aborted)
+          throw new StorageFailure("Storage operation deadline exceeded", true);
+        throw error;
       });
-    } finally {
-      // Streamed responses have no total deadline after headers arrive.
-      if (timer !== undefined) clearTimeout(timer);
+      const started = performance.now();
+      const controller = new AbortController();
+      const requestSignal = signal
+        ? AbortSignal.any([signal, controller.signal])
+        : controller.signal;
+      const timer = setTimeout(() => controller.abort(), 30000);
+      let transferred = false;
+      try {
+        if (this.requests >= 8000 && method !== "DELETE")
+          throw new StorageFailure("S3 request budget exceeded", false);
+        this.requests++;
+        const signed = await this.aws.sign(this.url(key, query), {
+          ...init,
+          method,
+          redirect: "manual",
+          signal: requestSignal,
+        });
+        const response = await this.send(signed);
+        clearTimeout(timer);
+        if ([408, 429, 500, 502, 503, 504].includes(response.status)) {
+          const code = await this.errorCode(response);
+          failure = new StorageFailure(
+            `S3 ${method} failed: status ${response.status}, code ${code}`,
+            true,
+            response.status,
+          );
+          console.error(
+            JSON.stringify({
+              event: "s3-upstream-error",
+              method,
+              key,
+              status: response.status,
+              code,
+              requestId: response.headers.get("x-amz-request-id"),
+              ray: response.headers.get("cf-ray"),
+              attempt,
+              elapsedMs: performance.now() - started,
+              queueMs: started - queuedAt,
+              active: this.budget.active,
+              queued: this.budget.queued,
+            }),
+          );
+        } else {
+          const leased = this.lease(
+            response,
+            release,
+            requestSignal,
+            () =>
+              caller?.aborted
+                ? new StorageCancelled()
+                : new StorageFailure("Storage body deadline exceeded", true),
+            () => controller.abort(),
+          );
+          transferred = true;
+          return leased;
+        }
+      } catch (error) {
+        if (caller?.aborted || error instanceof StorageCancelled)
+          throw new StorageCancelled();
+        if (error instanceof StorageFailure && !error.retryable) throw error;
+        failure =
+          error instanceof StorageFailure
+            ? error
+            : new StorageFailure(
+                controller.signal.aborted
+                  ? `S3 ${method} headers timed out`
+                  : `S3 ${method} transport failed`,
+                true,
+              );
+        console.error(
+          JSON.stringify({
+            event: "s3-transport-error",
+            method,
+            key,
+            attempt,
+            timeout: controller.signal.aborted,
+            elapsedMs: performance.now() - started,
+            queueMs: started - queuedAt,
+            active: this.budget.active,
+            queued: this.budget.queued,
+          }),
+        );
+      } finally {
+        clearTimeout(timer);
+        if (!transferred) {
+          controller.abort();
+          release();
+        }
+      }
+      if (attempt === attempts || deadline?.aborted) break;
+      this.retries++;
+      await new Promise<void>((resolve, reject) => {
+        const stop = () => {
+          clearTimeout(wait);
+          signal?.removeEventListener("abort", stop);
+          reject(
+            caller?.aborted
+              ? new StorageCancelled()
+              : new StorageFailure("Storage operation deadline exceeded", true),
+          );
+        };
+        const wait = setTimeout(
+          () => {
+            signal?.removeEventListener("abort", stop);
+            resolve();
+          },
+          100 * 2 ** (attempt - 1) + Math.floor(Math.random() * 100),
+        );
+        signal?.addEventListener("abort", stop, { once: true });
+        if (signal?.aborted) stop();
+      });
     }
+    throw failure ?? new StorageFailure("Storage request failed", true);
   }
 
   private async abort(key: string, uploadId: string): Promise<void> {
@@ -233,10 +472,10 @@ export class S3Client {
         throw new Error("S3 completion failed");
       }
       return { key, bytes, parts: parts.length };
-    } catch {
+    } catch (error) {
       await Promise.allSettled(inFlight.values());
       if (uploadId) ctx.waitUntil(this.abort(key, uploadId));
-      throw new Error("S3 upload failed");
+      throw error;
     }
   }
 }

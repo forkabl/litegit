@@ -7,7 +7,7 @@ import { PackReadHost } from "./git/pack-read-host";
 import { reachableObjectCount } from "./git/pack-source";
 import { idxEntries } from "./pack-ingest";
 import { isRestoreInProgress } from "./restore-state";
-import { S3Client } from "./s3";
+import { S3Client, StorageFailure } from "./s3";
 
 const wasm = initSync({ module: coreModule });
 const WINDOW = 2 * 1024 * 1024;
@@ -26,20 +26,7 @@ const MERGER_LIMITS = {
 const JS_BUDGET = 63 * 1024 * 1024;
 const WASM_CEILING = 48 * 1024 * 1024;
 class MergeS3 extends S3Client {
-  requests = 0;
   readBytes = 0;
-  override request(
-    method: string,
-    key: string,
-    query: Record<string, string> = {},
-    init: RequestInit = {},
-    timeout: "headers" | "total" = "headers",
-  ): Promise<Response> {
-    if (method !== "DELETE" && this.requests >= 8000)
-      throw new Error("Compaction S3 request budget exceeded");
-    this.requests++;
-    return super.request(method, key, query, init, timeout);
-  }
 }
 async function bodyBytes(
   response: Response,
@@ -197,7 +184,7 @@ export async function executeCompaction(
       { highWaterMark: 0 },
     );
     const upload = await s3.upload(keys.key, stream, ctx);
-    reads.close();
+    await reads.close();
     uploaded = true;
     if (!idx || !summary || upload.bytes !== summary.output_bytes)
       throw new Error("Merged upload length mismatch");
@@ -223,6 +210,7 @@ export async function executeCompaction(
           repo,
           tips,
           8000 - s3.requests,
+          s3,
         );
         cloneSafe = attestation.objects === summary.objects;
         attestationRequests = attestation.s3Requests;
@@ -253,7 +241,7 @@ export async function executeCompaction(
     const rows = idxEntries(idx, upload.bytes);
     const metrics = {
       ...summary,
-      s3Requests: s3.requests + attestationRequests,
+      s3Requests: s3.requests,
       s3ReadBytes: s3.readBytes + reads.s3ReadBytes + attestationReadBytes,
       attestationRequests,
       attestationReadBytes,
@@ -289,6 +277,8 @@ export async function executeCompaction(
         job.id,
         job.fence,
         String(sourceError ?? error).slice(0, 200),
+        (sourceError ?? error) instanceof StorageFailure &&
+          ((sourceError ?? error) as StorageFailure).retryable,
       )
       .catch(() => {});
     // Never delete an output after an uncertain commit outcome. It may already
@@ -297,7 +287,7 @@ export async function executeCompaction(
     console.error(JSON.stringify({ event: "compaction-failed", id, uploaded }));
     throw error;
   } finally {
-    reads.close();
+    await reads.close();
     result?.free();
     merger?.free();
   }

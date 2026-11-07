@@ -1,4 +1,4 @@
-import { S3Client, type StorageEnv } from "../s3";
+import { S3Client, StorageCancelled, type StorageEnv } from "../s3";
 import { packKeys } from "./pack";
 import { OID, PackGenerationError } from "./types";
 
@@ -36,7 +36,12 @@ export class PackReadHost {
   private readonly cacheLimit: number;
   private readonly maxFetchBytes: number;
   private readonly concurrency: number;
-  s3Requests = 0;
+  private readonly initialRequests: number;
+  get s3Requests() {
+    return this.s3.requests - this.initialRequests;
+  }
+  private readonly abort = new AbortController();
+  private readonly pending = new Set<Promise<unknown>>();
   s3ReadBytes = 0;
   private closed = false;
 
@@ -66,6 +71,7 @@ export class PackReadHost {
     )
       throw new PackGenerationError("invalid pack read host limits");
     this.s3 = options.s3 ?? new S3Client(env);
+    this.initialRequests = this.s3.requests;
   }
 
   /** Register an immutable source plan when offsets come from a stored idx. */
@@ -79,14 +85,16 @@ export class PackReadHost {
     this.packs.set(packId, { key: packKeys(this.repoId, packId).key, size });
   }
 
-  close() {
+  async close() {
     this.closed = true;
+    this.abort.abort();
+    await Promise.allSettled([...this.pending]);
     this.cache.clear();
     this.packs.clear();
     this.cacheBytes = 0;
   }
   private open() {
-    if (this.closed) throw new PackGenerationError("pack generation cancelled");
+    if (this.closed) throw new StorageCancelled();
   }
   private request() {
     this.open();
@@ -162,7 +170,6 @@ export class PackReadHost {
     const pack = this.packs.get(range.packId);
     if (!pack) throw new PackGenerationError("unknown pack location");
     this.request();
-    this.s3Requests++;
     const response = await this.s3.request(
       "GET",
       pack.key,
@@ -171,16 +178,21 @@ export class PackReadHost {
         headers: {
           Range: `bytes=${range.offset}-${range.offset + range.length - 1}`,
         },
+        signal: this.abort.signal,
       },
     );
-    if (
-      this.closed ||
-      response.status !== 206 ||
-      response.headers.get("content-range") !==
-        `bytes ${range.offset}-${range.offset + range.length - 1}/${pack.size}`
-    ) {
+    const expected = `bytes ${range.offset}-${range.offset + range.length - 1}/${pack.size}`;
+    const received = response.headers.get("content-range");
+    if (this.closed) {
       await response.body?.cancel();
-      throw new PackGenerationError("pack range request failed");
+      throw new StorageCancelled();
+    }
+    if (response.status !== 206 || received !== expected) {
+      await response.body?.cancel();
+      // Storage metadata only: no credentials or object contents.
+      throw new PackGenerationError(
+        `pack range request failed: status ${response.status}, closed ${this.closed}, content-range ${received ?? "none"}, expected ${expected}`,
+      );
     }
     const reader = response.body?.getReader();
     if (!reader) throw new PackGenerationError("pack range body missing");
@@ -282,7 +294,14 @@ export class PackReadHost {
         for (;;) {
           const group = groups[next++];
           if (!group) return;
-          const bytes = await this.fetch(group);
+          const reading = this.fetch(group);
+          this.pending.add(reading);
+          let bytes: Uint8Array;
+          try {
+            bytes = await reading;
+          } finally {
+            this.pending.delete(reading);
+          }
           for (const piece of pieces) {
             if (
               piece.packId === group.packId &&

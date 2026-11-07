@@ -203,7 +203,11 @@ export async function stage4Checks({
       const data = bytes.subarray(at + 4, at + length);
       at += length;
       if (data.toString() === "NAK\n") continue;
-      assert.equal(data[0], 1);
+      assert.equal(
+        data[0],
+        1,
+        `side-band channel ${data[0]}: ${data.subarray(1).toString().trim()}`,
+      );
       chunks.push(data.subarray(1));
     }
     const file = join(work, `raw-${expected}.pack`);
@@ -495,8 +499,11 @@ export async function stage4Checks({
         second = ofs(a, b, first.length),
         third = ofs(b, c, second.length);
       await raw([first, second, third], 2);
+      // R2 writes are visible immediately; DO PITR history is published later.
+      // Match the Stage 3 drill's measured 75-second margins on both sides.
+      if (target === "remote") await delay(75_000, undefined, { signal });
       const restoreAt = new Date().toISOString();
-      if (target === "remote") await delay(1250, undefined, { signal });
+      if (target === "remote") await delay(75_000, undefined, { signal });
       const job = await recoveryCompact();
       const result = await poll(async () => {
         const s = await recoveryStatus(job.id);
@@ -522,18 +529,26 @@ export async function stage4Checks({
         await git(["rev-parse", "HEAD"], { cwd: clone }),
         recoveryHead,
       );
-      const restored = await request(
-        `/api/v1/repos/${recoveryId}/admin/restore`,
-        {
+      const restore = () =>
+        request(`/api/v1/repos/${recoveryId}/admin/restore`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
             "Idempotency-Key": `stage4:${runId}:recovery`,
           },
           body: JSON.stringify({ at: restoreAt }),
-        },
-      );
-      assert.equal(restored.status, target === "remote" ? 200 : 501);
+        });
+      if (target === "remote") {
+        await poll(async () => {
+          const restored = await restore();
+          const body = await restored.json();
+          assert.ok(
+            [200, 202].includes(restored.status),
+            `restore: ${restored.status} ${JSON.stringify(body)}`,
+          );
+          return restored.status === 200 ? body : null;
+        });
+      } else assert.equal((await restore()).status, 501);
       assert.equal(
         (await recoveryStatus()).packs.length,
         target === "remote" ? 2 : 1,

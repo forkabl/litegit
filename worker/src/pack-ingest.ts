@@ -2,7 +2,7 @@ import { initSync, PackIndexer } from "../../core/pkg/litegit_core.js";
 import coreModule from "../../core/pkg/litegit_core_bg.wasm";
 import { jsonError, methodNotAllowed, snakeCase } from "./errors";
 import type { ObjectType } from "./git/types";
-import { S3Client } from "./s3";
+import { S3Client, StorageCancelled } from "./s3";
 
 const wasm = initSync({ module: coreModule });
 const CHUNK_BYTES = 64 * 1024;
@@ -87,9 +87,8 @@ function coreError(error: unknown): PackIngestError | undefined {
 }
 
 // The existing S3 upload implementation uses this overridable entry point for
-// every signed request. There are no retries, so the counter measures fetches.
+// every logical request. The base client counts actual attempts, including retries.
 class IngestS3 extends S3Client {
-  requests = 0;
   uploadId: string | undefined;
   override request(
     method: string,
@@ -99,14 +98,6 @@ class IngestS3 extends S3Client {
     timeout: "headers" | "total" = "headers",
   ): Promise<Response> {
     if (query.uploadId) this.uploadId = query.uploadId;
-    if (method !== "DELETE" && this.requests >= 8000) {
-      throw new PackIngestError(
-        "S3RequestLimit",
-        "Pack ingest exceeded its S3 request budget",
-        413,
-      );
-    }
-    this.requests++;
     return super.request(method, key, query, init, timeout);
   }
 }
@@ -173,6 +164,15 @@ async function readRange(
 
 /** Aligned 1 MiB windows of the stored pack, with an eight-window LRU. */
 class PackWindows {
+  private closed = false;
+  private readonly abort = new AbortController();
+  async close() {
+    this.closed = true;
+    this.abort.abort();
+    await Promise.allSettled([...this.loading.values()]);
+    this.cache.clear();
+    this.spare.length = 0;
+  }
   requests = 0;
   bytes = 0;
   /** Time spent waiting for storage reads, for phase timings. */
@@ -192,6 +192,7 @@ class PackWindows {
    * core resolves one window while the following GETs download. Pass 2 runs
    * after the upload finishes, so these are the request's only connections. */
   async window(base: number): Promise<Uint8Array> {
+    if (this.closed) throw new StorageCancelled();
     let window = this.cache.get(base);
     if (window) {
       this.cache.delete(base);
@@ -208,6 +209,7 @@ class PackWindows {
 
   private prefetch(base: number) {
     if (
+      this.closed ||
       base >= this.packBytes ||
       this.cache.has(base) ||
       this.loading.has(base) ||
@@ -221,6 +223,7 @@ class PackWindows {
   }
 
   private load(base: number): Promise<Uint8Array> {
+    if (this.closed) return Promise.reject(new StorageCancelled());
     const size = Math.min(WINDOW_BYTES, this.packBytes - base);
     if (this.bytes + size > 2 * this.packBytes)
       return Promise.reject(
@@ -236,7 +239,10 @@ class PackWindows {
         "GET",
         this.packKey,
         {},
-        { headers: { Range: `bytes=${base}-${base + size - 1}` } },
+        {
+          headers: { Range: `bytes=${base}-${base + size - 1}` },
+          signal: this.abort.signal,
+        },
       );
       const window = await readRange(
         response,
@@ -245,6 +251,7 @@ class PackWindows {
         this.packBytes,
         this.spare.pop(),
       );
+      if (this.closed) throw new StorageCancelled();
       this.requests++;
       this.cache.set(base, window);
       // At most CACHE_WINDOWS cached plus READ_AHEAD in flight.
@@ -457,6 +464,7 @@ export async function indexStoredPack(
     crypto.getRandomValues(new Uint8Array(16)),
   );
   let output: ReturnType<PackIndexer["finish"]> | undefined;
+  let windows: PackWindows | undefined;
   const sample = () => {};
   try {
     const response = await checked(await s3.request("GET", packKey));
@@ -468,7 +476,7 @@ export async function indexStoredPack(
       packBytes += chunk.byteLength;
     }
     indexer.end_input();
-    const windows = new PackWindows(s3, packKey, packBytes);
+    windows = new PackWindows(s3, packKey, packBytes);
     await resolveRanges(indexer, windows, packBytes, sample);
     output = indexer.finish();
     const summary: Summary = JSON.parse(output.summary());
@@ -507,6 +515,7 @@ export async function indexStoredPack(
     );
     throw new PackIngestError("Storage", "Stored pack re-index failed", 502);
   } finally {
+    await windows?.close();
     output?.free();
     indexer.free();
   }
@@ -540,6 +549,7 @@ export async function ingestPack(
   const reader = body?.getReader();
   let sourceError: unknown;
   let output: ReturnType<PackIndexer["finish"]> | undefined;
+  let windows: PackWindows | undefined;
   let packBytes = 0;
   let peakWasm = wasm.memory.buffer.byteLength;
   const sample = () => {
@@ -582,7 +592,7 @@ export async function ingestPack(
   try {
     await s3.upload(packKey, indexed, ctx);
     const uploadEnd = performance.now();
-    const windows = new PackWindows(s3, packKey, packBytes);
+    windows = new PackWindows(s3, packKey, packBytes);
     await resolveRanges(indexer, windows, packBytes, sample);
 
     output = indexer.finish();
@@ -603,6 +613,7 @@ export async function ingestPack(
     if (entries.length !== summary.objects)
       throw indexError("Index and summary object counts differ");
     const classifyEnd = performance.now();
+    await windows.close();
     const stored = await checked(
       await s3.request("PUT", idxKey, {}, { body: idx }),
     );
@@ -672,6 +683,7 @@ export async function ingestPack(
     );
     throw new PackIngestError("Storage", "Pack ingest failed", 502);
   } finally {
+    await windows?.close();
     output?.free();
     indexer.free();
     reader?.releaseLock();

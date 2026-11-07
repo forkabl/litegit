@@ -787,11 +787,15 @@ export class Repository extends DurableObject<Env> {
         .map((row) => row.source_set),
     );
   }
-  private recordCompactionFailure(job: CompactJob, message: string) {
+  private recordCompactionFailure(
+    job: CompactJob,
+    message: string,
+    backoffMs = FAILURE_BACKOFF_MS,
+  ) {
     job.state = "failed";
     job.phase = "failed";
     job.error = message.slice(0, 200);
-    job.retryAt = Date.now() + FAILURE_BACKOFF_MS;
+    job.retryAt = Date.now() + backoffMs;
     this.ctx.storage.sql.exec(
       "INSERT INTO compaction_failures(source_set,job_id,retry_at,error) VALUES(?,?,?,?) ON CONFLICT(source_set) DO UPDATE SET job_id=excluded.job_id,retry_at=excluded.retry_at,error=excluded.error",
       job.sourceSet,
@@ -935,11 +939,15 @@ export class Repository extends DurableObject<Env> {
     job.dispatches++;
     this.saveJob(job);
     try {
-      const result =
+      const reply =
         devHooksEnabled(this.env) &&
         (await this.takeFault("compact_null_dispatch"))
           ? null
           : await this.env.COMPACTION_WORKER.compact(job.repoId, job.id);
+      if (reply !== null && typeof reply !== "string")
+        throw new Error("Compaction RPC must return data-only JSON");
+      const result: CompactJob | { busy: true } | null =
+        reply === null ? null : JSON.parse(reply);
       if (result && "busy" in result) {
         job.dispatches--;
         this.saveJob(job);
@@ -1029,13 +1037,18 @@ export class Repository extends DurableObject<Env> {
     id: string,
     fence: string,
     message: string,
+    temporaryStorageFailure = false,
   ): Promise<void> {
     await this.refreshFence();
     this.assertOpen();
     const job = this.job(id);
     if (job) this.assertOpen(job.generation);
     if (job?.state !== "running" || job.fence !== fence) return;
-    this.recordCompactionFailure(job, message);
+    this.recordCompactionFailure(
+      job,
+      message,
+      temporaryStorageFailure ? 5 * 60_000 : FAILURE_BACKOFF_MS,
+    );
     await this.ctx.storage.setAlarm(
       job.retryAt ?? Date.now() + FAILURE_BACKOFF_MS,
     );
