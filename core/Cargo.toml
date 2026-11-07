@@ -1,0 +1,16 @@
+[package]
+name = "litegit-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sha1 = "0.10.7"
+wasm-bindgen = "=0.2.130"
+
+[profile.release]
+lto = true
+opt-level = "s"

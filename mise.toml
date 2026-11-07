@@ -1,0 +1,35 @@
+[tools]
+node = "24.22.2"
+rust = { version = "1.99.1", components = ["rustfmt", "clippy"], targets = ["wasm32-unknown-unknown"] }
+"cargo:wasm-bindgen-cli" = "0.2.130"
+
+[env]
+WRANGLER_SEND_METRICS = "false"
+
+[tasks."build:core"]
+description = "Build the Rust core and generate the Worker's Wasm bindings"
+run = [
+  "cargo build --manifest-path core/Cargo.toml --locked --release --target wasm32-unknown-unknown",
+  "wasm-bindgen core/target/wasm32-unknown-unknown/release/litegit_core.wasm --target web --out-dir core/pkg --out-name litegit_core",
+]
+
+[tasks.dev]
+description = "Build the core and start the local Worker"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "npm run types --prefix worker", "npm run dev --prefix worker"]
+
+[tasks.check]
+description = "Check formatting, lint, types, and native and Worker tests"
+depends = ["build:core"]
+run = [
+  "cargo fmt --manifest-path core/Cargo.toml --check",
+  "cargo clippy --manifest-path core/Cargo.toml --locked --all-targets -- -D warnings",
+  "cargo test --manifest-path core/Cargo.toml --locked",
+  "npm ci --prefix worker",
+  "npm run check --prefix worker",
+]
+
+[tasks."e2e:sha1"]
+description = "Hash 12 MiB through local Wrangler and compare with shasum"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "bash tests/e2e/sha1.sh"]
