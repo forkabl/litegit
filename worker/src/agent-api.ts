@@ -8,7 +8,6 @@ import {
   ObjectReadError,
   ObjectStore,
   objectHeader,
-  parseTree,
 } from "./git/object-reader";
 import { packKeys, S3PackIngest } from "./git/pack";
 import { OID, type PackMeta, validRefName, ZERO_OID } from "./git/types";
@@ -46,8 +45,6 @@ export function validPath(path: string): boolean {
 
 function readFailure(error: unknown): Response {
   if (error instanceof ObjectReadError) {
-    if (error.code === "unavailable")
-      return jsonError(501, "object_reader_unavailable", error.message);
     console.error(
       JSON.stringify({ event: "object-read-failed", code: error.code }),
     );
@@ -118,19 +115,18 @@ export async function getFile(
   try {
     const commit = await resolveCommit(repo, store, ref);
     if (!commit) return notFound("Ref not found");
-    let tree = objectHeader((await store.one(commit)).bytes, "tree");
-    const parts = path.split("/");
-    let entry: { mode: string; oid: string } | undefined;
-    for (const [i, part] of parts.entries()) {
-      if (!tree) return notFound("Path not found");
-      const object = await store.one(tree);
-      entry = parseTree(object.bytes).find((e) => e.name === part);
-      if (!entry) return notFound("Path not found");
-      tree =
-        i < parts.length - 1 && entry.mode === "40000" ? entry.oid : undefined;
+    let entry: { oid: string; mode: string };
+    try {
+      entry = await store.path(commit, path);
+    } catch (error) {
+      const code = error instanceof ObjectReadError ? error.code : undefined;
+      if (code === "PathNotFound") return notFound("Path not found");
+      if (code === "NotBlob") return notFound("Path is not a file");
+      if (code === "InvalidPath")
+        return badRequest("invalid_path", "Invalid path");
+      throw error;
     }
-    if (!entry || !FILE_MODES.has(entry.mode))
-      return notFound("Path is not a file");
+    if (!FILE_MODES.has(entry.mode)) return notFound("Path is not a file");
     const blob = await store.one(entry.oid);
     return new Response(blob.bytes, {
       headers: {

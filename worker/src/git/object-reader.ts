@@ -1,41 +1,31 @@
-import * as core from "../../../core/pkg/litegit_core.js";
+import {
+  initSync,
+  ObjectReader,
+  PathLookup,
+} from "../../../core/pkg/litegit_core.js";
 import coreModule from "../../../core/pkg/litegit_core_bg.wasm";
 import { PackReadHost, type Range, type Repo } from "./pack-read-host";
 import type { ObjectType } from "./types";
 
-core.initSync({ module: coreModule });
+initSync({ module: coreModule });
 
-/** The core's host-driven object reader (core/src/read). It shares the pack
- * generator's lookup and range protocol and yields whole objects. */
-interface CoreObjectReader {
-  next_event(): string;
-  provide_lookup(rowsJson: string): void;
-  provide_ranges(bytes: Uint8Array): void;
-  take_object(): Uint8Array;
-  free(): void;
-}
-type ReaderEvent =
+// Events of the core's host-driven ObjectReader and PathLookup (core/src/read),
+// which share the pack generator's lookup and range protocol.
+type Request =
   | { kind: "lookup"; oids: string[] }
-  | { kind: "ranges"; ranges: Range[] }
+  | { kind: "ranges"; ranges: Range[] };
+type ReaderEvent =
+  | Request
   | { kind: "object"; oid: string; type: ObjectType; size: number }
   | { kind: "done" };
-
-// Looked up dynamically so this module loads before the reader is merged.
-const ObjectReaderClass = (
-  core as unknown as {
-    ObjectReader?: new (
-      oidsJson: string,
-      limitsJson?: string,
-    ) => CoreObjectReader;
-  }
-).ObjectReader;
+type PathEvent = Request | { kind: "done"; oid: string; mode: string };
 
 export interface GitObject {
   type: ObjectType;
   bytes: Uint8Array;
 }
 
-/** `code` is the core's error code, or `unavailable` before the reader exists. */
+/** `code` is the core's error code, such as `MissingObject` or `PathNotFound`. */
 export class ObjectReadError extends Error {
   constructor(
     readonly code: string,
@@ -65,8 +55,8 @@ function coreError(error: unknown): ObjectReadError {
   );
 }
 
-/** Reads whole objects of one repository, sharing one storage host (and its
- * range cache) across calls. Close it when the request ends. */
+/** Reads objects and paths of one repository, sharing one storage host (and
+ * its range cache) across calls. Close it when the request ends. */
 export class ObjectStore {
   private readonly host: PackReadHost;
 
@@ -78,15 +68,23 @@ export class ObjectStore {
     this.host.close();
   }
 
+  private async answer(
+    core: {
+      provide_lookup(rows: string): void;
+      provide_ranges(bytes: Uint8Array): void;
+    },
+    event: Request,
+  ) {
+    if (event.kind === "lookup")
+      core.provide_lookup(await this.host.lookup(event.oids));
+    else core.provide_ranges(await this.host.ranges(event.ranges));
+  }
+
+  /** Whole objects with their types, keyed by object ID. */
   async read(oids: string[]): Promise<Map<string, GitObject>> {
-    if (!ObjectReaderClass)
-      throw new ObjectReadError(
-        "unavailable",
-        "the object reader is not available yet",
-      );
-    let reader: CoreObjectReader;
+    let reader: ObjectReader;
     try {
-      reader = new ObjectReaderClass(JSON.stringify(oids));
+      reader = new ObjectReader(JSON.stringify(oids));
     } catch (error) {
       throw coreError(error);
     }
@@ -94,17 +92,13 @@ export class ObjectStore {
     try {
       for (;;) {
         const event: ReaderEvent = JSON.parse(reader.next_event());
-        if (event.kind === "lookup")
-          reader.provide_lookup(await this.host.lookup(event.oids));
-        else if (event.kind === "ranges")
-          reader.provide_ranges(await this.host.ranges(event.ranges));
-        else if (event.kind === "object")
+        if (event.kind === "object")
           objects.set(event.oid, {
             type: event.type,
             bytes: reader.take_object(),
           });
         else if (event.kind === "done") return objects;
-        else throw new ObjectReadError("Host", "unknown object reader event");
+        else await this.answer(reader, event);
       }
     } catch (error) {
       throw coreError(error);
@@ -119,35 +113,31 @@ export class ObjectStore {
       throw new ObjectReadError("MissingObject", `object ${oid} is missing`);
     return object;
   }
-}
 
-export interface TreeEntry {
-  mode: string;
-  name: string;
-  oid: string;
-}
-
-/** Parses raw tree object bytes. Names are decoded as UTF-8. */
-export function parseTree(bytes: Uint8Array): TreeEntry[] {
-  const entries: TreeEntry[] = [];
-  const decoder = new TextDecoder();
-  let at = 0;
-  while (at < bytes.length) {
-    const space = bytes.indexOf(0x20, at);
-    const nul = bytes.indexOf(0, space + 1);
-    if (space < 0 || nul < 0 || nul + 21 > bytes.length)
-      throw new ObjectReadError("InvalidObject", "malformed tree");
-    const oid = Array.from(bytes.subarray(nul + 1, nul + 21), (b) =>
-      b.toString(16).padStart(2, "0"),
-    ).join("");
-    entries.push({
-      mode: decoder.decode(bytes.subarray(at, space)),
-      name: decoder.decode(bytes.subarray(space + 1, nul)),
-      oid,
-    });
-    at = nul + 21;
+  /** Resolves a file path in a commit to its blob ID and Git mode without
+   * reading the blob. Directories and gitlinks fail with `NotBlob`. */
+  async path(
+    commit: string,
+    path: string,
+  ): Promise<{ oid: string; mode: string }> {
+    let lookup: PathLookup;
+    try {
+      lookup = new PathLookup(commit, path);
+    } catch (error) {
+      throw coreError(error);
+    }
+    try {
+      for (;;) {
+        const event: PathEvent = JSON.parse(lookup.next_event());
+        if (event.kind === "done") return { oid: event.oid, mode: event.mode };
+        await this.answer(lookup, event);
+      }
+    } catch (error) {
+      throw coreError(error);
+    } finally {
+      lookup.free();
+    }
   }
-  return entries;
 }
 
 /** The value of a header line (`tree`, `object`, ...) of a commit or tag. */

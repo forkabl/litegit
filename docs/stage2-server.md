@@ -44,10 +44,12 @@ like rejected pushes.
 `worker/src/git/pack-read-host.ts` answers the core's lookup and range protocol
 from the Durable Object and S3, shared by clone/fetch (`S3PackSource`) and object
 reads. `worker/src/git/object-reader.ts` drives the core's host-driven
-`ObjectReader` (`core/src/read`) through that host. File reads resolve the ref
-(peeling tags), walk trees one object at a time, and return blobs with
-`X-Litegit-Commit`, `X-Litegit-Blob`, and `X-Litegit-Mode`. A commit ID with no
-stored object is 404.
+`ObjectReader` and `PathLookup` (`core/src/read`) through that host.
 
-Until the object reader is merged into the core, reads that need it return 501
-`object_reader_unavailable`; root commits and refs work without it.
+File reads resolve the ref (peeling annotated tags with `ObjectReader`), resolve
+the path with `PathLookup(commit, path)` to a blob ID and mode, then read the blob
+with `ObjectReader`. Missing paths, directories, and gitlinks are 404; a commit ID
+with no stored object is 404. Responses carry `X-Litegit-Commit`,
+`X-Litegit-Blob`, and `X-Litegit-Mode`. Commits read the parent commit and then
+each tree the `CommitBuilder` requests with `ObjectReader`, which returns the
+original binary tree serialization.
