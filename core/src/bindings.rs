@@ -27,7 +27,10 @@ fn js_error(error: pack::Error) -> JsValue {
 #[wasm_bindgen]
 impl PackIndexer {
     #[wasm_bindgen(constructor)]
-    pub fn new(limits_json: Option<String>) -> std::result::Result<PackIndexer, JsValue> {
+    pub fn new(
+        limits_json: Option<String>,
+        seed: &[u8],
+    ) -> std::result::Result<PackIndexer, JsValue> {
         let limits = match limits_json {
             Some(json) => serde_json::from_str::<Limits>(&json).map_err(|e| {
                 js_error(pack::Error::new(
@@ -38,7 +41,18 @@ impl PackIndexer {
             None => Limits::default(),
         };
         Ok(Self {
-            inner: Some(Indexer::new(limits).map_err(js_error)?),
+            inner: Some(
+                Indexer::new(
+                    limits,
+                    seed.try_into().map_err(|_| {
+                        js_error(pack::Error::new(
+                            pack::ErrorCode::InvalidLimits,
+                            "seed must contain 16 random bytes",
+                        ))
+                    })?,
+                )
+                .map_err(js_error)?,
+            ),
         })
     }
     pub fn push(&mut self, bytes: &[u8]) -> std::result::Result<(), JsValue> {
@@ -51,7 +65,14 @@ impl PackIndexer {
         self.core()?
             .next_request()
             .map_err(js_error)?
-            .map(|r| serde_json::to_string(&r).map_err(|e| JsValue::from_str(&e.to_string())))
+            .map(|r| {
+                serde_json::to_string(&r).map_err(|e| {
+                    js_error(pack::Error::new(
+                        pack::ErrorCode::InvalidState,
+                        e.to_string(),
+                    ))
+                })
+            })
             .transpose()
     }
     pub fn provide(&mut self, bytes: &[u8]) -> std::result::Result<(), JsValue> {
@@ -67,8 +88,12 @@ impl PackIndexer {
         let out = core.finish().map_err(js_error)?;
         Ok(IndexOutput {
             idx: out.idx,
-            summary: serde_json::to_string(&out.summary)
-                .map_err(|e| JsValue::from_str(&e.to_string()))?,
+            summary: serde_json::to_string(&out.summary).map_err(|e| {
+                js_error(pack::Error::new(
+                    pack::ErrorCode::InvalidState,
+                    e.to_string(),
+                ))
+            })?,
         })
     }
 }

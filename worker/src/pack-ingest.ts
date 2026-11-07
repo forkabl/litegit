@@ -168,6 +168,7 @@ export async function ingestPack(
   const s3 = new IngestS3(env);
   const indexer = new PackIndexer(
     JSON.stringify({ max_compressed_bytes: MAX_PACK_BYTES }),
+    crypto.getRandomValues(new Uint8Array(16)),
   );
   const reader = body?.getReader();
   let sourceError: unknown;
@@ -248,6 +249,12 @@ export async function ingestPack(
           }
         }
         const size = Math.min(WINDOW_BYTES, packBytes - base);
+        if (rangeBytes + size > 2 * packBytes)
+          throw new PackIngestError(
+            "ReadWorkLimit",
+            "S3 range-read budget exceeded",
+            413,
+          );
         const response = await s3.request(
           "GET",
           packKey,

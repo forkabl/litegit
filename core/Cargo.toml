@@ -15,6 +15,7 @@ gix-zlib = "=0.4.0"
 gix-hash = { version = "=0.28.1", default-features = false, features = ["sha1"] }
 gix-object = { version = "=0.66.1", default-features = false, features = ["sha1"] }
 crc32fast = "=1.5.0"
+siphasher = "=1.0.1"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.150"
 
