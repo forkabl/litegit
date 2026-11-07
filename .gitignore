@@ -1,0 +1,8 @@
+node_modules/
+target/
+/core/pkg/
+.wrangler/
+.dev.vars*
+!.dev.vars.example
+.env*
+/worker/worker-configuration.d.ts

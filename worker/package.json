@@ -1,0 +1,26 @@
+{
+  "name": "litegit-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --local --ip 127.0.0.1",
+    "types": "wrangler types",
+    "typecheck": "npm run types && tsc --noEmit",
+    "check": "biome check .. && npm run typecheck",
+    "format": "biome format --write .."
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.6",
+    "typescript": "7.0.2",
+    "wrangler": "4.158.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261104.1": true,
+    "fsevents": false
+  },
+  "dependencies": {
+    "aws4fetch": "1.0.20"
+  }
+}
