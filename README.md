@@ -6,7 +6,7 @@ command and use it with ordinary Git clients and an agent API. Built for agent
 scale, without organizations, seats, or servers.
 
 - [What we are building](docs/plan.md)
-- [POC plan](docs/poc.md)
+- [POC plan](docs/poc.md) and [results](docs/decisions/0002-poc-results.md)
 - [Two-Worker deployment and compaction budgets](docs/stage4-compaction.md#deploy-both-workers)
 
 The POC supports Git push/clone/fetch, the agent API and SDK, repository tokens,
@@ -35,11 +35,10 @@ the end-to-end suite below.
 
 Admin API and diagnostic routes require `Authorization: Bearer <ADMIN_TOKEN>`.
 Git routes use HTTP Basic with any username and the token as password.
-Configured tokens shorter
-than 32 UTF-8 bytes fail closed. Local configuration is
-in ignored `worker/.dev.vars`; the example contains local-only values. Wrangler
-declares the six required configuration keys and generates their types. The
-three `S3_ENDPOINT`, `S3_REGION`, and `S3_BUCKET` values may also be Worker vars.
+Configured tokens shorter than 32 UTF-8 bytes fail closed. Local configuration
+is in ignored `worker/.dev.vars`; the example contains local-only values.
+Wrangler declares the six required configuration keys and generates their types.
+The three `S3_ENDPOINT`, `S3_REGION`, and `S3_BUCKET` values may also be Worker vars.
 
 | Diagnostic route | Contract |
 | --- | --- |
