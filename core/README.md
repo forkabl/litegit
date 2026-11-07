@@ -190,3 +190,8 @@ Generated Wasm/JavaScript/types live in ignored `core/pkg/`. wasm-bindgen crate
 and CLI are pinned to 0.2.130 and must be updated together. We use `--target web`
 and `initSync({ module })` with Wrangler's precompiled `WebAssembly.Module`;
 Worker source is unchanged by this stage.
+
+## Upload-pack read path
+
+The host-driven reader/generator, native CLI, and `mise run e2e:read` harness are
+covered in [the read API and memory notes](src/read/README.md).
