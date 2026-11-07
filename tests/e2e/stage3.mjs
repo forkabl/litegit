@@ -10,6 +10,16 @@ const USERNAME = "litegit-e2e";
 const GIT_TIMEOUT_MS = 10 * 60_000;
 const MiB = 1024 * 1024;
 
+export async function responseJson(response, status, label, clean = String) {
+  const text = await response.text();
+  assert.equal(
+    response.status,
+    status,
+    `${label}: HTTP ${response.status} ${clean(text).slice(0, 400)}`,
+  );
+  return text ? JSON.parse(text) : undefined;
+}
+
 // Stage 3 checks (docs/contract-stage3.md and the failure tests in
 // docs/poc.md): repository tokens, rebuild, restore, and failure handling.
 // Checks share one repository and run in order; the first failure stops the
@@ -176,15 +186,8 @@ export function stage3({
     );
   }
 
-  async function expectStatus(response, status, label) {
-    const text = await response.text();
-    assert.equal(
-      response.status,
-      status,
-      `${label}: HTTP ${response.status} ${clean(text).slice(0, 400)}`,
-    );
-    return text ? JSON.parse(text) : undefined;
-  }
+  const expectStatus = (response, status, label) =>
+    responseJson(response, status, label, clean);
 
   async function createToken(id, body) {
     const created = await expectStatus(
@@ -601,10 +604,12 @@ export function stage3({
           return;
         }
         const earlier = await remoteRefs();
-        // PITR resolves times approximately; leave a margin on both sides.
-        await delay(10_000, undefined, { signal });
+        // PITR history becomes available about 30 to 60 s after writes
+        // (measured on Cloudflare), and resolves times approximately. Leave
+        // a wide margin on both sides of the restore point.
+        await delay(75_000, undefined, { signal });
         const at = new Date().toISOString();
-        await delay(10_000, undefined, { signal });
+        await delay(75_000, undefined, { signal });
         await commitFile("after-restore-point.txt", "later\n");
         await git(["push", "-q", urlOf(repoA), "main"], { cwd: source });
         assert.notDeepEqual(await remoteRefs(), earlier);

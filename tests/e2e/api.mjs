@@ -16,6 +16,16 @@ const GIT_TIMEOUT_MS = 5 * 60_000;
 const MiB = 1024 * 1024;
 const author = { name: "Agent E2E", email: "agent@litegit.invalid" };
 
+export function createApiFetch(signal) {
+  return function timedFetch(input, init) {
+    const timeout = AbortSignal.timeout(120_000);
+    const combined = AbortSignal.any([signal, timeout]);
+    return input instanceof Request
+      ? fetch(new Request(input, { signal: combined }))
+      : fetch(input, { ...init, signal: combined });
+  };
+}
+
 // Runs the Stage 2 agent API checks (docs/contract-stage2.md) through the
 // TypeScript SDK, with the real git CLI for interop. Raw fetch is used only for
 // malformed requests the SDK cannot express. `check`, `request`, and `redact`
@@ -112,13 +122,7 @@ export async function apiChecks({
       if (process.env[name]) env[name] = process.env[name];
   }
 
-  function timedFetch(input, init) {
-    const timeout = AbortSignal.timeout(120_000);
-    const combined = AbortSignal.any([signal, timeout]);
-    return input instanceof Request
-      ? fetch(new Request(input, { signal: combined }))
-      : fetch(input, { ...init, signal: combined });
-  }
+  const timedFetch = createApiFetch(signal);
 
   function git(args, { cwd = work, allowFailure = false } = {}) {
     return new Promise((resolveRun, reject) => {
