@@ -1,6 +1,6 @@
 # POC plan
 
-**Draft for review. Implementation has not started.**
+**Approved on 2026-11-07. Implementation has not started.**
 
 The POC proves that the [design](plan.md) works end to end: ordinary Git and an
 agent API sharing one repository on Workers, Durable Objects, and an

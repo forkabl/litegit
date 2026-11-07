@@ -1,6 +1,6 @@
 # What we are building
 
-**Draft for review. Implementation has not started.**
+**Approved on 2026-11-07. Implementation has not started.**
 
 Litegit is self-hosted Git that deploys into your own Cloudflare account with one
 command. Ordinary Git clients push and clone over HTTPS, and agents use an API
