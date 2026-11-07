@@ -76,6 +76,10 @@ async function repository(path) {
   await rm(path, { recursive: true, force: true });
   await mkdir(path, { recursive: true });
   await git(path, ["init", "-q", "-b", "main"]);
+  // Fixture directories are repeatedly recreated; no detached maintenance may
+  // retain handles into a previous run or race subsequent object writes.
+  await git(path, ["config", "gc.auto", "0"]);
+  await git(path, ["config", "maintenance.auto", "false"]);
   await git(path, ["config", "user.name", "Litegit E2E"]);
   await git(path, ["config", "user.email", "e2e@litegit.invalid"]);
 }
@@ -245,10 +249,17 @@ async function verify(name, pack, limits = {}, chunk = 65536, report = false) {
     const verified = await command("git", ["verify-pack", "-v", idx]);
     const types = { commit: 0, tree: 0, blob: 0, tag: 0 };
     let deltas = 0;
+    const entryTypes = [];
     for (const line of verified.stdout.split("\n")) {
       const fields = line.trim().split(/\s+/);
       if (!/^[0-9a-f]{40}$/.test(fields[0])) continue;
       types[fields[1]]++;
+      entryTypes.push({
+        offset: Number(fields[4]),
+        type:
+          ["", "commit", "tree", "blob", "tag"].indexOf(fields[1]) |
+          (fields.length === 7 ? 128 : 0),
+      });
       if (fields.length === 7) deltas++;
     }
     assert.equal(result.summary.objects, reference.readUInt32BE(1028));
@@ -266,6 +277,12 @@ async function verify(name, pack, limits = {}, chunk = 65536, report = false) {
       [types.commit, types.tree, types.blob, types.tag],
     );
     assert.equal(result.summary.deltas, deltas);
+    entryTypes.sort((a, b) => a.offset - b.offset);
+    assert.deepEqual(
+      await readFile(`${idx}.types`),
+      Buffer.from(entryTypes.map((entry) => entry.type)),
+      "pack-order logical type vector matches Git",
+    );
     assert.ok(result.summary.peak_tracked_memory <= 56 * 2 ** 20);
     assert.ok(result.summary.range_bytes <= 2 * result.summary.pack_bytes);
     if (mode === "wasm")

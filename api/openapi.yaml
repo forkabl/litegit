@@ -1,0 +1,1042 @@
+openapi: 3.1.0
+info:
+  title: Litegit API
+  version: 0.2.0
+  summary: Repository, ref, file, and commit operations for Litegit.
+  description: |
+    JSON API for agents. Git clients use smart HTTP on `/<repo-id>.git` with
+    HTTP Basic auth; that protocol is not described here.
+
+    All API responses use Cache-Control: no-store. JSON is checked before parsing:
+    maximum depth 8, 16,384 nodes, 1,024 changes, and bounded strings. Commit content
+    totals at most 8 MiB decoded within a 12 MiB wire body. Insignificant JSON
+    whitespace is capped at 64 KiB. Smaller control endpoints have 4 or 16 KiB bodies.
+    Authenticated access to a repository under restore returns 503
+    restore_in_progress, except the admin restore controls. Invalid credentials
+    return 401 without revealing the fence; malformed credentials do not access DOs.
+
+    Errors are JSON objects with a machine-readable `error` and an optional
+    human-readable `message`. Requests larger than about 100 MB may be rejected
+    by the Cloudflare edge with a non-JSON 413 before reaching the Worker.
+
+    Contracts: `docs/contract-stage1.md` and `docs/contract-stage2.md`.
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local Wrangler development server
+security:
+  - bearerAuth: []
+tags:
+  - name: repositories
+    description: Create and look up repositories.
+  - name: content
+    description: Read refs and files.
+  - name: commits
+    description: Commit file changes and resolve operations.
+  - name: tokens
+    description: Manage repository tokens. Admin token only.
+  - name: admin
+    description: Restore and rebuild repositories. Admin token only.
+paths:
+  /api/v1/repos:
+    post:
+      operationId: createRepository
+      tags: [repositories]
+      summary: Create a repository
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateRepositoryRequest"
+      responses:
+        "413":
+          $ref: "#/components/responses/JsonTooLarge"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+        "201":
+          description: Repository created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Repository"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: A repository with this ID already exists.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: repository_exists
+                message: Repository already exists
+  /api/v1/repos/{id}:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    get:
+      operationId: getRepository
+      tags: [repositories]
+      summary: Look up a repository
+      responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+        "200":
+          description: The repository.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Repository"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/repos/{id}/refs:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    get:
+      operationId: getRefs
+      tags: [content]
+      summary: Read the current refs
+      responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+        "200":
+          description: The symbolic HEAD and all refs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refs"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/repos/{id}/files:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    get:
+      operationId: readFile
+      tags: [content]
+      summary: Read a file at a ref or commit
+      parameters:
+        - name: ref
+          in: query
+          required: true
+          description: Branch name, full ref name, or 40-hex commit ID.
+          schema:
+            type: string
+            minLength: 1
+          example: main
+        - name: path
+          in: query
+          required: true
+          description: Repository-relative file path.
+          schema:
+            $ref: "#/components/schemas/Path"
+      responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+        "200":
+          description: Raw file bytes. For symlinks, the link target.
+          headers:
+            X-Litegit-Commit:
+              description: Commit the ref resolved to.
+              required: true
+              schema:
+                $ref: "#/components/schemas/ObjectId"
+            X-Litegit-Blob:
+              description: Blob ID of the file.
+              required: true
+              schema:
+                $ref: "#/components/schemas/ObjectId"
+            X-Litegit-Mode:
+              description: Git file mode.
+              required: true
+              schema:
+                $ref: "#/components/schemas/FileMode"
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                contentMediaType: application/octet-stream
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: The repository, ref, or path does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotFoundError"
+  /api/v1/repos/{id}/commits:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    post:
+      operationId: createCommit
+      tags: [commits]
+      summary: Commit file changes to a branch
+      description: |
+        The branch must be at `expected_head`; `null` means the branch must not
+        exist yet. A stale head is a conflict, never an overwrite. Author and
+        committer timestamps are server time in UTC. The commit goes through the
+        same Durable Object transaction as a git push.
+
+        A repeated request with the same idempotency key and body, for the same
+        token and repository, replays the original response.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CommitRequest"
+      responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+        "201":
+          description: Commit created, or the replay of an earlier response.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitResult"
+        "400":
+          description: |
+            Invalid request: a missing or malformed idempotency key, malformed
+            JSON, an invalid path, deleting a missing path, a duplicate path, or
+            a put whose parent path is a file.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: |
+            The token cannot write (`forbidden`), or the branch is outside the
+            token's ref prefixes (`ref_forbidden`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The branch is not at `expected_head`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConflictError"
+        "413":
+          description: The JSON body exceeds 12 MiB, a structural budget is exceeded, or decoded content exceeds 8 MiB in total.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: The idempotency key was used with a different body.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyKeyReusedError"
+  /api/v1/repos/{id}/operations/{idempotency_key}:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+      - name: idempotency_key
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/IdempotencyKey"
+    get:
+      operationId: getOperation
+      tags: [commits]
+      summary: Resolve a committed operation by idempotency key
+      responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+        "200":
+          description: The committed operation and its original result.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Operation"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No committed operation with this key exists for this token and repository.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotFoundError"
+  /api/v1/repos/{id}/tokens:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    post:
+      operationId: createToken
+      tags: [tokens]
+      summary: Create a repository token
+      description: The secret is returned only in this response.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTokenRequest"
+      responses:
+        "413":
+          $ref: "#/components/responses/JsonTooLarge"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+        "201":
+          description: Token created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatedToken"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    get:
+      operationId: listTokens
+      tags: [tokens]
+      summary: List repository tokens, without secrets
+      responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+        "200":
+          description: Every token of the repository.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TokenList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/repos/{id}/tokens/{token_id}:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+      - name: token_id
+        in: path
+        required: true
+        schema:
+          $ref: "#/components/schemas/TokenId"
+    delete:
+      operationId: revokeToken
+      tags: [tokens]
+      summary: Revoke a repository token
+      description: Revocation applies to every later request.
+      responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+        "204":
+          description: Token revoked.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+  /api/v1/repos/{id}/admin/restore:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    get:
+      operationId: getRestoreStatus
+      tags: [admin]
+      summary: Read a restore operation while the repository is fenced
+      parameters:
+        - name: operation
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/IdempotencyKey"
+      responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+        "200":
+          description: Completed, aborted, or unscheduled failed operation.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/RestoreResult"
+                  - $ref: "#/components/schemas/RestoreAborted"
+                  - $ref: "#/components/schemas/RestoreFailed"
+        "202":
+          description: Restore pending; the repository remains fenced.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestorePending"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    post:
+      operationId: restoreRepository
+      tags: [admin]
+      summary: Restore a repository to an earlier time
+      description: |
+        Uses Durable Object point-in-time recovery behind a durable fence in a
+        separate auth object. Tokens and revocations are never rolled back.
+        Preparation only reads bookmarks. If it fails before scheduling, the
+        fence is released and an error is returned (501 for unavailable history
+        or local PITR). Once scheduling may have occurred, failures stay pending
+        and fenced. Retry the same key and timestamp or use DELETE to abort back
+        to the captured pre-restore state. Scheduled recovery requires a new,
+        verified Repository session before reopening. Unscheduled failed attempts
+        may be retried with the same key; an aborted operation needs a new key.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RestoreRequest"
+      responses:
+        "413":
+          $ref: "#/components/responses/JsonTooLarge"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+        "200":
+          description: Repository restored, verified, and unfenced.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/RestoreResult"
+                  - $ref: "#/components/schemas/RestoreAborted"
+        "202":
+          description: Restore pending; retry with the same key and timestamp.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestorePending"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          description: The restore key was already used with a different timestamp.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotencyKeyReusedError"
+        "409":
+          description: This operation was aborted; use a new key for another restore.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "501":
+          description: Nothing was scheduled because PITR or history is unavailable. The repository is unfenced.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestoreFailed"
+        "502":
+          description: Preparation failed before scheduling. The repository is unfenced.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestoreFailed"
+    delete:
+      operationId: abortRestore
+      tags: [admin]
+      summary: Abort a pending restore and recover a verified state
+      description: |
+        Reschedules the captured pre-restore bookmark, restarts, and verifies a
+        new session before releasing the fence. Unknown scheduling outcomes are
+        never simply unfenced. Legacy operations without a recovery bookmark
+        preserve and verify the current state instead. Repeat DELETE to resume
+        a pending abort or replay its completed result. An abort never rewinds
+        tokens. A previously failed unscheduled operation is already unfenced.
+      parameters:
+        - name: operation
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/IdempotencyKey"
+      responses:
+        "200":
+          description: Abort completed and the repository is unfenced.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestoreAborted"
+        "202":
+          description: Abort pending; the fence remains until recovery is verified.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestorePending"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The operation is no longer pending and needs no abort.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+  /api/v1/repos/{id}/admin/rebuild-objects:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    post:
+      operationId: rebuildObjects
+      tags: [admin]
+      summary: Rebuild the object table from the stored packs
+      description: |
+        Re-indexes every registered pack from the bucket, requires each index to
+        match the stored one, and replaces the object table in one verified
+        transaction.
+      responses:
+        "413":
+          $ref: "#/components/responses/JsonTooLarge"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+        "200":
+          description: Object table rebuilt.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RebuildResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The pack set changed during the rebuild; retry.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: The rebuilt table failed verification; nothing changed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "502":
+          description: A stored pack could not be read or re-indexed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        The admin token, or a repository token (`lgt_...`) for its own
+        repository. Read tokens may read; write tokens may also commit, within
+        their ref prefixes. Repository creation, token management, restore,
+        and rebuild need the admin token.
+  parameters:
+    RepositoryId:
+      name: id
+      in: path
+      required: true
+      schema:
+        $ref: "#/components/schemas/RepositoryId"
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Scoped to the actor and repository. Commit keys bind the raw body; restore keys bind the parsed target timestamp.
+      schema:
+        $ref: "#/components/schemas/IdempotencyKey"
+  responses:
+    RestoreInProgress:
+      description: A restore is pending. Authenticated repository access is fenced; the admin may retry, inspect, or abort through the restore endpoint.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    JsonTooLarge:
+      description: A JSON body, structure, string, change-count, or decoded-content budget is exceeded.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    BadRequest:
+      description: The request is invalid.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: Missing or invalid token.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: The token is valid but lacks access, for example a repository token on an admin route.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: The repository does not exist.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    RepositoryId:
+      type: string
+      pattern: "^[a-z0-9-]{1,64}$"
+    IdempotencyKey:
+      type: string
+      pattern: "^[A-Za-z0-9._:-]{1,128}$"
+    ObjectId:
+      type: string
+      pattern: "^[0-9a-f]{40}$"
+    FileMode:
+      type: string
+      enum: ["100644", "100755", "120000"]
+    Path:
+      type: string
+      minLength: 1
+      maxLength: 4096
+      description: |
+        Repository-relative path. Rejected with 400: empty segments, `.`, `..`,
+        a leading or trailing `/`, a `.git` segment in any case, NUL, backslash,
+        or more than 4096 bytes.
+    CreateRepositoryRequest:
+      type: object
+      additionalProperties: false
+      required: [id]
+      properties:
+        id:
+          $ref: "#/components/schemas/RepositoryId"
+    Repository:
+      type: object
+      required: [id, remote_url]
+      properties:
+        id:
+          $ref: "#/components/schemas/RepositoryId"
+        remote_url:
+          type: string
+          format: uri
+          description: Git smart HTTP remote, `<origin>/<repo-id>.git`.
+    Ref:
+      type: object
+      required: [name, oid]
+      properties:
+        name:
+          type: string
+          description: Full ref name, for example `refs/heads/main`.
+        oid:
+          $ref: "#/components/schemas/ObjectId"
+    Refs:
+      type: object
+      required: [head, refs]
+      properties:
+        head:
+          type: string
+          description: Ref that HEAD points to.
+          example: refs/heads/main
+        refs:
+          type: array
+          items:
+            $ref: "#/components/schemas/Ref"
+    Person:
+      type: object
+      additionalProperties: false
+      required: [name, email]
+      properties:
+        name:
+          type: string
+          minLength: 1
+        email:
+          type: string
+    PutChange:
+      type: object
+      additionalProperties: false
+      required: [op, path, content_base64]
+      properties:
+        op:
+          type: string
+          const: put
+        path:
+          $ref: "#/components/schemas/Path"
+        content_base64:
+          type: string
+          contentEncoding: base64
+          maxLength: 11184812
+          description: File content. All decoded files in one commit total at most 8 MiB.
+        executable:
+          type: boolean
+          default: false
+    DeleteChange:
+      type: object
+      additionalProperties: false
+      required: [op, path]
+      properties:
+        op:
+          type: string
+          const: delete
+        path:
+          $ref: "#/components/schemas/Path"
+    Change:
+      oneOf:
+        - $ref: "#/components/schemas/PutChange"
+        - $ref: "#/components/schemas/DeleteChange"
+      discriminator:
+        propertyName: op
+        mapping:
+          put: "#/components/schemas/PutChange"
+          delete: "#/components/schemas/DeleteChange"
+    CommitRequest:
+      type: object
+      additionalProperties: false
+      required: [branch, expected_head, message, author, changes]
+      properties:
+        branch:
+          type: string
+          minLength: 1
+          example: main
+        expected_head:
+          description: Current branch commit, or null if the branch must not exist yet.
+          oneOf:
+            - $ref: "#/components/schemas/ObjectId"
+            - type: "null"
+        message:
+          type: string
+          maxLength: 1048576
+        author:
+          $ref: "#/components/schemas/Person"
+        committer:
+          $ref: "#/components/schemas/Person"
+        changes:
+          type: array
+          maxItems: 1024
+          description: Paths must be unique within one request.
+          items:
+            $ref: "#/components/schemas/Change"
+    CommitResult:
+      type: object
+      required: [commit, tree, branch, parents, operation_id]
+      properties:
+        commit:
+          $ref: "#/components/schemas/ObjectId"
+        tree:
+          $ref: "#/components/schemas/ObjectId"
+        branch:
+          type: string
+        parents:
+          type: array
+          items:
+            $ref: "#/components/schemas/ObjectId"
+        operation_id:
+          type: string
+    Operation:
+      type: object
+      required: [status, result]
+      properties:
+        status:
+          type: string
+          const: committed
+        result:
+          $ref: "#/components/schemas/CommitResult"
+    TokenId:
+      type: string
+      pattern: "^[0-9a-f]{16}$"
+    TokenAccess:
+      type: string
+      enum: [read, write]
+    RefPrefixes:
+      description: Write tokens only. Refs outside these prefixes cannot be created, updated, or deleted.
+      oneOf:
+        - type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            type: string
+            pattern: "^refs/"
+            maxLength: 256
+        - type: "null"
+    CreateTokenRequest:
+      type: object
+      additionalProperties: false
+      required: [access]
+      properties:
+        access:
+          $ref: "#/components/schemas/TokenAccess"
+        ref_prefixes:
+          $ref: "#/components/schemas/RefPrefixes"
+        expires_at:
+          oneOf:
+            - type: string
+              format: date-time
+            - type: "null"
+    Token:
+      type: object
+      required: [id, access, ref_prefixes, expires_at, created_at]
+      properties:
+        id:
+          $ref: "#/components/schemas/TokenId"
+        access:
+          $ref: "#/components/schemas/TokenAccess"
+        ref_prefixes:
+          $ref: "#/components/schemas/RefPrefixes"
+        expires_at:
+          oneOf:
+            - type: string
+              format: date-time
+            - type: "null"
+        created_at:
+          type: string
+          format: date-time
+    CreatedToken:
+      allOf:
+        - $ref: "#/components/schemas/Token"
+        - type: object
+          required: [token]
+          properties:
+            token:
+              type: string
+              pattern: "^lgt_[0-9a-f]{16}_[A-Za-z0-9_-]{43}$"
+              description: The secret. Returned only once.
+    TokenList:
+      type: object
+      required: [tokens]
+      properties:
+        tokens:
+          type: array
+          items:
+            $ref: "#/components/schemas/Token"
+    RestoreRequest:
+      type: object
+      additionalProperties: false
+      required: [at]
+      properties:
+        at:
+          type: string
+          format: date-time
+          description: A time within the last 30 days.
+    RestoreResult:
+      type: object
+      required: [status, operation_id, at, phase, bookmark, undo_bookmark, previous_session, session, tokens_removed, refs]
+      properties:
+        status:
+          type: string
+          enum: [complete]
+        operation_id:
+          type: string
+        action:
+          type: string
+          enum: [restore, abort]
+        scheduled:
+          type: string
+          enum: ["no", unknown, "yes"]
+          description: Knowledge of whether the latest attempt armed a bookmark.
+        repository_exists:
+          type: boolean
+        at:
+          type: string
+          format: date-time
+        phase:
+          type: string
+          enum: [complete]
+        bookmark:
+          type: string
+        undo_bookmark:
+          type: string
+          description: Restoring to this bookmark undoes the restore.
+        previous_session:
+          type: string
+          description: Repository session that prepared the restore.
+        session:
+          type: string
+          description: Verified new Repository session.
+        tokens_removed:
+          type: integer
+          enum: [0]
+          deprecated: true
+          description: Always zero; authorization is stored outside the restored database.
+        refs:
+          type: array
+          items:
+            $ref: "#/components/schemas/Ref"
+    RestorePending:
+      type: object
+      required: [status, operation_id, at, phase]
+      properties:
+        status:
+          type: string
+          enum: [pending]
+        operation_id:
+          type: string
+        action:
+          type: string
+          enum: [restore, abort]
+        scheduled:
+          type: string
+          enum: ["no", unknown, "yes"]
+          description: Knowledge of whether the latest attempt armed a bookmark.
+        repository_exists:
+          type: boolean
+        at:
+          type: string
+          format: date-time
+        phase:
+          type: string
+          enum: [fencing, preparing, scheduling, restarting, verifying, releasing]
+        error:
+          type: string
+          enum: [restore_unavailable, schedule_unconfirmed, restart_unconfirmed, verification_failed, restore_failed]
+        bookmark:
+          type: string
+        undo_bookmark:
+          type: string
+        previous_session:
+          type: string
+        session:
+          type: string
+    RestoreFailed:
+      type: object
+      required: [status, operation_id, at, phase, error, scheduled]
+      properties:
+        status:
+          type: string
+          enum: [failed]
+        operation_id:
+          type: string
+        at:
+          type: string
+          format: date-time
+        phase:
+          type: string
+          enum: [failed]
+        action:
+          type: string
+          enum: [restore]
+        error:
+          type: string
+          enum: [restore_unavailable, restore_failed]
+        scheduled:
+          type: string
+          enum: ["no"]
+        session:
+          type: string
+          description: The unchanged session whose fence was released.
+    RestoreAborted:
+      type: object
+      required: [status, operation_id, at, phase, action, scheduled]
+      properties:
+        status:
+          type: string
+          enum: [aborted]
+        operation_id:
+          type: string
+        at:
+          type: string
+          format: date-time
+          description: The original restore target that was aborted.
+        phase:
+          type: string
+          enum: [aborted]
+        action:
+          type: string
+          enum: [abort]
+        scheduled:
+          type: string
+          enum: ["no", "yes"]
+        bookmark:
+          type: string
+          description: The recovery bookmark used by the abort.
+        undo_bookmark:
+          type: string
+        previous_session:
+          type: string
+        session:
+          type: string
+        repository_exists:
+          type: boolean
+          description: False only when an abort of a legacy unknown operation preserves a known absent repository.
+        refs:
+          type: array
+          items:
+            $ref: "#/components/schemas/Ref"
+    RebuildResult:
+      type: object
+      required: [packs, objects, refs]
+      properties:
+        packs:
+          type: integer
+          minimum: 0
+        objects:
+          type: integer
+          minimum: 0
+        refs:
+          type: integer
+          minimum: 0
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: Machine-readable error code.
+        message:
+          type: string
+          description: Human-readable detail.
+    NotFoundError:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - type: object
+          properties:
+            error:
+              type: string
+              const: not_found
+    ConflictError:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - type: object
+          required: [error, current_head]
+          properties:
+            error:
+              type: string
+              const: conflict
+            current_head:
+              description: Current branch commit, or null if the branch does not exist.
+              oneOf:
+                - $ref: "#/components/schemas/ObjectId"
+                - type: "null"
+    IdempotencyKeyReusedError:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - type: object
+          properties:
+            error:
+              type: string
+              const: idempotency_key_reused

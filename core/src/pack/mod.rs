@@ -1,8 +1,8 @@
-mod delta;
+pub(crate) mod delta;
 mod error;
-mod limits;
+pub(crate) mod limits;
 mod resolve;
-mod scan;
+pub(crate) mod scan;
 mod write;
 pub use error::{Error, ErrorCode, Result};
 pub use limits::Limits;
@@ -66,6 +66,8 @@ pub struct Summary {
     pub lookup_probes: u64,
 }
 pub struct Output {
+    /// Pack-order logical kinds (1..4), with bit 7 set for stored deltas.
+    pub object_types: Vec<u8>,
     pub idx: Vec<u8>,
     pub summary: Summary,
 }

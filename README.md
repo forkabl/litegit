@@ -6,10 +6,13 @@ command and use it with ordinary Git clients and an agent API. Built for agent
 scale, without organizations, seats, or servers.
 
 - [What we are building](docs/plan.md)
-- [POC plan](docs/poc.md)
+- [POC plan](docs/poc.md) and [results](docs/decisions/0002-poc-results.md)
+- [Two-Worker deployment and compaction budgets](docs/stage4-compaction.md#deploy-both-workers)
 
-Stage 0a step 2: an authenticated local Worker, streaming Rust/Wasm core,
-S3 multipart uploads, and SQLite-backed repository Durable Objects.
+The POC supports Git push/clone/fetch, the agent API and SDK, repository tokens,
+and stored-pack compaction. See [server boundaries](docs/stage1-server.md),
+[agent API](docs/stage2-server.md), [access and recovery](docs/stage3-access.md),
+and [compaction](docs/stage4-compaction.md).
 
 ## Local development
 
@@ -30,11 +33,12 @@ the end-to-end suite below.
 `dev` serves on `http://127.0.0.1:8787`. After Rust changes, run
 `mise run build:core` to regenerate the Wasm module. See [core](core/README.md).
 
-All routes require `Authorization: Bearer <ADMIN_TOKEN>`; configured tokens shorter
-than 32 UTF-8 bytes fail closed. Local configuration is
-in ignored `worker/.dev.vars`; the example contains local-only values. Wrangler
-declares the six required configuration keys and generates their types. The
-three `S3_ENDPOINT`, `S3_REGION`, and `S3_BUCKET` values may also be Worker vars.
+Admin API and diagnostic routes require `Authorization: Bearer <ADMIN_TOKEN>`.
+Git routes use HTTP Basic with any username and the token as password.
+Configured tokens shorter than 32 UTF-8 bytes fail closed. Local configuration
+is in ignored `worker/.dev.vars`; the example contains local-only values.
+Wrangler declares the six required configuration keys and generates their types.
+The three `S3_ENDPOINT`, `S3_REGION`, and `S3_BUCKET` values may also be Worker vars.
 
 | Diagnostic route | Contract |
 | --- | --- |
@@ -50,10 +54,19 @@ Values must be valid UTF-8 and at most 64 KiB. Unsupported methods on known path
 return JSON 405 with `Allow`; repository failures return generic JSON 502.
 
 Streams smaller than 5 MiB use one PutObject, including empty bodies, and report
-`parts: 1`. Larger streams upload sequential 5 MiB parts, with no empty trailing
-part. The part buffer and request copy use about 10 MiB, plus runtime buffers.
-Failures schedule multipart abort with `ctx.waitUntil`; the bucket's multipart
-lifecycle rule remains a backstop only. No R2 bindings.
+`parts: 1`. Larger streams upload 5 MiB parts, numbered in stream order, with no
+empty trailing part. At most four part buffers (20 MiB) are shared by the part
+being filled and the parts in flight, so uploads use at most four of the six
+simultaneous connections a Worker request may open. A failed part stops reading, lets
+in-flight parts settle, and schedules multipart abort with `ctx.waitUntil`; the
+bucket's multipart lifecycle rule remains a backstop only. No R2 bindings.
+
+Pack ingest pass 2 runs after the upload completes and reads 1 MiB windows with
+three windows in flight ahead of the core, beside an eight-window cache. The
+diagnostic pack response reports `timings` (`uploadMs`, which includes pass 1;
+`pass1Ms` inside the core; `pass2Ms`; `pass2ReadWaitMs`; `classifyMs`;
+`indexWriteMs`; `totalMs`). Receive-pack and API commit responses carry the same
+phases plus `do-commit` in a `Server-Timing` header.
 
 S3 requests allow 30 seconds to receive headers. Streaming GET bodies have no
 total deadline. Small initiate, complete, and abort requests have a 25-second
@@ -118,6 +131,25 @@ edge-limit check streams up to 101 MiB without Content-Length, using 1 MiB write
 with backpressure and a 120-second timeout. It stops writing and destroys the
 request as soon as a response arrives, and requires HTTP 413.
 
+### Git checks
+
+The suite ends with Stage 1 Git checks ([contract](docs/contract-stage1.md)),
+which drive the real `git` CLI. To run only these after the same startup:
+
+```sh
+mise run e2e:git -- --target local
+```
+
+Git runs with an isolated `HOME` and config, no system config or credential
+helpers, `GIT_TERMINAL_PROMPT=0`, and an askpass script that reads the admin
+token from its environment. The checks cover repository creation, Basic auth
+challenges, empty clones, push and clone of a synthetic repository (deltas,
+binary, executable, symlink, nested paths, branches, tags), incremental fetch,
+stale and concurrent pushes, force-push, deletion, and corpus pushes of this
+repository and the sibling `limitless` checkout. Set `E2E_GIT_CORPUS` to
+colon-separated paths to choose other corpus repositories; those whose packs
+exceed 95 MiB are skipped. Remote runs leave their uniquely named repositories.
+
 For R2, use `S3_REGION=auto` and
 `S3_ENDPOINT=https://<account_id>.r2.cloudflarestorage.com`.
 Verification credentials need ListObjectsV2, GetObject, DeleteObject,
@@ -125,3 +157,77 @@ ListMultipartUploads, ListParts, and AbortMultipartUpload permissions in the tes
 bucket. Remote probes verified that R2 Object Read & Write account tokens allow
 ListMultipartUploads and ListParts. The suite's listing and cleanup checks use
 direct S3 access; the local disconnect check also exercises ListParts.
+
+### POC demo journey
+
+```sh
+mise run e2e:journey -- --target local
+# With the remote environment variables above:
+mise run e2e:journey -- --target remote
+```
+
+Runs [demo steps 1 to 9](docs/poc.md#demo-journey) in order: create a repository
+and write token, push, clone and fsck, fetch a second push, read and commit through
+the API and SDK, fetch those commits, race Git against the API, interrupt a real
+Git push, then compact and clone. Each step prints its outcome and duration as it
+finishes, followed by a summary table. The recording is the demo. A redacted JSON
+transcript is saved under ignored `worker/.wrangler/journeys/<run-id>.json`,
+including on failure.
+
+Missing Stage 2 or Stage 4 endpoints (HTTP 404 or 501) produce explicit SKIPs;
+step 6 also skips if step 5 could not create a commit. Other failures stop the
+journey and exit nonzero. The interrupted push is held after 6 MiB by a local
+proxy, then its Git process is killed. Local runs first confirm an active S3
+multipart upload; remote runs exercise the edge's request buffering. Both require
+unchanged refs, no pending multipart upload, and a clean clone without the killed
+commit.
+
+Step 9 waits for the asynchronous compaction job to finish and requires the
+clone response to include `X-Litegit-Pack-Source: clone`. Local resources are
+removed after the run.
+The write token expires after one hour and is revoked on completion. Remote runs
+retain the unique repository and its packs, since there is no repository-delete
+API. The transcript contains token IDs, never token values.
+
+## Agent API and SDK
+
+[`api/openapi.yaml`](api/openapi.yaml) is the OpenAPI 3.1 contract for the
+agent API ([Stage 2 contract](docs/contract-stage2.md)). Redocly CLI lints it
+with the `recommended-strict` rules.
+
+[`sdks/typescript`](sdks/typescript) generates types with `openapi-typescript`
+and calls the API through `openapi-fetch`; both are small, maintained, and need
+no runtime code generation. A thin `Litegit` class adds base64 encoding of file
+content, a required idempotency key, and typed `ConflictError` and
+`IdempotencyKeyReusedError` errors. After changing the spec, run:
+
+```sh
+mise run sdk:generate
+```
+
+`mise run check` lints the spec, fails if the generated types differ from the
+spec, and builds the SDK. The agent API checks run with the acceptance suite;
+to run only them after the same startup:
+
+```sh
+mise run e2e:api -- --target local
+```
+
+They use the SDK, except for malformed requests, and use the real `git` CLI to
+check that API commits and pushes interoperate, with fsck on every clone.
+
+## Recovery and request limits
+
+Repository tokens and the durable restore fence now live in a separate
+`RepositoryAuth` object. Existing token hashes move lazily on first access, once;
+no reset is needed. Restore never rewinds authorization. A restore needs an
+`Idempotency-Key`. A preparation failure before scheduling releases the fence
+and returns an error (501 when PITR/history is unavailable). 202 means scheduling
+may have happened: retry the same key and `at`, or DELETE the restore endpoint
+with `?operation=<key>` to recover the pre-restore state through a verified
+restart. Authenticated requests receive 503 while fenced; invalid credentials
+remain 401. See [the recovery contract](docs/contract-stage3.md).
+
+JSON inputs have structural budgets before parsing. Commits allow 1,024 changes,
+a 1 MiB message, and 8 MiB decoded file content in total, within a 12 MiB wire
+limit. Insignificant whitespace is capped at 64 KiB. API responses always use `Cache-Control: no-store`.

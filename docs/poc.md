@@ -1,6 +1,7 @@
 # POC plan
 
-**Approved on 2026-11-07. Implementation has not started.**
+**Approved on 2026-11-07. Stages 0 to 4 completed on 2026-11-08; stage 5 is not
+started. See [the results](decisions/0002-poc-results.md).**
 
 The POC proves that the [design](plan.md) works end to end: ordinary Git and an
 agent API sharing one repository on Workers, Durable Objects, and an

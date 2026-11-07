@@ -1,5 +1,9 @@
 mod bindings;
+pub mod commit;
+
+pub mod compact;
 pub mod pack;
+pub mod read;
 
 use sha1::{Digest, Sha1};
 use wasm_bindgen::prelude::*;

@@ -65,7 +65,11 @@ trailer was verified on ingress; the stored whole pack is not redundantly hashed
 `new PackIndexer(limitsJsonOrUndefined, seed16)` exposes the same operations.
 `next_request()` returns a JSON string or `undefined`. Errors, including wrapper
 serialization failures, throw typed `{code,message}` JSON strings. `finish()`
-returns `IndexOutput`: `summary()` is JSON, and `idx()` transfers its bytes once.
+returns `IndexOutput`: `summary()` is JSON, `idx()` transfers its bytes once,
+and `object_types()` transfers one byte per entry in pack order (logical kinds
+1..4, bit 7 set for a stored delta). The server uses this vector rather than
+rereading the entire pack to classify objects; only full tag targets need a small
+additional read.
 Always free both JS objects, including on failures.
 
 ```js
@@ -209,3 +213,89 @@ paid-plan POC; remote CPU, latency and concurrent-isolate memory need measuremen
 Generated Wasm/JS/types are ignored in `core/pkg/`; build with `mise run build:core`.
 wasm-bindgen crate/CLI are pinned to 0.2.130. Deploy regenerated bindings and the
 updated host together because constructors now require the random seed.
+
+## Upload-pack read path
+
+The host-driven reader/generator, native CLI, and `mise run e2e:read` harness are
+covered in [the read API and memory notes](src/read/README.md).
+
+## Commit builder
+
+`litegit_core::commit::CommitBuilder` (JS `CommitBuilder`) builds a commit from
+file changes on top of a parent tree for the Stage 2 API. Construct it with
+`Metadata` (`parent`, `parent_tree`, `author`, optional `committer`, `message`;
+identities carry `time` in epoch seconds and `tz` as `+HHMM`) and optional
+`Limits`, then call `put(path, bytes, executable)` and `delete(path)`. Each
+`next_request()` returns a tree ID to answer with its raw object bytes through
+`provide_tree()`, verified by SHA-1, until it returns none. `finish()` returns
+the commit and tree IDs and a version 2 pack of the new blobs, trees, and commit
+(full zlib objects with a trailer). Unchanged trees are not re-sent.
+
+Paths follow the API rules (no empty, `.`, `..`, or `.git` segment, NUL,
+backslash, leading or trailing `/`, at most 4096 bytes). Duplicate paths,
+puts above or below another put, deleting a missing path or a directory, a put
+beneath a file, symlink, or submodule, and a put over a directory return typed
+errors. Untouched entries keep their modes, including `120000` and `160000`.
+Directories emptied by deletes are removed. A missing trailing newline is added
+to the message.
+
+| Limit | Default |
+| --- | ---: |
+| `max_file_bytes` | 8 MiB |
+| `max_total_bytes` | 32 MiB of file content |
+| `max_changes` | 1,024 |
+| `max_tree_bytes` / `max_total_tree_bytes` | 8 MiB / 32 MiB |
+| `max_tree_requests` | 4,096 |
+| `max_path_depth` | 256 segments |
+| `max_message_bytes` | 1 MiB |
+
+`mise run e2e:commit` builds commits with the native `build-commit` host and
+Wasm in Node on a synthetic repository and this one, imports each pack with
+`git index-pack --strict`, and requires identical packs from both runtimes,
+`git fsck --full --strict`, and `ls-tree`/`show` output matching the changes.
+
+## Pack merger
+
+`litegit_core::compact::Merger` (JS `PackMerger`) merges immutable packs and
+writes a standard idx v2 without inflating or recompressing object payloads.
+Add sources with `add_pack(size, idx_bytes)`, then call `seal()`. It sorts OIDs,
+returns the unique count, and rejects `max_unique_objects` before any source
+range or output. `next_request()` / `provide()` first scan bounded header runs
+and compute each source's delta depths. The shallowest copy wins, with source
+order breaking ties. Because every selected base has source depth below its
+child, duplicate selection cannot deepen chains or create cycles.
+
+Depth/cycle admission completes before output, and every streamed header checks
+its admitted depth again. OFS distances are rewritten. If the shallowest base
+occurs later, its child's OFS header becomes a forward REF header; the compressed
+program is copied unchanged. Source CRCs, new CRCs, pack hash and idx are checked
+or generated as before. Drain `take_output()` after each call; `finish()` returns
+the tail, idx and summary. Header preflight plus copy reads at most twice the
+source bytes in native/Node hosts; S3 aligned read-ahead has a separate budget.
+
+Metadata accounting is 120 bytes per input record (including sort order, output
+idx/tuples and depth workspace), plus one bounded input window and pending output.
+Record growth reserves exact fallible capacity. Offsets and output stay below 2 GiB.
+
+| Limit | Core default | Dedicated Worker |
+| --- | ---: | ---: |
+| `max_packs` | 1,024 | 64 |
+| `max_objects` | 500,000 input | 120,000 input |
+| `max_unique_objects` | 100,000 | 100,000 |
+| `max_delta_depth` | 128 | 128 |
+| `read_window_bytes` | 4 MiB | 2 MiB |
+| `max_pending_output_bytes` | 8 MiB | 4 MiB |
+| `max_output_bytes` | 2^31 - 1 | 2^31 - 1 |
+| `max_metadata_bytes` | 40 MiB | 16 MiB |
+
+`mise run e2e:compact` checks native/Wasm output equality, byte-identical Git
+indexes, strict fsck, source/host faults, unique admission before reads, source
+depth rejection before output, backward OFS rebases, forward REF conversions,
+and 129 repeated shallow merges whose resulting depth stays one.
+
+The reader also exposes `Generator::new_count(wants, limits)` (fourth JS
+`PackGenerator` argument `true`). It traverses commits, trees and tags, counts
+blobs using verified object-table kinds without reading their payloads, and
+emits only lookup/range/done events. Compaction uses this to attest that a stored
+pack has no unreachable objects before enabling direct clone streaming. The
+object table and source packs must already have passed ingress validation.

@@ -1,40 +1,116 @@
 import { initSync, Sha1Hasher } from "../../core/pkg/litegit_core.js";
 import coreModule from "../../core/pkg/litegit_core_bg.wasm";
+import { repositoryApi } from "./api";
 import { authorized } from "./auth";
+import { devHooksEnabled } from "./dev";
+import { jsonError, methodNotAllowed } from "./errors";
+import { gitRoute } from "./git/service";
+import { JsonBodyError, jsonBody } from "./json-body";
 import { diagnosticPack } from "./pack-ingest";
+import {
+  authFor,
+  isRestoreInProgress,
+  RestoreInProgress,
+} from "./restore-state";
 import { S3Client } from "./s3";
+import { storageProbe } from "./s3-probe";
 
 export { Repository } from "./repository";
+export { RepositoryAuth } from "./repository-auth";
 
 initSync({ module: coreModule });
 
-function methodNotAllowed(allow: string): Response {
-  return Response.json(
-    { error: "Method not allowed" },
-    { status: 405, headers: { Allow: allow } },
-  );
-}
-
-export default {
+const handler = {
   async fetch(
     request: Request,
     env: Env,
     ctx: ExecutionContext,
   ): Promise<Response> {
+    const rawPath = new URL(request.url).pathname;
+    if (/^\/[^/]+\.git(?:\/|$)/.test(rawPath)) {
+      return gitRoute(request, env, ctx);
+    }
+    // The repository API authenticates admin and repository tokens itself.
+    if (rawPath === "/api/v1/repos" || rawPath.startsWith("/api/v1/repos/")) {
+      let apiPath: string;
+      try {
+        apiPath = decodeURIComponent(rawPath);
+      } catch {
+        return jsonError(400, "invalid_path", "Invalid path encoding");
+      }
+      try {
+        return await repositoryApi(request, env, ctx, apiPath);
+      } catch (error) {
+        if (isRestoreInProgress(error)) throw error;
+        if (error instanceof JsonBodyError)
+          return jsonError(error.status, error.code, error.message);
+        return jsonError(
+          502,
+          "repository_request_failed",
+          "Repository request failed",
+        );
+      }
+    }
     if (!(await authorized(request, env.ADMIN_TOKEN))) {
-      return Response.json(
-        { error: "Unauthorized" },
-        {
-          status: 401,
-          headers: { "WWW-Authenticate": "Bearer" },
-        },
-      );
+      return jsonError(401, "unauthorized", "Missing or invalid token", {
+        "WWW-Authenticate": "Bearer",
+      });
     }
     let pathname: string;
     try {
       pathname = decodeURIComponent(new URL(request.url).pathname);
     } catch {
-      return Response.json({ error: "Invalid path" }, { status: 400 });
+      return jsonError(400, "invalid_path", "Invalid path encoding");
+    }
+
+    let repositoryGeneration: number | undefined;
+    const repoPath = /^\/_diag\/repos\/([a-z0-9-]{1,64})(?:\/|$)/.exec(
+      pathname,
+    );
+    if (repoPath?.[1]) {
+      await env.REPOSITORIES.getByName(repoPath[1]).initializeAuth();
+      const state = await authFor(env, repoPath[1]).state();
+      repositoryGeneration = state.generation;
+      if (state.operation) throw new RestoreInProgress();
+    }
+    const security =
+      /^\/_diag\/repos\/([a-z0-9-]{1,64})\/security(?:\/(checkpoint))?$/.exec(
+        pathname,
+      );
+    if (security?.[1]) {
+      if (!devHooksEnabled(env))
+        return jsonError(404, "not_found", "Not found");
+      const repo = env.REPOSITORIES.getByName(security[1]);
+      if (security[2] === "checkpoint") {
+        if (request.method !== "POST") return methodNotAllowed("POST");
+        const input = await jsonBody(request, {
+          fields: ["scenario"],
+          allowEmpty: true,
+        });
+        const scenario = input.scenario ?? "valid";
+        if (
+          scenario !== "valid" &&
+          scenario !== "absent" &&
+          scenario !== "invalid-ref"
+        )
+          return jsonError(
+            400,
+            "invalid_request",
+            "Invalid checkpoint scenario",
+          );
+        return Response.json(
+          await authFor(env, security[1]).devCheckpoint(scenario),
+        );
+      }
+      if (request.method !== "GET") return methodNotAllowed("GET");
+      return Response.json(await repo.securityState());
+    }
+
+    if (pathname.startsWith("/_diag/io/")) {
+      if (!devHooksEnabled(env))
+        return jsonError(404, "not_found", "Not found");
+      if (request.method !== "POST") return methodNotAllowed("POST");
+      return storageProbe(pathname.slice("/_diag/io/".length), env);
     }
 
     if (pathname.startsWith("/_diag/packs/")) {
@@ -55,7 +131,7 @@ export default {
         key.split("/").some((part) => !part || part === "." || part === "..") ||
         !/^[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/.test(key)
       ) {
-        return Response.json({ error: "Invalid object key" }, { status: 400 });
+        return jsonError(400, "invalid_object_key", "Invalid object key");
       }
       if (!["PUT", "GET", "HEAD", "DELETE"].includes(request.method))
         return methodNotAllowed("PUT, GET, HEAD, DELETE");
@@ -73,12 +149,19 @@ export default {
             await result.body?.cancel();
             const status =
               result.status === 404 ? 404 : result.status === 416 ? 416 : 502;
-            return Response.json(
-              {
-                error: status === 404 ? "Not found" : "Storage request failed",
-              },
-              { status },
-            );
+            return status === 404
+              ? jsonError(404, "not_found", "Object not found")
+              : status === 416
+                ? jsonError(
+                    416,
+                    "range_not_satisfiable",
+                    "Range not satisfiable",
+                  )
+                : jsonError(
+                    502,
+                    "storage_request_failed",
+                    "Storage request failed",
+                  );
           }
           const responseHeaders = new Headers();
           for (const name of [
@@ -97,11 +180,34 @@ export default {
           });
         }
       } catch {
-        return Response.json(
-          { error: "Storage request failed" },
-          { status: 502 },
+        return jsonError(
+          502,
+          "storage_request_failed",
+          "Storage request failed",
         );
       }
+    }
+
+    const hook =
+      /^\/_diag\/repos\/([a-z0-9-]{1,64})\/(objects|objects\/wipe|faults\/[a-z_]{1,64})$/.exec(
+        pathname,
+      );
+    if (hook?.[1] && hook[2]) {
+      // Admin-authenticated above; also requires ENVIRONMENT=dev.
+      if (!devHooksEnabled(env))
+        return jsonError(404, "not_found", "Not found");
+      const repo = env.REPOSITORIES.getByName(hook[1]);
+      if (hook[2] === "objects") {
+        if (request.method !== "GET") return methodNotAllowed("GET");
+        return Response.json(await repo.objectsDigest());
+      }
+      if (request.method !== "POST") return methodNotAllowed("POST");
+      if (hook[2] === "objects/wipe")
+        return Response.json({ deleted: await repo.wipeObjects() });
+      const fault = hook[2].slice("faults/".length);
+      return (await repo.setFault(fault))
+        ? Response.json({ fault, armed: true })
+        : jsonError(400, "unknown_fault", "Unknown fault");
     }
 
     if (pathname.startsWith("/_diag/repos/")) {
@@ -110,9 +216,10 @@ export default {
           pathname,
         );
       if (!match?.[1] || !match[2]) {
-        return Response.json(
-          { error: "Invalid repository or key" },
-          { status: 400 },
+        return jsonError(
+          400,
+          "invalid_repository_or_key",
+          "Invalid repository or key",
         );
       }
       if (!["PUT", "GET"].includes(request.method))
@@ -131,10 +238,7 @@ export default {
                 if (done) break;
                 if (size + value.byteLength > buffer.byteLength) {
                   await reader.cancel();
-                  return Response.json(
-                    { error: "Value too large" },
-                    { status: 413 },
-                  );
+                  return jsonError(413, "value_too_large", "Value too large");
                 }
                 buffer.set(value, size);
                 size += value.byteLength;
@@ -150,24 +254,30 @@ export default {
               ignoreBOM: true,
             }).decode(buffer.subarray(0, size));
           } catch {
-            return Response.json({ error: "Invalid UTF-8" }, { status: 400 });
+            return jsonError(400, "invalid_utf8", "Value is not valid UTF-8");
           }
-          await repo.put(key, value);
+          await env.REPOSITORIES.getByName(match[1]).put(
+            key,
+            value,
+            repositoryGeneration ?? (await repo.requestGeneration()),
+          );
           return Response.json({ key, value });
         }
         const value = await repo.get(key);
         return value === null
-          ? Response.json({ error: "Not found" }, { status: 404 })
+          ? jsonError(404, "not_found", "Key not found")
           : Response.json({ key, value });
-      } catch {
-        return Response.json(
-          { error: "Repository request failed" },
-          { status: 502 },
+      } catch (error) {
+        if (isRestoreInProgress(error)) throw error;
+        return jsonError(
+          502,
+          "repository_request_failed",
+          "Repository request failed",
         );
       }
     }
     if (pathname !== "/_diag/sha1")
-      return Response.json({ error: "Not found" }, { status: 404 });
+      return jsonError(404, "not_found", "Not found");
     if (request.method !== "POST") return methodNotAllowed("POST");
 
     const hasher = new Sha1Hasher();
@@ -186,5 +296,36 @@ export default {
     }
 
     return Response.json({ sha1: hasher.finalize(), bytes });
+  },
+} satisfies ExportedHandler<Env>;
+
+export default {
+  async fetch(
+    request: Request,
+    env: Env,
+    ctx: ExecutionContext,
+  ): Promise<Response> {
+    let response: Response;
+    try {
+      response = await handler.fetch(request, env, ctx);
+    } catch (error) {
+      response = isRestoreInProgress(error)
+        ? jsonError(
+            503,
+            "restore_in_progress",
+            "Repository restore is in progress",
+            { "Retry-After": "1", "Cache-Control": "no-store" },
+          )
+        : error instanceof JsonBodyError
+          ? jsonError(error.status, error.code, error.message)
+          : jsonError(
+              502,
+              "repository_request_failed",
+              "Repository request failed",
+            );
+    }
+    if (new URL(request.url).pathname.startsWith("/api/"))
+      response.headers.set("Cache-Control", "no-store");
+    return response;
   },
 } satisfies ExportedHandler<Env>;
