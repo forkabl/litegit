@@ -219,3 +219,39 @@ updated host together because constructors now require the random seed.
 The host-driven reader/generator, native CLI, and `mise run e2e:read` harness are
 covered in [the read API and memory notes](src/read/README.md).
 
+## Pack merger
+
+`litegit_core::compact::Merger` (JS `PackMerger`) merges stored packs into one
+version 2 pack and its idx without inflating or recompressing. Add each source
+with `add_pack(size, idx_bytes)` in merge order; the first copy of an object
+present in several packs is kept. Then loop: `next_request()` returns
+`{pack, offset, length}` (None when done), answer it exactly with `provide()`,
+and drain `take_output()` after every call. `finish()` returns the remaining
+bytes ending with the pack trailer, the idx, and a summary.
+
+Entry bytes are copied as stored. Only OFS_DELTA base distances are rewritten,
+to the new position of the base's kept copy, which is always earlier in the
+merged pack, so no delta is converted. REF_DELTA entries are unchanged. Each
+source entry is checked against its idx CRC32, and every written entry gets a
+new CRC32. Reads cover runs of kept entries up to `read_window_bytes` (4 MiB);
+dropped duplicates are never read. Memory is per-object metadata (about 80 bytes
+per input object including the output idx) plus one read window and the
+undrained output, independent of pack sizes. Offsets stay below 2^31, like the
+indexer.
+
+| Limit | Default |
+| --- | ---: |
+| `max_packs` | 1,024 |
+| `max_objects` | 500,000 input objects |
+| `read_window_bytes` | 4 MiB |
+| `max_pending_output_bytes` | 8 MiB |
+| `max_output_bytes` | 2^31 - 1 |
+| `max_metadata_bytes` | 40 MiB |
+
+`mise run e2e:compact` builds five overlapping packs (OFS and REF deltas,
+duplicates, a full-history pack) from a synthetic delta history, this
+repository, and a large-object history, indexes them with our indexer, and
+merges them with the native `merge-packs` host and Wasm in Node. It requires
+identical output from both and from a 64 KiB read window, an idx identical to
+`git index-pack`, `git verify-pack`, the union of input objects, and
+`git fsck --full --strict` on a repository built from the merged pack.
