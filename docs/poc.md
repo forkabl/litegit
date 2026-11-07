@@ -3,13 +3,14 @@
 **Draft for review. Implementation has not started.**
 
 The POC proves that the [design](plan.md) works end to end: ordinary Git and an
-agent API sharing one repository on Workers, Durable Objects, and R2. It does not
+agent API sharing one repository on Workers, Durable Objects, and an
+S3-compatible bucket. It does not
 prove performance on very large repositories.
 
 ## The questions it answers
 
-1. Can Rust compiled to Wasm parse, validate, and generate Git packs within
-   Worker memory and CPU limits?
+1. Can a Rust core compiled to Wasm, driven from TypeScript, parse, validate,
+   and generate Git packs within Worker memory, CPU, and subrequest limits?
 2. Do pushes, fetches, and API commits stay correct under races and failures?
 3. What do throughput and cost look like for many small repositories and for one
    busy repository?
@@ -55,9 +56,9 @@ flowchart LR
 
 | Stage | Build | Done when | Journey steps |
 | --- | --- | --- | --- |
-| 0 | Spike: stream-index the corpus packs in a Worker; Durable Object SQLite from workers-rs; review git-on-cloudflare and dgit | Memory, CPU, and bundle size are within limits, and reuse or build is decided. Otherwise stop and revisit the design | - |
-| 1 | Receive-pack into R2 and the Durable Object; upload-pack with generated packs | Pushes, clones, and incremental fetches match with real Git and pass `git fsck` | 1-4 |
-| 2 | API, Rust SDK, idempotency keys | An SDK commit is fetched by Git; repeated and stale requests behave correctly | 5-7 |
+| 0 | Spike: a TypeScript Worker streams corpus packs through the Rust core and uploads them through the S3 API to R2; `wrangler dev` with MinIO locally; review git-on-cloudflare and dgit | Memory, CPU, bundle size, Wasm boundary overhead, and S3 latency are within limits, and reuse or build is decided. Otherwise stop and revisit the design | - |
+| 1 | Receive-pack into the bucket and the Durable Object; upload-pack with generated packs | Pushes, clones, and incremental fetches match with real Git and pass `git fsck` | 1-4 |
+| 2 | OpenAPI contract, generated TypeScript SDK, idempotency keys | An SDK commit is fetched by Git; repeated and stale requests behave correctly | 5-7 |
 | 3 | Failure handling, tokens, restore drill | Every failure test below passes | 8 |
 | 4 | Geometric merging, clone packs, alarms | Full clones stream stored bytes; pack count stays bounded | 9 |
 | 5 | Load tests | Throughput, latency, and cost recorded | 10 |
@@ -78,11 +79,11 @@ flowchart LR
 ```
 
 Also restore a repository's Durable Object to an earlier point in time, and
-rebuild its object table from the pack indexes in R2.
+rebuild its object table from the pack indexes in the bucket.
 
 ## Measurements
 
-Per operation: wall time, Worker CPU and peak memory, Durable Object time, R2
+Per operation: wall time, Worker CPU and peak memory, Durable Object time, S3
 requests, bytes transferred, and cost.
 
 - **Many repositories:** create and push 10,000 small repositories. Record cost
