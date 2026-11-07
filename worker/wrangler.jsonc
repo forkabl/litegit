@@ -3,6 +3,8 @@
   "name": "litegit-dev",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-07",
+  // Pack indexing is CPU-heavy. Paid-plan POC ceiling; wall/S3 time is separate.
+  "limits": { "cpu_ms": 300000 },
   "secrets": {
     "required": [
       "ADMIN_TOKEN",

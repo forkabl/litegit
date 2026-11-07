@@ -1,17 +1,211 @@
 # Core
 
-Platform-independent Rust, built natively for tests and as Wasm for the Worker.
-`Sha1Hasher` accepts byte chunks and consumes itself on `finalize()`. It retains
-only hash state and a partial SHA-1 block, never the full request body.
+Platform-independent Rust, shared by native hosts and wasm32-unknown-unknown.
+The indexer performs no filesystem access, clocks, mmap, threads, network calls,
+or JS callbacks. File hosts supply native/Node reads; `worker/src/pack-ingest.ts`
+supplies signed S3 requests.
 
-Run `mise run build:core` from the repo root. Generated Wasm, JavaScript, and types
-live in the ignored `core/pkg/` directory. The wasm-bindgen crate and CLI are both
-pinned to 0.2.130; update them together.
+## API and passes
 
-We use wasm-bindgen's `--target web` and call `initSync({ module })` once with the
-`.wasm` module imported by Wrangler. This uses Wrangler's precompiled
-`WebAssembly.Module` without fetching or compiling bytes at runtime. The default
-`bundler` output expects Wasm exports directly from its import instead.
+Native: `Indexer::new(Limits, [u8; 16])`. The seed must be fresh cryptographic
+randomness per indexer. The native CLI reads `/dev/urandom` (Linux/macOS), Node
+uses `randomBytes(16)`, and the Worker uses `crypto.getRandomValues`. The core
+uses keyed SipHash-2-4 for OID lookups, with every probe charged to the work
+limit. A hostile pack cannot choose its table placement in advance. Seeds never
+change object IDs or `.idx` bytes.
 
-- [Wrangler Wasm imports](https://developers.cloudflare.com/workers/runtime-apis/webassembly/javascript/)
-- [wasm-bindgen output modes](https://wasm-bindgen.github.io/wasm-bindgen/reference/deployment.html)
+1. `push(&[u8])` accepts arbitrary chunks, including empty chunks. Pass 1 streams
+   zlib into a 32 KiB scratch buffer, hashes full objects without retaining their
+   payloads, and records offsets, CRC32, kinds, sizes and delta bases. The first
+   20 expanded delta bytes suffice to check base/result size headers.
+2. `end_input()` declares EOF and verifies the pack SHA-1, count and boundaries.
+   It builds bounded child lists and a sorted waiting list for REF bases, then
+   allocates fixed-capacity program, base, result and cache-arena buffers once.
+   Capacities use observed sizes, checked against all configured limits first.
+3. Repeatedly call `next_request()`. It returns `Some({offset,length})` for an
+   aligned range of at most 64 KiB in the original pack. Answer with **exactly**
+   that range using `provide(&[u8])`. Re-querying a pending request is idempotent.
+   `None` means resolution is complete.
+4. `finish()` consumes the indexer and returns `.idx` v2 bytes and a summary:
+   object/type/delta counts, pack checksum/bytes, expanded/compaction work, compressed
+   decode work, raw range requests/bytes, lookup probes and peak tracked memory.
+
+All operations return typed `Error {code,message}`. Validation/resolution errors
+poison the indexer. Discard it after failure. Only pack v2 and self-contained
+packs are supported. Missing/cyclic REF graphs fail; duplicate OIDs, invalid
+OFS entry boundaries and excessive logical delta depth are rejected. Connectivity
+between commits, trees and tags is outside this indexer.
+
+Pass 2 is base-first with a bounded min-heap of ready entries ordered by pack
+offset. It retains each base until its last child is resolved. This keeps ordinary
+Git packs sequential, unlike depth-first traversal that can jump between distant
+subtrees. Each needed compressed entry is decoded once. Forward REF children
+are attached when their base OID becomes known; there are no repeated global
+passes over unresolved objects.
+
+Retained payloads occupy one fixed arena, compacted in place when needed. Dead
+bases are released logically immediately, and compaction work is charged to the
+expanded-work budget. Empty bases remain valid retained entries with zero payload
+cost, including with `base_cache_bytes=0`. A sole immediately-ready child can use
+the work buffer without an arena allocation. Packs whose live base frontier
+exceeds the configured cache budget return `MemoryLimit`; they do not trigger
+unbounded re-inflation. Queue/cache descriptors and immutable REF keys have
+bounded, preflighted metadata allocations. OFS-only packs can predict their peak
+frontier from metadata and allocate a smaller arena.
+
+The stored copy is read from **entry.offset**, including the original header.
+Header CRC, complete-entry CRC, zlib boundaries and expanded sizes are verified.
+Reloaded full bases are also SHA-1 collision-detection hashed and compared with
+pass 1. Storage is still trusted to preserve the immutable uploaded pack: CRC32
+is not authentication against an actively malicious storage provider. The pack
+trailer was verified on ingress; the stored whole pack is not redundantly hashed.
+
+### Wasm host
+
+`new PackIndexer(limitsJsonOrUndefined, seed16)` exposes the same operations.
+`next_request()` returns a JSON string or `undefined`. Errors, including wrapper
+serialization failures, throw typed `{code,message}` JSON strings. `finish()`
+returns `IndexOutput`: `summary()` is JSON, and `idx()` transfers its bytes once.
+Always free both JS objects, including on failures.
+
+```js
+const indexer = new PackIndexer(undefined, crypto.getRandomValues(new Uint8Array(16)));
+try {
+  for await (const chunk of incoming) indexer.push(chunk);
+  indexer.end_input();
+  for (;;) {
+    const json = indexer.next_request();
+    if (json === undefined) break;
+    const { offset, length } = JSON.parse(json);
+    indexer.provide(await readPackRange(offset, length));
+  }
+  const output = indexer.finish();
+  try {
+    const idx = output.idx();
+    const summary = JSON.parse(output.summary());
+    // Persist idx before making refs visible.
+  } finally { output.free(); }
+} finally { indexer.free(); }
+```
+
+The host preserves the original pack and feeds bounded chunks, preferably 64 KiB,
+with backpressure. wasm-bindgen copies ABI input before Rust can inspect it, so
+the host must bound these inputs. Limits JSON and hash seeds are trusted host
+configuration, never client-controlled settings.
+
+## Memory and work limits
+
+| Limit | Default | Hard ceiling / meaning |
+| --- | ---: | --- |
+| `max_compressed_bytes` | 100,000,000 B | Less than 2 GiB, including header/trailer |
+| `max_objects` | 100,000 | Also subject to metadata budget |
+| `max_object_bytes` | 8 MiB | Full object or expanded delta program |
+| `max_delta_result_bytes` | 8 MiB | Reconstructed object |
+| `max_delta_depth` | 128 | Logical depth; hard ceiling 4,096 |
+| `max_expanded_bytes` | 4 GiB | Inflate, result and compaction work; ceiling 8 GiB |
+| `base_cache_bytes` | 8 MiB | Retained-base arena; empty bases cost zero payload bytes |
+| `max_metadata_bytes` | 16 MiB | Entries, lookup, child/REF metadata, queues and future sort order |
+| `max_memory_bytes` | 56 MiB | Managed buffers plus codec reservation; cannot be raised |
+| `max_resolution_steps` | 10,000,000 | Hash probes, graph/queue operations and compaction scans; ceiling 50,000,000 |
+| `max_pass2_read_factor` | 2 | Raw ranges and compressed decode bytes each bounded by this times pack bytes; range 1..4 |
+
+Limits are checked before allocations. Vectors use fallible exact reservations;
+allocation-accounting rollback also handles excess-capacity failure. Remaining
+child counts and other decrementing counters use checked subtraction. Frontier
+size calculations use checked u64 arithmetic, including on wasm32. Work-budget
+admission occurs before requesting another host range or decoding an entry.
+
+The compressed read budget covers empty-block padding even when it expands to
+zero bytes. It complements the expanded-byte limit. The Worker additionally caps
+**actual S3 bytes**, including read-ahead, at 2x pack size and S3 requests at 8,000.
+Native/Node hosts receive a typed `WorkLimit` if adversarial REF ordering forces
+too much window rereading.
+
+Default worst-case managed buffers remain about 49.1 MiB: 16 MiB metadata,
+8 MiB retained bases, three 8 MiB work buffers, 1 MiB codec/state reservation,
+and 96 KiB scratch/raw window. Payload buffers are released before index output
+allocation. Index output is about 2.67 MiB at 100,000 objects. Offsets are below
+2^31 by construction; the unused large-offset writer path was removed.
+
+`peak_tracked_memory` counts vector capacities plus the conservative 1 MiB codec
+allowance. It is not allocator RSS, JS memory, or all isolate memory. Fixed arenas
+avoid per-object buffer fragmentation. E2E separately asserts Wasm linear memory
+at most 64 MiB, including error paths. Linear memory never shrinks; the Worker's
+metric includes prior requests in its shared instance. JS multipart/cache/input
+buffers still require room within the 128 MiB isolate. Environmental process-wide
+OOM cannot be converted reliably into a typed pack error.
+
+## Dependencies and source
+
+Direct versions and the lockfile are pinned:
+
+- `gix-pack =0.77.0`, no defaults, `sha1,wasm`: pack/entry headers.
+- `gix-zlib =0.4.0`: resumable decoder with consumed/produced counts.
+- `gix-hash =0.28.1`, `sha1`: collision-detecting incremental hashes (`sha1dc 0.1.5`).
+- `gix-object =0.66.1`: canonical kinds and loose-object headers.
+- `crc32fast =1.5.0`: entry CRC32.
+- `siphasher =1.0.1`: keyed SipHash-2-4 for OID table placement.
+
+These dependencies are MIT OR Apache-2.0. `pack/delta.rs` is an original checked
+implementation of the [Git delta format](https://git-scm.com/docs/pack-format),
+not vendored source. It rejects malformed/overflowing varints, opcodes, copy and
+literal bounds, and base/result inconsistencies. The existing `Sha1Hasher`
+diagnostic API retains its separate RustCrypto SHA-1 implementation and tests.
+
+## E2E and Worker integration
+
+```sh
+mise run check
+mise run e2e:core
+mise run e2e -- --target local
+```
+
+Run suites sequentially: corpus generation shares an ignored fixture directory.
+No new unit tests were added. The original three SHA-1 tests remain. Core E2E
+uses the native CLI and a plain Node WebAssembly host (no Worker/WASI), comparing
+`.idx` bytes with `git index-pack --index-version=2` and running `git verify-pack`.
+
+The core suite includes ordinary corpora, malformed packs, limit ceilings,
+one-byte chunks, OFS/forward REF chains, branching mixed-size bases, a wasm32
+frontier-overflow regression, and a raw-read-budget regression. Both hosts inject
+short/long replies, shifted offsets, changed zlib bytes, changed headers and
+`provide` without a pending request. Typed errors and absence of an output index
+are asserted. Wasm memory is asserted after successful calls and exceptions.
+
+Two CPU E2E probes reproduce the orchestrator's hostile packs: 20,000 OIDs
+clustered in the former FNV table versus a uniform control, and an 8 MiB
+empty-block-padded empty base with 20 versus 400 children. Each still produces a
+Git-identical valid index. CPU assertions use native `/usr/bin/time` user+system
+time (10 ms resolution on macOS) and Node `process.cpuUsage`, not network wall
+time. Clustered CPU must be <=3x control +30 ms; 400-child padded CPU must be
+<=3x 20-child CPU +100 ms and <500 ms native / <1,000 ms Wasm. Fixture generation
+is excluded from timing; cached adversarial OIDs and padding sizes are checked.
+
+Corpora are this repository and Limitless HEAD, 100 deterministic edit commits,
+a 7 MiB incompressible blob, and Git `v2.51.0..v2.52.0`. The Worker suite adds
+Git `v2.35.0..v2.52.0`: 90,197 objects, 92.69 MiB, window 32, depth 2, one thread,
+compression level 1, no object/delta reuse. Each tag range has its own ignored
+bare cache. Exact revisions/options/checksums are recorded in the report.
+
+`ingestPack(body, prefix, env, ctx)` in `worker/src/pack-ingest.ts` assigns unique
+pack/index keys, streams pass 1 through `S3Client.upload` (5 MiB parts; small
+packs use PUT), drives pass 2 from eight reusable 1 MiB S3 buffers, writes the
+index, and returns metrics. The caller authenticates/registers objects before
+moving refs. Failure cleanup uses `ctx.waitUntil` to abort/delete unique keys;
+isolate termination or storage outages still need lifecycle/GC backstops.
+
+The admin-only `POST /_diag/packs/<e2e-prefix>` exposes this for the existing
+local/remote suite. It caps input at 95 MiB. The Worker suite independently
+fetches stored pack/index bytes through curl SigV4, verifies them with Git, checks
+three malformed packs leave no objects/multipart uploads, and enforces <=2x S3
+read bytes and <=200 total S3 calls for the large corpus. It does not deploy.
+
+Reports live under `core/target/`: `step3-hardening.json`,
+`worker-packs-local.json` / `worker-packs-remote.json`, and the core `results.json`
+under `e2e-core/run/`. Native RSS and Wasm linear memory are distinct metrics.
+Worker timing is wall time, not CPU usage. `limits.cpu_ms=300000` remains for the
+paid-plan POC; remote CPU, latency and concurrent-isolate memory need measurement.
+
+Generated Wasm/JS/types are ignored in `core/pkg/`; build with `mise run build:core`.
+wasm-bindgen crate/CLI are pinned to 0.2.130. Deploy regenerated bindings and the
+updated host together because constructors now require the random seed.

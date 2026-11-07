@@ -13,6 +13,7 @@ import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { packChecks, preparePacks } from "./worker-packs.mjs";
 
 const { values } = parseArgs({ options: { target: { type: "string" } } });
 assert.ok(
@@ -123,7 +124,13 @@ function curlString(value) {
   return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 }
 
-async function directS3(method, objectKey, output, query = {}) {
+async function directS3(
+  method,
+  objectKey,
+  output,
+  query = {},
+  timeoutSeconds = 30,
+) {
   const url = new URL(config.S3_ENDPOINT);
   url.pathname = `${url.pathname.replace(/\/$/, "")}/${encodeURIComponent(config.S3_BUCKET)}/${objectKey.split("/").map(encodeURIComponent).join("/")}`;
   url.search = new URLSearchParams(query).toString();
@@ -142,7 +149,7 @@ async function directS3(method, objectKey, output, query = {}) {
       "--show-error",
       "--fail",
       "--max-time",
-      "30",
+      String(timeoutSeconds),
       "--request",
       method,
       "--output",
@@ -158,7 +165,10 @@ async function request(path, init = {}, token = config.ADMIN_TOKEN) {
   return fetch(new URL(path, baseUrl), {
     ...init,
     headers,
-    signal: AbortSignal.any([interrupt.signal, AbortSignal.timeout(60_000)]),
+    signal: AbortSignal.any([
+      interrupt.signal,
+      AbortSignal.timeout(path.startsWith("/_diag/packs/") ? 600_000 : 60_000),
+    ]),
     redirect: "error",
   });
 }
@@ -373,6 +383,7 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 try {
   await mkdir("worker/.wrangler", { recursive: true });
   scratch = await mkdtemp(resolve("worker/.wrangler/e2e-"));
+  const corpus = await preparePacks(command);
   if (values.target === "local") {
     Object.assign(config, {
       ADMIN_TOKEN: randomBytes(32).toString("hex"),
@@ -416,6 +427,7 @@ try {
   await check("Auth: missing and wrong tokens", async () => {
     for (const [path, method] of [
       ["/_diag/sha1", "POST"],
+      [`/_diag/packs/${prefix}unauthorized`, "POST"],
       [objectPath, "PUT"],
       [objectPath, "GET"],
       [objectPath, "HEAD"],
@@ -463,6 +475,8 @@ try {
       [objectPath, { method: "POST" }, 405],
       [`/_diag/repos/e2e-${runId}-a/kv/invalid`, { method: "DELETE" }, 405],
       ["/_diag/sha1", { method: "GET" }, 405],
+      [`/_diag/packs/${prefix}wrong-method`, { method: "GET" }, 405],
+      ["/_diag/packs/outside", { method: "POST" }, 400],
       [
         `/_diag/repos/e2e-${runId}-a/kv/invalid`,
         { method: "PUT", body: new Uint8Array([0xff]) },
@@ -827,6 +841,19 @@ try {
       }
     });
   }
+  await packChecks({
+    command,
+    request,
+    directS3,
+    check,
+    prefix,
+    scratch,
+    waitFor,
+    s3Xml,
+    xmlValues,
+    corpus,
+    target: values.target,
+  });
   await check("Wasm: 12 MiB SHA-1 vs shasum", async () => {
     const expectedSha1 = (await command("shasum", ["-a", "1", file])).split(
       " ",

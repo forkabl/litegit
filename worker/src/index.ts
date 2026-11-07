@@ -1,6 +1,7 @@
 import { initSync, Sha1Hasher } from "../../core/pkg/litegit_core.js";
 import coreModule from "../../core/pkg/litegit_core_bg.wasm";
 import { authorized } from "./auth";
+import { diagnosticPack } from "./pack-ingest";
 import { S3Client } from "./s3";
 
 export { Repository } from "./repository";
@@ -34,6 +35,15 @@ export default {
       pathname = decodeURIComponent(new URL(request.url).pathname);
     } catch {
       return Response.json({ error: "Invalid path" }, { status: 400 });
+    }
+
+    if (pathname.startsWith("/_diag/packs/")) {
+      return diagnosticPack(
+        request,
+        pathname.slice("/_diag/packs/".length),
+        env,
+        ctx,
+      );
     }
 
     if (pathname.startsWith("/_diag/objects/")) {

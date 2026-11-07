@@ -101,6 +101,15 @@ Protocol v2 beyond what clients require, shallow and partial clone, LFS, SHA-256
 repositories, push events, GitHub mirroring, garbage collection, and repositories
 larger than the corpus.
 
+## Planned after the POC
+
+- **Thin pushes.** The POC advertises `no-thin`, so every pushed pack is
+  self-contained. Thin pushes save bandwidth for small edits to large files. The
+  indexer will fetch missing delta bases from existing packs through the same
+  host range reads, then append them so stored packs stay self-contained.
+- **Chunked imports.** The edge rejects request bodies over about 100 MB. Large
+  initial imports will upload a pack in resumable pieces.
+
 ## Deliverable
 
 A recorded run of the full journey, the failure test results, the measurements,
