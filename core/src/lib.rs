@@ -1,4 +1,5 @@
 mod bindings;
+pub mod commit;
 pub mod pack;
 pub mod read;
 
