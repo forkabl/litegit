@@ -17,7 +17,13 @@
       "S3_SECRET_ACCESS_KEY"
     ]
   },
-  "services": [{ "binding": "COMPACTION_WORKER", "service": "litegit-dev" }],
+  "services": [
+    {
+      "binding": "COMPACTION_WORKER",
+      "service": "litegit-dev-compaction",
+      "entrypoint": "CompactionWorker"
+    }
+  ],
   "durable_objects": {
     "bindings": [{ "name": "REPOSITORIES", "class_name": "Repository" }]
   },

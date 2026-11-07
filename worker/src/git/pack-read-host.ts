@@ -1,4 +1,4 @@
-import { S3Client } from "../s3";
+import { S3Client, type StorageEnv } from "../s3";
 import { packKeys } from "./pack";
 import { OID, PackGenerationError } from "./types";
 
@@ -17,6 +17,7 @@ type Piece = { packId: string; offset: number; length: number; answer: number };
 type Cached = { packId: string; offset: number; bytes: Uint8Array };
 type HostOptions = {
   requestBudget?: number;
+  cacheBytes?: number;
   maxFetchBytes?: number;
   concurrency?: number;
   s3?: S3Client;
@@ -32,6 +33,7 @@ export class PackReadHost {
   private cacheBytes = 0;
   private requests = 0;
   private readonly requestBudget: number;
+  private readonly cacheLimit: number;
   private readonly maxFetchBytes: number;
   private readonly concurrency: number;
   s3Requests = 0;
@@ -40,14 +42,18 @@ export class PackReadHost {
 
   constructor(
     private readonly repoId: string,
-    env: Env,
+    env: StorageEnv,
     private readonly repo: Repo,
     options: HostOptions = {},
   ) {
+    this.cacheLimit = options.cacheBytes ?? CACHE_BYTES;
     this.requestBudget = options.requestBudget ?? MAX_REQUESTS;
     this.maxFetchBytes = options.maxFetchBytes ?? MAX_FETCH;
     this.concurrency = options.concurrency ?? 6;
     if (
+      !Number.isInteger(this.cacheLimit) ||
+      this.cacheLimit < 4 * WINDOW ||
+      this.cacheLimit > CACHE_BYTES ||
       !Number.isInteger(this.requestBudget) ||
       this.requestBudget < 0 ||
       this.requestBudget > MAX_REQUESTS ||
@@ -140,7 +146,7 @@ export class PackReadHost {
     if (this.closed) return;
     while (
       this.cache.size &&
-      (this.cacheBytes + bytes.byteLength > CACHE_BYTES ||
+      (this.cacheBytes + bytes.byteLength > this.cacheLimit ||
         this.cache.size >= 128)
     ) {
       const key = this.cache.keys().next().value;

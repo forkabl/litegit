@@ -3,9 +3,11 @@ import {
   type CompactJob,
   type CompactMode,
   type CompactRow,
+  FAILURE_BACKOFF_MS,
   MAX_MERGED_BYTES,
   PACK_THRESHOLD,
   selectPacks,
+  sourceFingerprint,
 } from "./compaction-policy";
 import {
   MAX_NEGOTIATION_IDS,
@@ -68,6 +70,8 @@ const MIGRATIONS = [
    CREATE TABLE compaction_jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, payload TEXT NOT NULL);
    CREATE TABLE compaction_rows (oid TEXT PRIMARY KEY, offset INTEGER NOT NULL, end_offset INTEGER NOT NULL);
    CREATE TABLE clone_pack (singleton INTEGER PRIMARY KEY CHECK(singleton=1), pack_id TEXT NOT NULL, ref_version INTEGER NOT NULL);`,
+  `CREATE TABLE compaction_failures (source_set TEXT PRIMARY KEY, job_id TEXT NOT NULL, retry_at INTEGER NOT NULL, error TEXT NOT NULL);
+   UPDATE compaction_jobs SET payload=json_remove(json_set(payload,'$.tipCount',json_array_length(payload,'$.tips')),'$.tips') WHERE json_type(payload,'$.tips')='array';`,
 ];
 
 /** The 201 body of an API commit, stored for replays and operation lookups. */
@@ -87,6 +91,11 @@ const DEV_FAULTS = new Set([
   "drop_response_after_commit",
   "compact_pause_before_swap",
   "compact_release",
+  "compact_null_dispatch",
+  "compact_unique_limit",
+  "compact_expire",
+  "compact_clone_lookup",
+  "compact_clone_get",
 ]);
 
 export type RestorePreparation =
@@ -600,6 +609,10 @@ export class Repository extends DurableObject<Env> {
   }
 
   private job(id?: string): CompactJob | null {
+    this.ctx.storage.sql.exec(
+      "UPDATE compaction_jobs SET state='abandoned',payload=json_set(payload,'$.state','abandoned','$.phase','lease-expired','$.fence','') WHERE state IN ('queued','running') AND json_extract(payload,'$.until') <= ?",
+      Date.now(),
+    );
     const row = id
       ? this.ctx.storage.sql
           .exec<{ payload: string }>(
@@ -612,7 +625,14 @@ export class Repository extends DurableObject<Env> {
             "SELECT payload FROM compaction_jobs ORDER BY rowid DESC LIMIT 1",
           )
           .toArray()[0];
-    return row ? (JSON.parse(row.payload) as CompactJob) : null;
+    if (!row) return null;
+    const job = JSON.parse(row.payload) as CompactJob & { tips?: string[] };
+    if (job.tips) {
+      job.tipCount = job.tips.length;
+      delete job.tips;
+    }
+    job.sourceSet ??= sourceFingerprint(job.sources);
+    return job;
   }
   private saveJob(job: CompactJob) {
     this.ctx.storage.sql.exec(
@@ -621,11 +641,48 @@ export class Repository extends DurableObject<Env> {
       job.state,
       JSON.stringify(job),
     );
+    this.ctx.storage.sql.exec(
+      "DELETE FROM compaction_jobs WHERE state NOT IN ('queued','running') AND id NOT IN (SELECT id FROM compaction_jobs ORDER BY rowid DESC LIMIT 32) AND id NOT IN (SELECT job_id FROM compaction_failures)",
+    );
   }
+  private blockedCompactions() {
+    return new Set(
+      this.ctx.storage.sql
+        .exec<{ source_set: string }>(
+          "SELECT source_set FROM compaction_failures WHERE retry_at > ?",
+          Date.now(),
+        )
+        .toArray()
+        .map((row) => row.source_set),
+    );
+  }
+  private recordCompactionFailure(job: CompactJob, message: string) {
+    job.state = "failed";
+    job.phase = "failed";
+    job.error = message.slice(0, 200);
+    job.retryAt = Date.now() + FAILURE_BACKOFF_MS;
+    this.ctx.storage.sql.exec(
+      "INSERT INTO compaction_failures(source_set,job_id,retry_at,error) VALUES(?,?,?,?) ON CONFLICT(source_set) DO UPDATE SET job_id=excluded.job_id,retry_at=excluded.retry_at,error=excluded.error",
+      job.sourceSet,
+      job.id,
+      job.retryAt,
+      job.error,
+    );
+    this.ctx.storage.sql.exec(
+      "DELETE FROM compaction_failures WHERE source_set NOT IN (SELECT source_set FROM compaction_failures ORDER BY retry_at DESC LIMIT 128)",
+    );
+    this.saveJob(job);
+  }
+
   async compactionStatus(id?: string) {
+    const job = this.job(id);
     return {
-      job: this.job(id),
+      job,
       packs: await this.listPacks(),
+      alarmAt: await this.ctx.storage.getAlarm(),
+      jobs: this.ctx.storage.sql
+        .exec<{ n: number }>("SELECT COUNT(*) AS n FROM compaction_jobs")
+        .one().n,
       cloneReady:
         this.ctx.storage.sql
           .exec(
@@ -646,14 +703,24 @@ export class Repository extends DurableObject<Env> {
     const job = this.ctx.storage.transactionSync(() => {
       if (!this.exists()) throw new Error("Repository not found");
       const current = this.job();
-      if (
-        current &&
-        ["queued", "running"].includes(current.state) &&
-        current.until > Date.now()
-      )
+      if (current && ["queued", "running"].includes(current.state))
         return current;
       const packs = this.livePacks();
-      const sources = selectPacks(packs, mode);
+      const blocked = this.blockedCompactions();
+      const intended = selectPacks(packs, mode);
+      const sources =
+        mode === "geometric" ? selectPacks(packs, mode, blocked) : intended;
+      const sourceSet = sourceFingerprint(sources.length ? sources : intended);
+      if (blocked.has(sourceSet)) {
+        const failure = this.ctx.storage.sql
+          .exec<{ job_id: string }>(
+            "SELECT job_id FROM compaction_failures WHERE source_set=?",
+            sourceSet,
+          )
+          .one();
+        const previous = this.job(failure.job_id);
+        if (previous) return previous;
+      }
       const row = this.ctx.storage.sql
         .exec<{ repo_id: string | null; ref_version: number }>(
           "SELECT repo_id,ref_version FROM repository WHERE singleton=1",
@@ -661,10 +728,9 @@ export class Repository extends DurableObject<Env> {
         .one();
       const repoId = row.repo_id ?? packs[0]?.key.split("/")[1];
       if (!repoId) throw new Error("Repository identity unavailable");
-      const tips = this.ctx.storage.sql
-        .exec<{ oid: string }>("SELECT DISTINCT oid FROM refs")
-        .toArray()
-        .map((r) => r.oid);
+      const tipCount = this.ctx.storage.sql
+        .exec<{ n: number }>("SELECT COUNT(DISTINCT oid) AS n FROM refs")
+        .one().n;
       const created: CompactJob = {
         id: crypto.randomUUID(),
         repoId,
@@ -672,7 +738,8 @@ export class Repository extends DurableObject<Env> {
         state: sources.length ? "queued" : "noop",
         phase: sources.length ? "queued" : "complete",
         sources,
-        tips,
+        sourceSet,
+        tipCount,
         refVersion: row.ref_version,
         until: Date.now() + 20 * 60_000,
         attempt: 0,
@@ -683,10 +750,12 @@ export class Repository extends DurableObject<Env> {
       this.saveJob(created);
       return created;
     });
-    if (job.state === "queued") {
-      const at = Date.now() + (automatic ? 2000 : 50);
+    const at =
+      job.state === "queued"
+        ? Date.now() + (automatic ? 2000 : 50)
+        : job.retryAt;
+    if (at !== undefined) {
       const scheduled = await this.ctx.storage.getAlarm();
-      // Sustained pushes must not turn the queue delay into an endless debounce.
       if (scheduled === null || at < scheduled)
         await this.ctx.storage.setAlarm(at);
     }
@@ -702,49 +771,73 @@ export class Repository extends DurableObject<Env> {
   }
   async alarm(): Promise<void> {
     const job = this.job();
-    if (!job || !["queued", "running"].includes(job.state)) return;
-    if (job.state === "running" && job.until > Date.now()) {
+    if (!job) return;
+    if (
+      job.phase === "lease-expired" ||
+      (job.state === "failed" && (job.retryAt ?? 0) <= Date.now())
+    ) {
+      await this.requestCompaction(job.mode, true);
+      return;
+    }
+    if (job.state === "failed" && job.retryAt) {
+      await this.ctx.storage.setAlarm(job.retryAt);
+      return;
+    }
+    if (!["queued", "running"].includes(job.state)) return;
+    if (job.state === "running") {
       await this.ctx.storage.setAlarm(job.until);
       return;
     }
-    if (job.state === "running") {
-      job.state = "queued";
-      this.saveJob(job);
-    }
-    job.dispatches = (job.dispatches ?? 0) + 1;
-    if (job.dispatches > 3) {
-      job.state = "failed";
-      job.error = "Worker dispatch retry limit";
-      this.saveJob(job);
-      return;
-    }
+    job.dispatches++;
     this.saveJob(job);
     try {
-      // Await the Worker response: heavy computation is elsewhere, while this
-      // object remains free to process pushes at fetch/RPC await boundaries.
-      const response = await this.env.COMPACTION_WORKER.fetch(
-        `https://internal/_internal/compact/${job.repoId}/${job.id}`,
-        {
-          method: "POST",
-          headers: { Authorization: `Bearer ${this.env.ADMIN_TOKEN}` },
-        },
-      );
-      await response.body?.cancel();
-      if (!response.ok) throw new Error("Compaction Worker failed");
+      const result = (await this.takeFault("compact_null_dispatch"))
+        ? null
+        : await this.env.COMPACTION_WORKER.compact(job.repoId, job.id);
+      if (result && "busy" in result) {
+        job.dispatches--;
+        this.saveJob(job);
+        await this.ctx.storage.setAlarm(Date.now() + 30_000);
+        return;
+      }
+      if (!result || result.id !== job.id || result.repoId !== job.repoId)
+        throw new Error("Compaction dispatch returned no matching job");
+      if (result.state === "failed" && result.retryAt)
+        await this.ctx.storage.setAlarm(result.retryAt);
     } catch {
       console.error(
         JSON.stringify({ event: "compaction-dispatch-failed", job: job.id }),
       );
       const latest = this.job(job.id);
       if (latest && ["queued", "running"].includes(latest.state)) {
-        if (latest.attempt >= 3) {
-          latest.state = "failed";
-          latest.error = "Worker dispatch failed";
-          this.saveJob(latest);
+        if (latest.dispatches >= 3) {
+          this.recordCompactionFailure(latest, "Worker dispatch retry limit");
+          await this.ctx.storage.setAlarm(
+            latest.retryAt ?? Date.now() + FAILURE_BACKOFF_MS,
+          );
         } else await this.ctx.storage.setAlarm(Date.now() + 30_000);
       }
     }
   }
+  async compactionTips(id: string, fence: string): Promise<string[] | null> {
+    const job = this.job(id);
+    const version = this.ctx.storage.sql
+      .exec<{ ref_version: number }>(
+        "SELECT ref_version FROM repository WHERE singleton=1",
+      )
+      .one().ref_version;
+    if (
+      job?.state !== "running" ||
+      job.fence !== fence ||
+      version !== job.refVersion
+    )
+      return null;
+    return this.ctx.storage.sql
+      .exec<{ oid: string }>("SELECT DISTINCT oid FROM refs")
+      .toArray()
+      .map((r) => r.oid);
+  }
+
   async claimCompaction(id: string, claim: string): Promise<CompactJob | null> {
     const job = this.job(id);
     if (job?.state === "running" && job.fence === claim) return job;
@@ -760,6 +853,7 @@ export class Repository extends DurableObject<Env> {
     job.attempt++;
     job.until = Date.now() + 20 * 60_000;
     this.saveJob(job);
+    await this.ctx.storage.setAlarm(job.until);
     return job;
   }
   async compactionPhase(
@@ -780,9 +874,10 @@ export class Repository extends DurableObject<Env> {
   ): Promise<void> {
     const job = this.job(id);
     if (job?.state !== "running" || job.fence !== fence) return;
-    job.state = "failed";
-    job.error = message.slice(0, 200);
-    this.saveJob(job);
+    this.recordCompactionFailure(job, message);
+    await this.ctx.storage.setAlarm(
+      job.retryAt ?? Date.now() + FAILURE_BACKOFF_MS,
+    );
   }
   async commitCompaction(
     id: string,
@@ -864,7 +959,7 @@ export class Repository extends DurableObject<Env> {
         meta.size,
       );
       sql.exec(
-        `UPDATE objects SET pack_id=?,offset=(SELECT offset FROM compaction_rows WHERE compaction_rows.oid=objects.oid),end_offset=(SELECT end_offset FROM compaction_rows WHERE compaction_rows.oid=objects.oid) WHERE pack_id IN (${placeholders})`,
+        `UPDATE objects SET pack_id=?,offset=staged.offset,end_offset=staged.end_offset FROM compaction_rows AS staged WHERE staged.oid=objects.oid AND objects.pack_id IN (${placeholders})`,
         meta.id,
         ...sourceIds,
       );
@@ -1178,6 +1273,14 @@ export class Repository extends DurableObject<Env> {
 
   async setFault(name: string): Promise<boolean> {
     if (!DEV_FAULTS.has(name)) return false;
+    if (name === "compact_expire") {
+      const job = this.job();
+      if (job?.state !== "running") return false;
+      job.until = Date.now() - 1;
+      this.saveJob(job);
+      await this.ctx.storage.setAlarm(Date.now() + 1);
+      return true;
+    }
     await this.put(`fault:${name}`, "1");
     return true;
   }

@@ -2,7 +2,6 @@ import { initSync, Sha1Hasher } from "../../core/pkg/litegit_core.js";
 import coreModule from "../../core/pkg/litegit_core_bg.wasm";
 import { repositoryApi } from "./api";
 import { authorized } from "./auth";
-import { executeCompaction } from "./compaction";
 import { devHooksEnabled } from "./dev";
 import { jsonError, methodNotAllowed } from "./errors";
 import { gitRoute } from "./git/service";
@@ -51,21 +50,6 @@ export default {
       pathname = decodeURIComponent(new URL(request.url).pathname);
     } catch {
       return jsonError(400, "invalid_path", "Invalid path encoding");
-    }
-
-    const compact =
-      /^\/_internal\/compact\/([a-z0-9-]{1,64})\/([a-z0-9-]{1,64})$/.exec(
-        pathname,
-      );
-    if (compact?.[1] && compact[2]) {
-      if (request.method !== "POST") return methodNotAllowed("POST");
-      const work = executeCompaction(compact[1], compact[2], env, ctx);
-      ctx.waitUntil(work.catch(() => {}));
-      try {
-        return Response.json({ job: await work });
-      } catch {
-        return jsonError(500, "compaction_failed", "Compaction failed");
-      }
     }
 
     if (pathname.startsWith("/_diag/packs/")) {

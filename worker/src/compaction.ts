@@ -9,7 +9,21 @@ import { idxEntries } from "./pack-ingest";
 import { S3Client } from "./s3";
 
 const wasm = initSync({ module: coreModule });
-const WINDOW = 4 * 1024 * 1024;
+const WINDOW = 2 * 1024 * 1024;
+const MERGER_LIMITS = {
+  max_packs: 64,
+  max_objects: 120000,
+  max_unique_objects: 100000,
+  max_delta_depth: 128,
+  max_metadata_bytes: 16 * 1024 * 1024,
+  read_window_bytes: WINDOW,
+  max_pending_output_bytes: 4 * 1024 * 1024,
+  max_output_bytes: MAX_MERGED_BYTES,
+};
+// Conservative JS reservations: multipart parts 20 MiB, read cache 4 MiB,
+// network/answers/output 12 MiB, idx 3 MiB, rows 16 MiB, RPC copy 8 MiB.
+const JS_BUDGET = 63 * 1024 * 1024;
+const WASM_CEILING = 48 * 1024 * 1024;
 class MergeS3 extends S3Client {
   requests = 0;
   readBytes = 0;
@@ -58,7 +72,7 @@ async function bodyBytes(
 export async function executeCompaction(
   repoId: string,
   id: string,
-  env: Env,
+  env: CompactionEnv,
   ctx: ExecutionContext,
 ): Promise<CompactJob | null> {
   const repo = env.REPOSITORIES.getByName(repoId);
@@ -71,6 +85,7 @@ export async function executeCompaction(
     s3,
     concurrency: 2,
     maxFetchBytes: WINDOW,
+    cacheBytes: 4 * 1024 * 1024,
   });
   const outputId = crypto.randomUUID();
   const keys = packKeys(repoId, outputId);
@@ -85,6 +100,7 @@ export async function executeCompaction(
   let peak = wasm.memory.buffer.byteLength;
   const sample = () => {
     peak = Math.max(peak, wasm.memory.buffer.byteLength);
+    if (peak > WASM_CEILING) throw new Error("Compaction Wasm budget exceeded");
   };
   const cleanup = async () => {
     const results = await Promise.allSettled(
@@ -106,11 +122,16 @@ export async function executeCompaction(
       job.sources.some((p) => p.size > MAX_MERGED_BYTES)
     )
       throw new Error("Invalid compaction sources");
-    merger = new PackMerger(undefined);
+    const limits = { ...MERGER_LIMITS };
+    if (devHooksEnabled(env) && (await repo.takeFault("compact_unique_limit")))
+      limits.max_unique_objects = 1;
+    if (job.sources.reduce((n, p) => n + p.objectCount, 0) > limits.max_objects)
+      throw new Error("Compaction input metadata limit exceeded");
+    merger = new PackMerger(JSON.stringify(limits));
     for (const pack of job.sources) {
       reads.addPack(pack.id, pack.size);
       const expected = 1072 + 28 * pack.objectCount;
-      if (expected > 16 * 1024 * 1024)
+      if (expected > 1072 + 28 * MERGER_LIMITS.max_unique_objects)
         throw new Error("Source idx exceeds limit");
       const index = await bodyBytes(
         await s3.request("GET", pack.idxKey),
@@ -120,6 +141,7 @@ export async function executeCompaction(
       merger.add_pack(pack.size, index);
       sample();
     }
+    const uniqueObjects = merger.seal();
     const read = async (packIndex: number, offset: number, length: number) => {
       const pack = job.sources[packIndex];
       if (
@@ -181,30 +203,38 @@ export async function executeCompaction(
     const put = await s3.request("PUT", keys.idxKey, {}, { body: idx });
     await put.body?.cancel();
     if (!put.ok) throw new Error("Merged idx upload failed");
-    if (Number(summary.objects) > 100000)
-      throw new Error("POC compaction supports at most 100000 unique objects");
+    if (Number(summary.objects) !== uniqueObjects)
+      throw new Error("Merger count changed after admission");
     const mergeEnd = performance.now();
     let cloneSafe = false;
     const live = await repo.listPacks();
     let attestationRequests = 0,
       attestationReadBytes = 0;
-    if (live.length === job.sources.length && job.tips.length) {
+    const tips =
+      live.length === job.sources.length && job.tipCount
+        ? await repo.compactionTips(job.id, job.fence)
+        : null;
+    if (tips?.length) {
       try {
         const attestation = await reachableObjectCount(
           repoId,
           env,
           repo,
-          job.tips,
+          tips,
           8000 - s3.requests,
         );
         cloneSafe = attestation.objects === summary.objects;
         attestationRequests = attestation.s3Requests;
         attestationReadBytes = attestation.s3ReadBytes;
-        sample();
       } catch {
+        cloneSafe = false;
         console.error(
           JSON.stringify({ event: "clone-pack-attestation-failed", id }),
         );
+      } finally {
+        // A failed optional attestation can fall back, but it cannot swallow
+        // the isolate's resource guard before allocating the swap payload.
+        sample();
       }
     }
     if (
@@ -212,11 +242,11 @@ export async function executeCompaction(
       (await repo.takeFault("compact_pause_before_swap"))
     ) {
       await repo.compactionPhase(job.id, job.fence, "ready");
-      const until = Date.now() + 30_000;
+      const until = Date.now() + 10_000;
       while (!(await repo.takeFault("compact_release"))) {
         if (Date.now() > until)
           throw new Error("Compaction test barrier timed out");
-        await new Promise((resolve) => setTimeout(resolve, 50));
+        await new Promise((resolve) => setTimeout(resolve, 200));
       }
     }
     const rows = idxEntries(idx, upload.bytes);
@@ -227,6 +257,10 @@ export async function executeCompaction(
       attestationRequests,
       attestationReadBytes,
       wasmLinearMemory: peak,
+      combinedBudgetBytes: peak + JS_BUDGET,
+      uniqueObjectLimit: MERGER_LIMITS.max_unique_objects,
+      inputObjectLimit: MERGER_LIMITS.max_objects,
+      metadataLimitBytes: MERGER_LIMITS.max_metadata_bytes,
       mergeWallMs: mergeEnd - started,
       wallMs: performance.now() - started,
     };

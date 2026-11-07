@@ -7,6 +7,7 @@ scale, without organizations, seats, or servers.
 
 - [What we are building](docs/plan.md)
 - [POC plan](docs/poc.md)
+- [Two-Worker deployment and compaction budgets](docs/stage4-compaction.md#deploy-both-workers)
 
 Stage 1 foundation: repository API, Git smart HTTP framing and negotiation,
 and atomic repository metadata on top of the local stack. Non-empty pack ingestion

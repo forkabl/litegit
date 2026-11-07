@@ -1,5 +1,6 @@
 import type { PackMeta } from "./git/types";
 export const PACK_THRESHOLD = 8;
+export const FAILURE_BACKOFF_MS = 24 * 60 * 60_000;
 export const MAX_MERGED_BYTES = 2 ** 31 - 1;
 export type StoredPack = Omit<PackMeta, "state">;
 export type CompactMode = "geometric" | "all";
@@ -10,7 +11,9 @@ export interface CompactJob {
   state: "queued" | "running" | "applied" | "abandoned" | "failed" | "noop";
   phase: string;
   sources: StoredPack[];
-  tips: string[];
+  tipCount: number;
+  sourceSet: string;
+  retryAt?: number;
   refVersion: number;
   until: number;
   attempt: number;
@@ -29,6 +32,7 @@ export interface CompactRow {
 export function selectPacks(
   packs: StoredPack[],
   mode: CompactMode,
+  blocked: ReadonlySet<string> = new Set(),
 ): StoredPack[] {
   if (packs.length < 2) return [];
   let selected: StoredPack[];
@@ -41,7 +45,12 @@ export function selectPacks(
     for (let i = 0; i + 1 < sorted.length; i++) {
       const a = sorted[i],
         b = sorted[i + 1];
-      if (a && b && b.size < 2 * a.size) {
+      if (
+        a &&
+        b &&
+        b.size < 2 * a.size &&
+        !blocked.has(sourceFingerprint([a, b]))
+      ) {
         pair = [a, b];
         break;
       }
@@ -54,4 +63,12 @@ export function selectPacks(
   if (selected.reduce((n, p) => n + p.size, 0) > MAX_MERGED_BYTES)
     throw new Error("Selected packs exceed the 2 GiB merger bound");
   return selected;
+}
+
+/** IDs name immutable packs; sorted comma-separated IDs are unambiguous. */
+export function sourceFingerprint(packs: StoredPack[]): string {
+  return packs
+    .map((p) => p.id)
+    .sort()
+    .join(",");
 }
