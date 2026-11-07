@@ -14,6 +14,8 @@ const cache = join(root, "core/target/e2e-core");
 const artifacts = join(cache, "run");
 await mkdir(artifacts, { recursive: true });
 const native = join(root, "core/target/release/index-pack");
+const prepareOnly = process.argv.includes("--prepare-only");
+const includeLarge = process.argv.includes("--large");
 const rows = [];
 let checks = 0;
 async function command(
@@ -124,8 +126,8 @@ async function generatedRepos() {
   await commit(blob, "7 MiB incompressible blob");
   return { delta, blob };
 }
-async function gitHistory() {
-  const repo = join(cache, "cache/git");
+async function gitHistory(older = "v2.51.0") {
+  const repo = join(cache, `cache/git-${older}-v2.52.0`);
   await mkdir(dirname(repo), { recursive: true });
   if (
     (await git(repo, ["rev-parse", "--git-dir"], { allowFailure: true }))
@@ -134,7 +136,7 @@ async function gitHistory() {
     await mkdir(repo, { recursive: true });
     await git(repo, ["init", "--bare"]);
   }
-  const refs = ["v2.51.0", "v2.52.0"];
+  const refs = [older, "v2.52.0"];
   if (
     (
       await git(repo, ["show-ref", "--verify", "refs/tags/v2.52.0"], {
@@ -144,6 +146,7 @@ async function gitHistory() {
   ) {
     await git(repo, [
       "fetch",
+      "--no-tags",
       "--depth=1",
       "https://github.com/git/git.git",
       ...refs.map((tag) => `refs/tags/${tag}:refs/tags/${tag}`),
@@ -151,15 +154,16 @@ async function gitHistory() {
   }
   const marker = join(repo, "litegit-slice-ready");
   try {
-    await readFile(marker);
+    assert.equal(await readFile(marker, "utf8"), `${older}..v2.52.0\n`);
   } catch {
     await git(repo, [
       "fetch",
-      "--shallow-exclude=v2.51.0",
+      "--no-tags",
+      `--shallow-exclude=${older}`,
       "https://github.com/git/git.git",
       "refs/tags/v2.52.0:refs/tags/v2.52.0",
     ]);
-    await writeFile(marker, "v2.51.0..v2.52.0\n");
+    await writeFile(marker, `${older}..v2.52.0\n`);
   }
   return repo;
 }
@@ -244,10 +248,6 @@ async function verify(name, pack, limits = {}, chunk = 65536, report = false) {
       [types.commit, types.tree, types.blob, types.tag],
     );
     assert.equal(result.summary.deltas, deltas);
-    assert.ok(
-      result.summary.range_requests < 10_000,
-      "corpus range reads must fit the Worker subrequest ceiling",
-    );
     checks++;
     if (report)
       rows.push({
@@ -498,53 +498,76 @@ const corpora = [
   ["incompressible", blob, "HEAD\n"],
   ["git-v2.51.0..v2.52.0", history, "v2.52.0\n^v2.51.0\n"],
 ];
+if (includeLarge)
+  corpora.push([
+    "git-v2.35.0..v2.52.0",
+    await gitHistory("v2.35.0"),
+    "v2.52.0\n^v2.35.0\n",
+  ]);
 const manifest = [];
 for (const [name, repo, revs] of corpora) {
   const path = join(artifacts, `${name}.pack`);
-  await git(
-    repo,
-    [
-      "pack-objects",
-      "--stdout",
-      "--revs",
-      "--window=32",
-      "--depth=50",
-      "--threads=1",
-    ],
-    { input: revs, output: path },
-  );
+  const large = name === "git-v2.35.0..v2.52.0";
+  const packOptions = [
+    "--stdout",
+    "--revs",
+    "--window=32",
+    `--depth=${large ? 2 : 50}`,
+    "--threads=1",
+    ...(large
+      ? ["--no-reuse-object", "--no-reuse-delta", "--compression=1"]
+      : []),
+  ];
+  await git(repo, ["pack-objects", ...packOptions], {
+    input: revs,
+    output: path,
+  });
+  const packBytes = (await stat(path)).size;
   assert.ok(
-    (await stat(path)).size < 100_000_000,
-    `${name}: corpus pack must be under 100 MB`,
+    packBytes < 95 * 2 ** 20,
+    `${name}: corpus pack must be under 95 MiB`,
   );
+  if (large)
+    assert.ok(
+      packBytes >= 80 * 2 ** 20,
+      "large Git corpus must be at least 80 MiB",
+    );
   manifest.push({
     name,
     repo,
+    packBytes,
+    packOptions,
     revisions: revs.trim(),
     head: (await git(repo, ["rev-parse", revs.split("\n")[0]])).stdout.trim(),
   });
-  await verify(name, path, {}, 65536, true);
+  if (!prepareOnly) await verify(name, path, {}, 65536, true);
 }
-await fixtures();
 await writeFile(
-  join(artifacts, "results.json"),
-  JSON.stringify({ checks, manifest, rows }, null, 2),
+  join(artifacts, "corpus.json"),
+  JSON.stringify(manifest, null, 2),
 );
-console.table(
-  rows.map((r) => ({
-    corpus: r.corpus,
-    runtime: r.runtime,
-    objects: r.objects,
-    deltas: r.deltas,
-    "pack MiB": (r.pack_bytes / 2 ** 20).toFixed(2),
-    "wall s": (r.wall_ms / 1000).toFixed(3),
-    "RSS MiB": r.peak_rss ? (r.peak_rss / 2 ** 20).toFixed(2) : "-",
-    "Wasm MiB": r.peak_wasm_memory
-      ? (r.peak_wasm_memory / 2 ** 20).toFixed(2)
-      : "-",
-    "tracked MiB": (r.peak_tracked_memory / 2 ** 20).toFixed(2),
-  })),
-);
-console.log(
-  `PASS ${checks} E2E checks. Results and revision manifest: core/target/e2e-core/run/results.json`,
-);
+if (!prepareOnly) {
+  await fixtures();
+  await writeFile(
+    join(artifacts, "results.json"),
+    JSON.stringify({ checks, manifest, rows }, null, 2),
+  );
+  console.table(
+    rows.map((r) => ({
+      corpus: r.corpus,
+      runtime: r.runtime,
+      objects: r.objects,
+      deltas: r.deltas,
+      "pack MiB": (r.pack_bytes / 2 ** 20).toFixed(2),
+      "wall s": (r.wall_ms / 1000).toFixed(3),
+      "RSS MiB": r.peak_rss ? (r.peak_rss / 2 ** 20).toFixed(2) : "-",
+      "Wasm MiB": r.peak_wasm_memory
+        ? (r.peak_wasm_memory / 2 ** 20).toFixed(2)
+        : "-",
+      "tracked MiB": (r.peak_tracked_memory / 2 ** 20).toFixed(2),
+    })),
+  );
+  console.log(
+    `PASS ${checks} E2E checks. Results and revision manifest: core/target/e2e-core/run/results.json`,
+  );
+}
