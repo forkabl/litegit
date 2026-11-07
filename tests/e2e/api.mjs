@@ -45,6 +45,7 @@ export async function apiChecks({
   // contract allows them (docs/contract-stage3.md).
   let client;
   let writer;
+  let writeToken;
   let reader;
   let env;
 
@@ -292,6 +293,7 @@ export async function apiChecks({
       [write.id, read.id].sort(),
     );
     assert.ok(!JSON.stringify(listed).includes("lgt_"), "list leaks a secret");
+    writeToken = write.token;
     writer = new sdk.Litegit({
       baseUrl,
       token: write.token,
@@ -727,6 +729,44 @@ export async function apiChecks({
       );
     }
     assert.equal(await headOf(repo), head, "rejected requests moved the ref");
+    // A raw commit exposes the phase timings remote runs read.
+    const timed = await request(
+      `/api/v1/repos/${repo}/commits`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": key("timed"),
+          Authorization: `Bearer ${writeToken}`,
+        },
+        body: JSON.stringify({
+          branch: "main",
+          expected_head: head,
+          message: "Timed commit",
+          author,
+          changes: [
+            { op: "put", path: "timed.txt", content_base64: "dGltZWQ=" },
+          ],
+        }),
+      },
+      null,
+    );
+    const timedText = await timed.text();
+    assert.equal(timed.status, 201, clean(timedText).slice(0, 300));
+    const timing = timed.headers.get("server-timing") ?? "";
+    for (const phase of [
+      "upload",
+      "pass1",
+      "pass2",
+      "index-write",
+      "do-commit",
+    ])
+      assert.match(
+        timing,
+        new RegExp(`${phase};dur=\\d`),
+        `Server-Timing lacks ${phase}: ${timing}`,
+      );
+    head = JSON.parse(timedText).commit;
   });
 
   await apiCheck("API: git push, API commit, git fetch and push", async () => {

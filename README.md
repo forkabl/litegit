@@ -54,10 +54,19 @@ Values must be valid UTF-8 and at most 64 KiB. Unsupported methods on known path
 return JSON 405 with `Allow`; repository failures return generic JSON 502.
 
 Streams smaller than 5 MiB use one PutObject, including empty bodies, and report
-`parts: 1`. Larger streams upload sequential 5 MiB parts, with no empty trailing
-part. The part buffer and request copy use about 10 MiB, plus runtime buffers.
-Failures schedule multipart abort with `ctx.waitUntil`; the bucket's multipart
-lifecycle rule remains a backstop only. No R2 bindings.
+`parts: 1`. Larger streams upload 5 MiB parts, numbered in stream order, with no
+empty trailing part. At most four part buffers (20 MiB) are shared by the part
+being filled and the parts in flight, so uploads use at most four of the six
+simultaneous connections a Worker request may open. A failed part stops reading, lets
+in-flight parts settle, and schedules multipart abort with `ctx.waitUntil`; the
+bucket's multipart lifecycle rule remains a backstop only. No R2 bindings.
+
+Pack ingest pass 2 runs after the upload completes and reads 1 MiB windows with
+three windows in flight ahead of the core, beside an eight-window cache. The
+diagnostic pack response reports `timings` (`uploadMs`, which includes pass 1;
+`pass1Ms` inside the core; `pass2Ms`; `pass2ReadWaitMs`; `classifyMs`;
+`indexWriteMs`; `totalMs`). Receive-pack and API commit responses carry the same
+phases plus `do-commit` in a `Server-Timing` header.
 
 S3 requests allow 30 seconds to receive headers. Streaming GET bodies have no
 total deadline. Small initiate, complete, and abort requests have a 25-second

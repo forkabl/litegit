@@ -1,6 +1,9 @@
 import { AwsClient } from "aws4fetch";
 
 const PART_SIZE = 5 * 1024 * 1024;
+// Part buffers: the one filling plus those in flight. Four keeps upload
+// connections well under the Workers limit of six simultaneous connections.
+const MAX_PART_BUFFERS = 4;
 
 function xmlValue(xml: string, tag: string): string {
   const value = new RegExp(`<${tag}>([^<]*)</${tag}>`).exec(xml)?.[1];
@@ -89,53 +92,78 @@ export class S3Client {
     }
   }
 
+  /** Streams `body` to `key`. Bodies under one part use PutObject; larger
+   * ones upload 5 MiB parts with up to four part buffers (20 MiB), so at most
+   * four part requests are in flight while the next part fills. Parts are
+   * numbered in stream order; any failure stops reading, lets in-flight parts
+   * settle, and schedules an abort. */
   async upload(
     key: string,
     body: ReadableStream<Uint8Array> | null,
     ctx: ExecutionContext,
   ) {
     let uploadId: string | undefined;
-    const parts: string[] = [];
+    const etags: string[] = [];
+    const inFlight = new Map<number, Promise<void>>();
+    const spare: Uint8Array[] = [];
+    let allocated = 0;
+    let failure: unknown;
     let bytes = 0;
-    const buffer = new Uint8Array(PART_SIZE);
-    let used = 0;
 
-    const uploadPart = async () => {
-      if (!uploadId) {
-        const started = await this.request(
-          "POST",
-          key,
-          { uploads: "" },
-          {},
-          "total",
-        );
-        if (!started.ok) {
-          await started.body?.cancel();
-          throw new Error("S3 initiation failed");
-        }
-        uploadId = xmlValue(await started.text(), "UploadId");
-      }
-      if (parts.length === 10_000) throw new Error("S3 part limit exceeded");
-      const partNumber = parts.length + 1;
-      const response = await this.request(
-        "PUT",
+    const take = async (): Promise<Uint8Array> => {
+      while (!spare.length && allocated >= MAX_PART_BUFFERS && inFlight.size)
+        await Promise.race(inFlight.values());
+      if (failure) throw failure;
+      const free = spare.pop();
+      if (free) return free;
+      allocated++;
+      return new Uint8Array(PART_SIZE);
+    };
+    const initiate = async () => {
+      const started = await this.request(
+        "POST",
         key,
-        {
-          uploadId,
-          partNumber: String(partNumber),
-        },
-        { body: buffer.subarray(0, used) },
+        { uploads: "" },
+        {},
+        "total",
       );
-      const etag = response.headers.get("etag");
-      await response.body?.cancel();
-      if (!response.ok || !etag) throw new Error("S3 part failed");
-      parts.push(
-        `<Part><PartNumber>${partNumber}</PartNumber><ETag>${escapeXml(etag)}</ETag></Part>`,
-      );
-      used = 0;
+      if (!started.ok) {
+        await started.body?.cancel();
+        throw new Error("S3 initiation failed");
+      }
+      uploadId = xmlValue(await started.text(), "UploadId");
+    };
+    const startPart = (buffer: Uint8Array, length: number) => {
+      const partNumber = etags.length + 1;
+      if (partNumber > 10_000) throw new Error("S3 part limit exceeded");
+      etags.push("");
+      const index = partNumber - 1;
+      const id = uploadId as string;
+      const part = (async () => {
+        try {
+          const response = await this.request(
+            "PUT",
+            key,
+            { uploadId: id, partNumber: String(partNumber) },
+            { body: buffer.subarray(0, length) },
+          );
+          const etag = response.headers.get("etag");
+          await response.body?.cancel();
+          if (!response.ok || !etag) throw new Error("S3 part failed");
+          etags[index] = etag;
+        } catch (error) {
+          failure ??= error;
+        } finally {
+          inFlight.delete(partNumber);
+          spare.push(buffer);
+        }
+      })();
+      inFlight.set(partNumber, part);
     };
 
     try {
+      let buffer = await take();
+      let used = 0;
       if (body) {
         for await (const chunk of body) {
           let offset = 0;
@@ -148,7 +176,12 @@ export class S3Client {
             offset += length;
             used += length;
             bytes += length;
-            if (used === PART_SIZE) await uploadPart();
+            if (used === PART_SIZE) {
+              if (!uploadId) await initiate();
+              startPart(buffer, used);
+              buffer = await take();
+              used = 0;
+            }
           }
         }
       }
@@ -164,7 +197,13 @@ export class S3Client {
         if (!response.ok) throw new Error("S3 put failed");
         return { key, bytes, parts: 1 };
       }
-      if (used > 0) await uploadPart();
+      if (used > 0) startPart(buffer, used);
+      await Promise.all(inFlight.values());
+      if (failure) throw failure;
+      const parts = etags.map(
+        (etag, i) =>
+          `<Part><PartNumber>${i + 1}</PartNumber><ETag>${escapeXml(etag)}</ETag></Part>`,
+      );
       const completed = await this.request(
         "POST",
         key,
@@ -186,6 +225,7 @@ export class S3Client {
       }
       return { key, bytes, parts: parts.length };
     } catch {
+      await Promise.allSettled(inFlight.values());
       if (uploadId) ctx.waitUntil(this.abort(key, uploadId));
       throw new Error("S3 upload failed");
     }

@@ -8,6 +8,8 @@ const wasm = initSync({ module: coreModule });
 const CHUNK_BYTES = 64 * 1024;
 const WINDOW_BYTES = 1024 * 1024;
 const CACHE_WINDOWS = 8;
+// Pass 2 windows read ahead of the core: 3 MiB more buffers, 3 connections.
+const READ_AHEAD = 3;
 const MAX_TAG_COMPRESSED_BYTES = 1024 * 1024;
 const TRAILER_BYTES = 20;
 export const MAX_PACK_BYTES = 95 * 1024 * 1024;
@@ -27,9 +29,14 @@ export interface PackIngestResult {
   objects: number;
   packChecksum: string;
   packBytes: number;
+  /** Wall-clock phases. Pass 1 runs while the pack uploads: `uploadMs` spans
+   * both, and `pass1Ms` is the part spent inside the core. `pass2ReadWaitMs`
+   * is pass 2 time spent waiting for storage. */
   timings: {
+    uploadMs: number;
     pass1Ms: number;
     pass2Ms: number;
+    pass2ReadWaitMs: number;
     classifyMs: number;
     indexWriteMs: number;
     totalMs: number;
@@ -168,48 +175,95 @@ async function readRange(
 class PackWindows {
   requests = 0;
   bytes = 0;
+  /** Time spent waiting for storage reads, for phase timings. */
+  waitMs = 0;
   private readonly cache = new Map<number, Uint8Array>();
+  private readonly loading = new Map<number, Promise<Uint8Array>>();
+  // Evicted allocations reused for later reads, without depending on GC to
+  // reclaim MiB-sized arrays.
+  private readonly spare: Uint8Array[] = [];
   constructor(
     private readonly s3: IngestS3,
     private readonly packKey: string,
     private readonly packBytes: number,
   ) {}
 
+  /** Returns a window and keeps the next READ_AHEAD windows in flight, so the
+   * core resolves one window while the following GETs download. Pass 2 runs
+   * after the upload finishes, so these are the request's only connections. */
   async window(base: number): Promise<Uint8Array> {
     let window = this.cache.get(base);
     if (window) {
       this.cache.delete(base);
+      this.cache.set(base, window);
     } else {
-      // Reuse an evicted allocation before reading: the cache owns at most
-      // eight buffers, without depending on GC to reclaim MiB-sized arrays.
-      let reusable: Uint8Array | undefined;
-      if (this.cache.size === CACHE_WINDOWS) {
-        const oldest = this.cache.keys().next().value;
-        if (oldest !== undefined) {
-          const evicted = this.cache.get(oldest);
-          reusable = evicted && new Uint8Array(evicted.buffer);
-          this.cache.delete(oldest);
-        }
-      }
-      const size = Math.min(WINDOW_BYTES, this.packBytes - base);
-      if (this.bytes + size > 2 * this.packBytes)
-        throw new PackIngestError(
+      const started = performance.now();
+      window = await (this.loading.get(base) ?? this.load(base));
+      this.waitMs += performance.now() - started;
+    }
+    for (let ahead = 1; ahead <= READ_AHEAD; ahead++)
+      this.prefetch(base + ahead * WINDOW_BYTES);
+    return window;
+  }
+
+  private prefetch(base: number) {
+    if (
+      base >= this.packBytes ||
+      this.cache.has(base) ||
+      this.loading.has(base) ||
+      this.loading.size >= READ_AHEAD ||
+      this.bytes + Math.min(WINDOW_BYTES, this.packBytes - base) >
+        2 * this.packBytes
+    )
+      return;
+    // A failed read-ahead is retried, and reported, if the core needs it.
+    this.load(base).catch(() => {});
+  }
+
+  private load(base: number): Promise<Uint8Array> {
+    const size = Math.min(WINDOW_BYTES, this.packBytes - base);
+    if (this.bytes + size > 2 * this.packBytes)
+      return Promise.reject(
+        new PackIngestError(
           "ReadWorkLimit",
           "S3 range-read budget exceeded",
           413,
-        );
+        ),
+      );
+    this.bytes += size;
+    const reading = (async () => {
       const response = await this.s3.request(
         "GET",
         this.packKey,
         {},
         { headers: { Range: `bytes=${base}-${base + size - 1}` } },
       );
-      window = await readRange(response, base, size, this.packBytes, reusable);
+      const window = await readRange(
+        response,
+        base,
+        size,
+        this.packBytes,
+        this.spare.pop(),
+      );
       this.requests++;
-      this.bytes += size;
-    }
-    this.cache.set(base, window);
-    return window;
+      this.cache.set(base, window);
+      // At most CACHE_WINDOWS cached plus READ_AHEAD in flight.
+      while (this.cache.size > CACHE_WINDOWS) {
+        const oldest = this.cache.keys().next().value;
+        if (oldest === undefined) break;
+        const evicted = this.cache.get(oldest);
+        this.cache.delete(oldest);
+        if (evicted && this.spare.length < 1)
+          this.spare.push(new Uint8Array(evicted.buffer));
+      }
+      return window;
+    })();
+    this.loading.set(base, reading);
+    reading.then(
+      () => this.loading.delete(base),
+      () => this.loading.delete(base),
+    );
+    return reading;
   }
 
   /** Copies `length` bytes at `offset`, crossing window boundaries if needed. */
@@ -474,6 +528,7 @@ export async function ingestPack(
     throw new PackIngestError("InvalidKey", "Invalid pack key prefix", 400);
   }
   const started = performance.now();
+  let pass1Ms = 0;
   const packKey = `${keyPrefix}/${crypto.randomUUID()}.pack`;
   const idxKey = `${packKey.slice(0, -5)}.idx`;
   const s3 = new IngestS3(env);
@@ -505,7 +560,9 @@ export async function ingestPack(
             offset < next.value.byteLength;
             offset += CHUNK_BYTES
           ) {
+            const pushed = performance.now();
             indexer.push(next.value.subarray(offset, offset + CHUNK_BYTES));
+            pass1Ms += performance.now() - pushed;
             sample();
           }
           packBytes += next.value.byteLength;
@@ -523,7 +580,7 @@ export async function ingestPack(
   );
   try {
     await s3.upload(packKey, indexed, ctx);
-    const pass1End = performance.now();
+    const uploadEnd = performance.now();
     const windows = new PackWindows(s3, packKey, packBytes);
     await resolveRanges(indexer, windows, packBytes, sample);
 
@@ -533,6 +590,7 @@ export async function ingestPack(
     const idx = output.idx();
     sample();
     const pass2End = performance.now();
+    const pass2ReadWaitMs = windows.waitMs;
     const rangeRequests = windows.requests;
     const rangeBytes = windows.bytes;
     const entries = await classify(
@@ -561,8 +619,10 @@ export async function ingestPack(
       rangeRequests,
       rangeBytes,
       timings: {
-        pass1Ms: pass1End - started,
-        pass2Ms: pass2End - pass1End,
+        uploadMs: uploadEnd - started,
+        pass1Ms,
+        pass2Ms: pass2End - uploadEnd,
+        pass2ReadWaitMs,
         classifyMs: classifyEnd - pass2End,
         indexWriteMs: ended - classifyEnd,
         totalMs: ended - started,

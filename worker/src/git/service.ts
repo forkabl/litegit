@@ -6,6 +6,7 @@ import {
   type PackSource,
   packKeys,
   S3PackIngest,
+  serverTiming,
 } from "./pack";
 import { S3PackSource } from "./pack-source";
 import {
@@ -65,9 +66,17 @@ function errorResponse(
     { status, headers: { ...NO_CACHE, ...extra } },
   );
 }
-function gitResponse(service: Service, body: BodyInit | null): Response {
+function gitResponse(
+  service: Service,
+  body: BodyInit | null,
+  extra: Record<string, string> = {},
+): Response {
   return new Response(body, {
-    headers: { ...NO_CACHE, "Content-Type": `application/x-${service}-result` },
+    headers: {
+      ...NO_CACHE,
+      "Content-Type": `application/x-${service}-result`,
+      ...extra,
+    },
   });
 }
 function protocolError(service: Service, message: string): Response {
@@ -205,6 +214,8 @@ export async function receivePack(
     if (!updates.length) throw new GitProtocolError("empty command list");
     const deletesOnly = updates.every((update) => update.newOid === ZERO_OID);
     let unpack = "ok";
+    // Phase timings for remote measurement; Git ignores the header.
+    let timing = "";
     let results: RefResult[];
     try {
       const ingested = await ingest.ingest(reader.remainder());
@@ -222,11 +233,16 @@ export async function receivePack(
               size: ingested.size,
               state: "live",
             };
+      const commitStarted = performance.now();
       results = await repo.commitPush(
         meta,
         ingested.objects,
         updates,
         refPrefixes,
+      );
+      timing = serverTiming(
+        ingested.timings,
+        performance.now() - commitStarted,
       );
     } catch (error) {
       // The unpack status is one pkt-line; typed errors carry safe messages.
@@ -252,7 +268,11 @@ export async function receivePack(
             controller.error(new Error("Injected lost response")),
         }),
       );
-    return gitResponse("git-receive-pack", reportStatus(unpack, results, caps));
+    return gitResponse(
+      "git-receive-pack",
+      reportStatus(unpack, results, caps),
+      timing ? { "Server-Timing": timing } : {},
+    );
   } catch (error) {
     return protocolError(
       "git-receive-pack",

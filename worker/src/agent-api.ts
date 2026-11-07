@@ -9,7 +9,7 @@ import {
   ObjectStore,
   objectHeader,
 } from "./git/object-reader";
-import { packKeys, S3PackIngest } from "./git/pack";
+import { packKeys, S3PackIngest, serverTiming } from "./git/pack";
 import { OID, type PackMeta, validRefName, ZERO_OID } from "./git/types";
 import { PackIngestError } from "./pack-ingest";
 import type { CommitResult } from "./repository";
@@ -527,6 +527,7 @@ export async function postCommit(
     parents: parsed.expectedHead ? [parsed.expectedHead] : [],
     operation_id: crypto.randomUUID(),
   };
+  const commitStarted = performance.now();
   const outcome = await repo.commitApi(
     meta,
     ingested.objects,
@@ -541,7 +542,15 @@ export async function postCommit(
   switch (outcome.status) {
     case "committed":
     case "replayed":
-      return Response.json(outcome.result, { status: 201 });
+      return Response.json(outcome.result, {
+        status: 201,
+        headers: {
+          "Server-Timing": serverTiming(
+            ingested.timings,
+            performance.now() - commitStarted,
+          ),
+        },
+      });
     case "key_reused":
       return jsonError(
         422,

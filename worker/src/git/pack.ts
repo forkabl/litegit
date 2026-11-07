@@ -1,10 +1,36 @@
-import { ingestPack, MAX_PACK_BYTES } from "../pack-ingest";
+import {
+  ingestPack,
+  MAX_PACK_BYTES,
+  type PackIngestResult,
+} from "../pack-ingest";
 import { type ObjectRow, REPO_ID } from "./types";
 
 export interface IngestedPack {
   packId: string | null;
   objects: ObjectRow[];
   size: number;
+  /** Ingest phase timings in milliseconds, when a pack was stored. */
+  timings?: PackIngestResult["timings"];
+}
+
+/** A `Server-Timing` header value for ingest phases plus the DO commit. */
+export function serverTiming(
+  timings: PackIngestResult["timings"] | undefined,
+  commitMs: number,
+): string {
+  const phases: [string, number][] = timings
+    ? [
+        ["upload", timings.uploadMs],
+        ["pass1", timings.pass1Ms],
+        ["pass2", timings.pass2Ms],
+        ["pass2-read-wait", timings.pass2ReadWaitMs],
+        ["classify", timings.classifyMs],
+        ["index-write", timings.indexWriteMs],
+        ["ingest", timings.totalMs],
+      ]
+    : [];
+  phases.push(["do-commit", commitMs]);
+  return phases.map(([name, ms]) => `${name};dur=${ms.toFixed(1)}`).join(", ");
 }
 export interface PackIngest {
   ingest(stream: ReadableStream<Uint8Array>): Promise<IngestedPack>;
@@ -80,6 +106,7 @@ export class S3PackIngest implements PackIngest {
     return {
       packId,
       size: result.packBytes,
+      timings: result.timings,
       objects: result.entries.map(
         ({ oid, offset, endOffset, type, tagTarget }) => ({
           oid,
