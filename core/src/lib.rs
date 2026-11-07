@@ -1,4 +1,5 @@
 mod bindings;
+pub mod commit;
 pub mod pack;
 
 use sha1::{Digest, Sha1};

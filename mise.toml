@@ -42,3 +42,11 @@ run = [
   "cargo build --manifest-path core/Cargo.toml --locked --release --bin index-pack",
   "node tests/e2e/core.mjs",
 ]
+
+[tasks."e2e:commit"]
+description = "Build commits natively and via Node Wasm on real repositories and verify them with Git"
+depends = ["build:core"]
+run = [
+  "cargo build --manifest-path core/Cargo.toml --locked --release --bin build-commit",
+  "node tests/e2e/commit.mjs",
+]

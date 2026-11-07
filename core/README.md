@@ -190,3 +190,38 @@ Generated Wasm/JavaScript/types live in ignored `core/pkg/`. wasm-bindgen crate
 and CLI are pinned to 0.2.130 and must be updated together. We use `--target web`
 and `initSync({ module })` with Wrangler's precompiled `WebAssembly.Module`;
 Worker source is unchanged by this stage.
+
+## Commit builder
+
+`litegit_core::commit::CommitBuilder` (JS `CommitBuilder`) builds a commit from
+file changes on top of a parent tree for the Stage 2 API. Construct it with
+`Metadata` (`parent`, `parent_tree`, `author`, optional `committer`, `message`;
+identities carry `time` in epoch seconds and `tz` as `+HHMM`) and optional
+`Limits`, then call `put(path, bytes, executable)` and `delete(path)`. Each
+`next_request()` returns a tree ID to answer with its raw object bytes through
+`provide_tree()`, verified by SHA-1, until it returns none. `finish()` returns
+the commit and tree IDs and a version 2 pack of the new blobs, trees, and commit
+(full zlib objects with a trailer). Unchanged trees are not re-sent.
+
+Paths follow the API rules (no empty, `.`, `..`, or `.git` segment, NUL,
+backslash, leading or trailing `/`, at most 4096 bytes). Duplicate paths,
+puts above or below another put, deleting a missing path or a directory, a put
+beneath a file, symlink, or submodule, and a put over a directory return typed
+errors. Untouched entries keep their modes, including `120000` and `160000`.
+Directories emptied by deletes are removed. A missing trailing newline is added
+to the message.
+
+| Limit | Default |
+| --- | ---: |
+| `max_file_bytes` | 8 MiB |
+| `max_total_bytes` | 32 MiB of file content |
+| `max_changes` | 1,024 |
+| `max_tree_bytes` / `max_total_tree_bytes` | 8 MiB / 32 MiB |
+| `max_tree_requests` | 4,096 |
+| `max_path_depth` | 256 segments |
+| `max_message_bytes` | 1 MiB |
+
+`mise run e2e:commit` builds commits with the native `build-commit` host and
+Wasm in Node on a synthetic repository and this one, imports each pack with
+`git index-pack --strict`, and requires identical packs from both runtimes,
+`git fsck --full --strict`, and `ls-tree`/`show` output matching the changes.
