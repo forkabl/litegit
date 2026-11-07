@@ -1,0 +1,228 @@
+import createClient, { type Client } from "openapi-fetch";
+import type { components, paths } from "./generated/schema.js";
+
+export type { components, paths };
+export type Repository = components["schemas"]["Repository"];
+export type Refs = components["schemas"]["Refs"];
+export type Person = components["schemas"]["Person"];
+export type CommitResult = components["schemas"]["CommitResult"];
+export type Operation = components["schemas"]["Operation"];
+export type FileMode = components["schemas"]["FileMode"];
+
+export interface LitegitOptions {
+  /** Worker origin, for example `https://litegit.example.workers.dev`. */
+  baseUrl: string;
+  token: string;
+  fetch?: typeof globalThis.fetch;
+}
+
+/** File content as bytes, or a string encoded as UTF-8. */
+export type Content = Uint8Array | string;
+
+export type Change =
+  | { op: "put"; path: string; content: Content; executable?: boolean }
+  | { op: "delete"; path: string };
+
+export interface CommitInput {
+  /** Required. Reuse the same key to retry a request whose response was lost. */
+  idempotencyKey: string;
+  branch: string;
+  /** Current branch commit, or null if the branch must not exist yet. */
+  expectedHead: string | null;
+  message: string;
+  author: Person;
+  committer?: Person;
+  changes: Change[];
+}
+
+export interface FileContent {
+  bytes: Uint8Array;
+  commit: string;
+  blob: string;
+  mode: FileMode;
+}
+
+/** A non-2xx response. `code` is the JSON `error` field when present. */
+export class LitegitError extends Error {
+  readonly status: number;
+  readonly code: string | undefined;
+  readonly body: unknown;
+
+  constructor(status: number, body: unknown, operation = "request") {
+    const fields = isRecord(body) ? body : {};
+    const code = typeof fields.error === "string" ? fields.error : undefined;
+    const detail =
+      typeof fields.message === "string" ? `: ${fields.message}` : "";
+    super(
+      `Litegit ${operation} failed: HTTP ${status}${code ? ` ${code}` : ""}${detail}`,
+    );
+    this.name = "LitegitError";
+    this.status = status;
+    this.code = code;
+    this.body = body;
+  }
+}
+
+/** The branch was not at the expected head. Nothing was written. */
+export class ConflictError extends LitegitError {
+  readonly currentHead: string | null;
+
+  constructor(
+    status: number,
+    body: components["schemas"]["ConflictError"],
+    operation?: string,
+  ) {
+    super(status, body, operation);
+    this.name = "ConflictError";
+    this.currentHead = body.current_head;
+  }
+}
+
+/** The idempotency key was already used with a different request body. */
+export class IdempotencyKeyReusedError extends LitegitError {
+  constructor(status: number, body: unknown, operation?: string) {
+    super(status, body, operation);
+    this.name = "IdempotencyKeyReusedError";
+  }
+}
+
+/** Typed client for the Litegit API. Methods throw LitegitError on failure. */
+export class Litegit {
+  /** Generated openapi-fetch client, for requests the helpers do not cover. */
+  readonly raw: Client<paths>;
+
+  constructor({ baseUrl, token, fetch }: LitegitOptions) {
+    this.raw = createClient<paths>({
+      baseUrl,
+      headers: { Authorization: `Bearer ${token}` },
+      ...(fetch ? { fetch } : {}),
+    });
+  }
+
+  async createRepo(id: string): Promise<Repository> {
+    const { data, error, response } = await this.raw.POST("/api/v1/repos", {
+      body: { id },
+    });
+    return ok(data, error, response, "createRepo");
+  }
+
+  async getRepo(id: string): Promise<Repository> {
+    const { data, error, response } = await this.raw.GET("/api/v1/repos/{id}", {
+      params: { path: { id } },
+    });
+    return ok(data, error, response, "getRepo");
+  }
+
+  async refs(id: string): Promise<Refs> {
+    const { data, error, response } = await this.raw.GET(
+      "/api/v1/repos/{id}/refs",
+      { params: { path: { id } } },
+    );
+    return ok(data, error, response, "refs");
+  }
+
+  async readFile(
+    id: string,
+    { ref, path }: { ref: string; path: string },
+  ): Promise<FileContent> {
+    const { data, error, response } = await this.raw.GET(
+      "/api/v1/repos/{id}/files",
+      {
+        params: { path: { id }, query: { ref, path } },
+        parseAs: "arrayBuffer",
+      },
+    );
+    const bytes = new Uint8Array(ok(data, error, response, "readFile"));
+    return {
+      bytes,
+      commit: header(response, "X-Litegit-Commit"),
+      blob: header(response, "X-Litegit-Blob"),
+      mode: header(response, "X-Litegit-Mode") as FileMode,
+    };
+  }
+
+  async commit(id: string, input: CommitInput): Promise<CommitResult> {
+    if (!input.idempotencyKey)
+      throw new TypeError("commit requires an idempotencyKey");
+    const { data, error, response } = await this.raw.POST(
+      "/api/v1/repos/{id}/commits",
+      {
+        params: {
+          path: { id },
+          header: { "Idempotency-Key": input.idempotencyKey },
+        },
+        body: {
+          branch: input.branch,
+          expected_head: input.expectedHead,
+          message: input.message,
+          author: input.author,
+          ...(input.committer ? { committer: input.committer } : {}),
+          changes: input.changes.map((change) =>
+            change.op === "put"
+              ? {
+                  op: "put" as const,
+                  path: change.path,
+                  content_base64: toBase64(change.content),
+                  ...(change.executable === undefined
+                    ? {}
+                    : { executable: change.executable }),
+                }
+              : { op: "delete" as const, path: change.path },
+          ),
+        },
+      },
+    );
+    return ok(data, error, response, "commit");
+  }
+
+  async operation(id: string, idempotencyKey: string): Promise<Operation> {
+    const { data, error, response } = await this.raw.GET(
+      "/api/v1/repos/{id}/operations/{idempotency_key}",
+      { params: { path: { id, idempotency_key: idempotencyKey } } },
+    );
+    return ok(data, error, response, "operation");
+  }
+}
+
+function ok<T>(
+  data: T | undefined,
+  error: unknown,
+  response: Response,
+  operation: string,
+): T {
+  if (response.ok && data !== undefined) return data;
+  if (response.status === 409 && isRecord(error) && error.error === "conflict")
+    throw new ConflictError(
+      response.status,
+      error as components["schemas"]["ConflictError"],
+      operation,
+    );
+  if (response.status === 422)
+    throw new IdempotencyKeyReusedError(422, error, operation);
+  throw new LitegitError(response.status, error, operation);
+}
+
+function header(response: Response, name: string): string {
+  const value = response.headers.get(name);
+  if (value === null)
+    throw new LitegitError(
+      response.status,
+      { error: "missing_header", message: name },
+      "readFile",
+    );
+  return value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+/** Standard base64 that works in Workers, browsers, and Node. */
+export function toBase64(content: Content): string {
+  const bytes =
+    typeof content === "string" ? new TextEncoder().encode(content) : content;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000)
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(binary);
+}

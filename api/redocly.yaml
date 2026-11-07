@@ -1,0 +1,6 @@
+# Redocly CLI lint configuration for api/openapi.yaml.
+extends:
+  - recommended-strict
+rules:
+  # The repository has not chosen a license yet; do not invent one in the spec.
+  info-license: off

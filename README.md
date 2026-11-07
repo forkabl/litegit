@@ -125,3 +125,30 @@ ListMultipartUploads, ListParts, and AbortMultipartUpload permissions in the tes
 bucket. Remote probes verified that R2 Object Read & Write account tokens allow
 ListMultipartUploads and ListParts. The suite's listing and cleanup checks use
 direct S3 access; the local disconnect check also exercises ListParts.
+
+## Agent API and SDK
+
+[`api/openapi.yaml`](api/openapi.yaml) is the OpenAPI 3.1 contract for the
+agent API ([Stage 2 contract](docs/contract-stage2.md)). Redocly CLI lints it
+with the `recommended-strict` rules.
+
+[`sdks/typescript`](sdks/typescript) generates types with `openapi-typescript`
+and calls the API through `openapi-fetch`; both are small, maintained, and need
+no runtime code generation. A thin `Litegit` class adds base64 encoding of file
+content, a required idempotency key, and typed `ConflictError` and
+`IdempotencyKeyReusedError` errors. After changing the spec, run:
+
+```sh
+mise run sdk:generate
+```
+
+`mise run check` lints the spec, fails if the generated types differ from the
+spec, and builds the SDK. The agent API checks run with the acceptance suite;
+to run only them after the same startup:
+
+```sh
+mise run e2e:api -- --target local
+```
+
+They use the SDK, except for malformed requests, and use the real `git` CLI to
+check that API commits and pushes interoperate, with fsck on every clone.
