@@ -89,18 +89,23 @@ function compose(args) {
 
 async function waitFor(label, probe) {
   const deadline = Date.now() + 60_000;
+  let lastError;
   while (Date.now() < deadline) {
     if (interrupted) throw new Error("Interrupted");
     try {
       if (await probe()) return;
-    } catch {
-      /* Wait for startup. */
+    } catch (error) {
+      lastError = error;
     }
     if (worker && worker.exitCode !== null)
       throw new Error("Wrangler stopped during startup");
     await delay(250);
   }
-  throw new Error(`${label} did not become ready within 60 seconds`);
+  const detail =
+    lastError === undefined
+      ? "Last probe returned false."
+      : `Last probe error: ${redact(lastError instanceof Error ? lastError.message : lastError)}`;
+  throw new Error(`${label} did not become ready within 60 seconds. ${detail}`);
 }
 
 async function availablePort() {
@@ -585,47 +590,168 @@ try {
     assert.equal(response.status, 404);
     assert.deepEqual(await response.json(), { error: "Not found" });
   });
-  await check("Storage: disconnect aborts multipart", async () => {
-    const abortKey = `e2e/${runId}/interrupted.bin`;
-    const url = new URL(`/_diag/objects/${abortKey}`, baseUrl);
-    const upload = (url.protocol === "https:" ? httpsRequest : httpRequest)(
-      url,
-      {
-        method: "PUT",
-        headers: { Authorization: `Bearer ${config.ADMIN_TOKEN}` },
-      },
-    );
-    upload.on("error", () => {});
-    upload.on("response", (response) => response.resume());
-    upload.write(bytes.subarray(0, 6 * 1024 * 1024));
-    try {
-      await waitFor("First multipart part", async () => {
+  if (values.target === "local") {
+    await check("Storage: disconnect aborts multipart", async () => {
+      const abortKey = `e2e/${runId}/interrupted.bin`;
+      const url = new URL(`/_diag/objects/${abortKey}`, baseUrl);
+      const upload = (url.protocol === "https:" ? httpsRequest : httpRequest)(
+        url,
+        {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${config.ADMIN_TOKEN}` },
+        },
+      );
+      upload.on("error", () => {});
+      upload.on("response", (response) => response.resume());
+      upload.write(bytes.subarray(0, 6 * 1024 * 1024));
+      try {
+        await waitFor("First multipart part", async () => {
+          await directS3("GET", "", `${scratch}/uploads.xml`, {
+            uploads: "",
+            prefix: abortKey,
+          });
+          const xml = await readFile(`${scratch}/uploads.xml`, "utf8");
+          const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(xml)?.[1];
+          if (!uploadId) return false;
+          await directS3("GET", abortKey, `${scratch}/parts.xml`, { uploadId });
+          return /<PartNumber>1<\/PartNumber>/.test(
+            await readFile(`${scratch}/parts.xml`, "utf8"),
+          );
+        });
+      } finally {
+        upload.destroy();
+      }
+      await waitFor("Multipart abort", async () => {
         await directS3("GET", "", `${scratch}/uploads.xml`, {
           uploads: "",
           prefix: abortKey,
         });
-        const xml = await readFile(`${scratch}/uploads.xml`, "utf8");
-        const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(xml)?.[1];
-        if (!uploadId) return false;
-        await directS3("GET", abortKey, `${scratch}/parts.xml`, { uploadId });
-        return /<PartNumber>1<\/PartNumber>/.test(
-          await readFile(`${scratch}/parts.xml`, "utf8"),
+        return !/<Upload>/.test(
+          await readFile(`${scratch}/uploads.xml`, "utf8"),
         );
       });
-    } finally {
-      upload.destroy();
-    }
-    await waitFor("Multipart abort", async () => {
-      await directS3("GET", "", `${scratch}/uploads.xml`, {
-        uploads: "",
-        prefix: abortKey,
-      });
-      return !/<Upload>/.test(await readFile(`${scratch}/uploads.xml`, "utf8"));
+      const response = await request(`/_diag/objects/${abortKey}`);
+      assert.equal(response.status, 404);
+      await response.body.cancel();
     });
-    const response = await request(`/_diag/objects/${abortKey}`);
-    assert.equal(response.status, 404);
-    await response.body.cancel();
-  });
+  } else {
+    await check(
+      "Storage: client disconnect leaves nothing (edge buffers body)",
+      async () => {
+        const abortKey = `${prefix}interrupted.bin`;
+        const url = new URL(`/_diag/objects/${abortKey}`, baseUrl);
+        const expectedReset = (error) =>
+          ["ECONNRESET", "EPIPE"].includes(error.code);
+        let uploadError;
+        const upload = (url.protocol === "https:" ? httpsRequest : httpRequest)(
+          url,
+          {
+            method: "PUT",
+            headers: {
+              Authorization: `Bearer ${config.ADMIN_TOKEN}`,
+              "Transfer-Encoding": "chunked",
+            },
+            signal: AbortSignal.any([
+              interrupt.signal,
+              AbortSignal.timeout(15_000),
+            ]),
+          },
+        );
+        upload.on("error", (error) => {
+          if (!expectedReset(error)) uploadError = error;
+        });
+        upload.on("response", (response) => response.resume());
+        try {
+          await new Promise((resolveWrite, reject) => {
+            const finished = (error) =>
+              error && !expectedReset(error) ? reject(error) : resolveWrite();
+            upload.once("error", finished);
+            upload.write(bytes.subarray(0, 6 * 1024 * 1024), finished);
+          });
+          await delay(5000, undefined, { signal: interrupt.signal });
+        } finally {
+          upload.destroy();
+        }
+        if (uploadError) throw uploadError;
+        // Absence must hold throughout the observation window, not just eventually.
+        const until = performance.now() + 10_000;
+        while (true) {
+          const uploads = await s3Xml({ uploads: "", prefix: abortKey });
+          assert.equal(
+            xmlValues(uploads, "UploadId").length,
+            0,
+            "Disconnected upload created multipart state",
+          );
+          const objects = await s3Xml({ "list-type": "2", prefix: abortKey });
+          assert.equal(
+            xmlValues(objects, "Key").length,
+            0,
+            "Disconnected upload created an object",
+          );
+          const remaining = until - performance.now();
+          if (remaining <= 0) break;
+          await delay(Math.min(1000, remaining), undefined, {
+            signal: interrupt.signal,
+          });
+        }
+      },
+    );
+    await check("Edge: request body over 100 MB is rejected", async () => {
+      const url = new URL(`/_diag/objects/${prefix}too-large.bin`, baseUrl);
+      let upload;
+      try {
+        const status = await new Promise((resolveResponse, reject) => {
+          const chunk = bytes.subarray(0, 1024 * 1024);
+          let chunksWritten = 0;
+          let responseReceived = false;
+          upload = (url.protocol === "https:" ? httpsRequest : httpRequest)(
+            url,
+            {
+              method: "PUT",
+              headers: {
+                Authorization: `Bearer ${config.ADMIN_TOKEN}`,
+                "Transfer-Encoding": "chunked",
+              },
+              signal: AbortSignal.any([
+                interrupt.signal,
+                AbortSignal.timeout(120_000),
+              ]),
+            },
+            (response) => {
+              responseReceived = true;
+              resolveResponse(response.statusCode);
+              upload.off("drain", writeChunks);
+              upload.destroy();
+              response.destroy();
+            },
+          );
+          upload.on("error", reject);
+          function writeChunks() {
+            while (
+              !responseReceived &&
+              !upload.destroyed &&
+              chunksWritten < 101
+            ) {
+              chunksWritten++;
+              if (!upload.write(chunk)) {
+                upload.once("drain", writeChunks);
+                return;
+              }
+            }
+            if (!responseReceived && !upload.destroyed) upload.end();
+          }
+          writeChunks();
+        });
+        assert.equal(
+          status,
+          413,
+          "Expected edge rejection while streaming the 101 MiB body",
+        );
+      } finally {
+        upload?.destroy();
+      }
+    });
+  }
   await check("Durable Object: isolation and read-after-write", async () => {
     const a = `/_diag/repos/e2e-${runId}-a/kv/item`;
     const b = `/_diag/repos/e2e-${runId}-b/kv/item`;
@@ -749,12 +875,11 @@ try {
     }
   }
   if (scratch) await rm(scratch, { recursive: true, force: true });
-  console.log(
-    "Check                                              Result       ms",
-  );
+  const labelWidth = Math.max(50, ...checks.map((row) => row.check.length));
+  console.log(`${"Check".padEnd(labelWidth)} Result       ms`);
   for (const row of checks)
     console.log(
-      `${row.check.padEnd(50)} ${row.result.padEnd(6)} ${row.ms.padStart(8)}`,
+      `${row.check.padEnd(labelWidth)} ${row.result.padEnd(6)} ${row.ms.padStart(8)}`,
     );
   failed ||= interrupted;
   console.log(

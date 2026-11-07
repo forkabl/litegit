@@ -58,6 +58,20 @@ S3 requests allow 30 seconds to receive headers. Streaming GET bodies have no
 total deadline. Small initiate, complete, and abort requests have a 25-second
 total timeout, leaving room within the `waitUntil` lifetime for abort cleanup.
 
+Remote probes of `litegit-dev` confirmed that Cloudflare's edge buffers the whole
+request body before invoking the Worker. A 30 MiB chunked upload finished sending
+at 3.55 seconds and invoked the Worker at 3.57 seconds; held-open uploads never
+invoked it. Client disconnects during upload therefore do not exercise Worker
+multipart abort remotely. Local Wrangler delivers chunks while the request is
+still arriving, so the local abort check remains useful.
+
+The edge enforces about 100 MB by counting bytes as they arrive, rather than
+rejecting an oversized declared Content-Length up front. Remote probes verified
+that a 95 MiB chunked upload passes and a 110 MiB chunked upload receives HTML 413
+mid-stream. The POC accepts this documented limit; chunked imports across multiple
+requests are deferred until after the POC. HTTP chunked transfer encoding does
+not bypass the limit.
+
 We use [SeaweedFS 4.52](https://github.com/seaweedfs/seaweedfs/releases/tag/4.52),
 pinned by digest, because [MinIO community is no longer maintained](https://github.com/minio/minio)
 and SeaweedFS provides maintained images with multipart uploads and Range reads.
@@ -96,12 +110,17 @@ mise run e2e -- --target remote
 Remote mode provisions nothing. Every run uses unique `e2e/<run-id>/` object keys
 and repository IDs. Remote diagnostic KV rows remain in those unique repositories.
 The remote DO check proves isolation and read-after-write, not eviction durability.
+The remote disconnect check sends 6 MiB with chunked encoding, holds the request
+open for five seconds, disconnects, then checks direct S3 listings for ten seconds
+to confirm that neither an object nor a multipart upload appears. A separate
+edge-limit check streams up to 101 MiB without Content-Length, using 1 MiB writes
+with backpressure and a 120-second timeout. It stops writing and destroys the
+request as soon as a response arrives, and requires HTTP 413.
 
 For R2, use `S3_REGION=auto` and
 `S3_ENDPOINT=https://<account_id>.r2.cloudflarestorage.com`.
 Verification credentials need ListObjectsV2, GetObject, DeleteObject,
 ListMultipartUploads, ListParts, and AbortMultipartUpload permissions in the test
-bucket. The listing and disconnect checks exercise these operations directly.
-R2 token multipart-listing permissions are pending verification on the first
-remote run; record that run's result here. Local results do not establish R2
-token permissions.
+bucket. Remote probes verified that R2 Object Read & Write account tokens allow
+ListMultipartUploads and ListParts. The suite's listing and cleanup checks use
+direct S3 access; the local disconnect check also exercises ListParts.
