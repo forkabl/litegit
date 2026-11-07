@@ -31,7 +31,7 @@ export default {
         return jsonError(400, "invalid_path", "Invalid path encoding");
       }
       try {
-        return await repositoryApi(request, env, apiPath);
+        return await repositoryApi(request, env, ctx, apiPath);
       } catch {
         return jsonError(
           502,

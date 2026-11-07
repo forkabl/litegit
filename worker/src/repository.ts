@@ -51,7 +51,25 @@ const MIGRATIONS = [
   `CREATE TABLE tokens (id TEXT PRIMARY KEY, hash TEXT NOT NULL,
      access TEXT NOT NULL CHECK (access IN ('read', 'write')),
      ref_prefixes TEXT, expires_at INTEGER, created_at INTEGER NOT NULL);`,
+  // API commit idempotency: one row per actor (token ID or "admin") and key.
+  `CREATE TABLE operations (actor TEXT NOT NULL, key TEXT NOT NULL,
+     request_hash TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL,
+     PRIMARY KEY (actor, key));`,
 ];
+
+/** The 201 body of an API commit, stored for replays and operation lookups. */
+export interface CommitResult {
+  commit: string;
+  tree: string;
+  branch: string;
+  parents: string[];
+  operation_id: string;
+}
+export type CommitOutcome =
+  | { status: "committed" | "replayed"; result: CommitResult }
+  | { status: "key_reused" | "forbidden" }
+  | { status: "conflict"; currentHead: string | null }
+  | { status: "rejected"; message: string };
 const DEV_FAULTS = new Set(["drop_response_after_commit"]);
 
 export type RestorePreparation =
@@ -245,172 +263,278 @@ export class Repository extends DurableObject<Env> {
     // Write tokens may be limited to ref prefixes; null means any ref.
     refPrefixes: readonly string[] | null = null,
   ): Promise<RefResult[]> {
+    try {
+      return this.ctx.storage.transactionSync(() =>
+        this.pushTransaction(packMeta, objectRows, refUpdates, refPrefixes),
+      );
+    } catch {
+      return refUpdates.map(({ name }) => ({
+        name,
+        ok: false,
+        message: "repository transaction failed",
+      }));
+    }
+  }
+
+  /** The atomic push body shared by receive-pack and API commits. Runs inside
+   * the caller's transaction and writes nothing unless every update passes. */
+  private pushTransaction(
+    packMeta: PackMeta | null,
+    objectRows: ObjectRow[],
+    refUpdates: RefUpdate[],
+    refPrefixes: readonly string[] | null,
+  ): RefResult[] {
     const rejectAll = (message: string): RefResult[] =>
       refUpdates.map(({ name }) => ({ name, ok: false, message }));
     if (!refUpdates.length || refUpdates.length > MAX_REF_UPDATES)
       return rejectAll("invalid update count");
-    try {
-      return this.ctx.storage.transactionSync(() => {
-        const sql = this.ctx.storage.sql;
-        if (
-          !sql.exec("SELECT 1 FROM repository WHERE singleton = 1").toArray()
-            .length
+    const sql = this.ctx.storage.sql;
+    if (
+      !sql.exec("SELECT 1 FROM repository WHERE singleton = 1").toArray().length
+    )
+      return rejectAll("repository does not exist");
+    const names = new Set<string>();
+    for (const update of refUpdates) {
+      if (
+        !validRefName(update.name) ||
+        !OID.test(update.oldOid) ||
+        !OID.test(update.newOid) ||
+        names.has(update.name)
+      )
+        return rejectAll("invalid ref update");
+      names.add(update.name);
+    }
+    const newObjects = new Map(objectRows.map((row) => [row.oid, row]));
+    if (!packMeta && objectRows.length)
+      return rejectAll("missing pack metadata");
+    if (packMeta) {
+      if (
+        !/^[a-z0-9-]{1,64}$/.test(packMeta.id) ||
+        packMeta.state !== "live" ||
+        !Number.isSafeInteger(packMeta.size) ||
+        packMeta.size < 32 ||
+        packMeta.objectCount !== objectRows.length ||
+        newObjects.size !== objectRows.length ||
+        !/^repos\/[a-z0-9-]{1,64}\/packs\/[a-z0-9-]{1,64}\.pack$/.test(
+          packMeta.key,
+        ) ||
+        !packMeta.key.endsWith(`/${packMeta.id}.pack`) ||
+        packMeta.idxKey !== packMeta.key.replace(/\.pack$/, ".idx")
+      )
+        return rejectAll("invalid pack metadata");
+      for (const row of objectRows)
+        if (invalidRow(row, packMeta.size))
+          return rejectAll("invalid object metadata");
+    }
+    // Fully peel annotated tags through new rows and stored objects.
+    const peeled = new Map<string, string>();
+    const peel = (oid: string): string | undefined => {
+      let current = oid;
+      for (let depth = 0; depth < MAX_TAG_DEPTH; depth++) {
+        const known = peeled.get(current);
+        if (known) return known;
+        const fresh = newObjects.get(current);
+        if (fresh) {
+          if (fresh.type !== "tag") return current;
+          if (!fresh.tagTarget) return undefined;
+          current = fresh.tagTarget;
+          continue;
+        }
+        const stored = this.object(current);
+        if (!stored) return undefined;
+        if (stored.type !== "tag") return current;
+        if (stored.peeledOid) return stored.peeledOid;
+        if (!stored.tagTarget) return undefined;
+        current = stored.tagTarget;
+      }
+      return undefined;
+    };
+    for (const row of objectRows) {
+      if (row.type !== "tag") continue;
+      const target = peel(row.oid);
+      if (target) peeled.set(row.oid, target);
+    }
+    const errors = new Map<string, string>();
+    const finalNames = new Set(
+      sql
+        .exec<{ name: string }>("SELECT name FROM refs")
+        .toArray()
+        .map((r) => r.name),
+    );
+    for (const update of refUpdates) {
+      const current = sql
+        .exec<{ oid: string }>(
+          "SELECT oid FROM refs WHERE name = ?",
+          update.name,
         )
-          return rejectAll("repository does not exist");
-        const names = new Set<string>();
-        for (const update of refUpdates) {
-          if (
-            !validRefName(update.name) ||
-            !OID.test(update.oldOid) ||
-            !OID.test(update.newOid) ||
-            names.has(update.name)
-          )
-            return rejectAll("invalid ref update");
-          names.add(update.name);
+        .toArray()[0]?.oid;
+      if (update.newOid === ZERO_OID && !current)
+        errors.set(update.name, "ref does not exist");
+      else if ((current ?? ZERO_OID) !== update.oldOid)
+        errors.set(update.name, "stale old oid");
+      if (update.newOid === ZERO_OID) finalNames.delete(update.name);
+      else {
+        finalNames.add(update.name);
+        const object =
+          newObjects.get(update.newOid) ?? this.object(update.newOid);
+        if (!object) errors.set(update.name, "missing ref target");
+        else if (
+          update.name.startsWith("refs/heads/") &&
+          object.type !== "commit"
+        )
+          errors.set(update.name, "branch target is not a commit");
+        else if (object.type === "tag") {
+          const target = peel(update.newOid);
+          const final = target
+            ? (newObjects.get(target) ?? this.object(target))
+            : undefined;
+          if (!final || final.type === "tag")
+            errors.set(update.name, "missing fully peeled tag target");
         }
-        const newObjects = new Map(objectRows.map((row) => [row.oid, row]));
-        if (!packMeta && objectRows.length)
-          return rejectAll("missing pack metadata");
-        if (packMeta) {
-          if (
-            !/^[a-z0-9-]{1,64}$/.test(packMeta.id) ||
-            packMeta.state !== "live" ||
-            !Number.isSafeInteger(packMeta.size) ||
-            packMeta.size < 32 ||
-            packMeta.objectCount !== objectRows.length ||
-            newObjects.size !== objectRows.length ||
-            !/^repos\/[a-z0-9-]{1,64}\/packs\/[a-z0-9-]{1,64}\.pack$/.test(
-              packMeta.key,
-            ) ||
-            !packMeta.key.endsWith(`/${packMeta.id}.pack`) ||
-            packMeta.idxKey !== packMeta.key.replace(/\.pack$/, ".idx")
-          )
-            return rejectAll("invalid pack metadata");
-          for (const row of objectRows)
-            if (invalidRow(row, packMeta.size))
-              return rejectAll("invalid object metadata");
-        }
-        // Fully peel annotated tags through new rows and stored objects.
-        const peeled = new Map<string, string>();
-        const peel = (oid: string): string | undefined => {
-          let current = oid;
-          for (let depth = 0; depth < MAX_TAG_DEPTH; depth++) {
-            const known = peeled.get(current);
-            if (known) return known;
-            const fresh = newObjects.get(current);
-            if (fresh) {
-              if (fresh.type !== "tag") return current;
-              if (!fresh.tagTarget) return undefined;
-              current = fresh.tagTarget;
-              continue;
-            }
-            const stored = this.object(current);
-            if (!stored) return undefined;
-            if (stored.type !== "tag") return current;
-            if (stored.peeledOid) return stored.peeledOid;
-            if (!stored.tagTarget) return undefined;
-            current = stored.tagTarget;
-          }
-          return undefined;
-        };
-        for (const row of objectRows) {
-          if (row.type !== "tag") continue;
-          const target = peel(row.oid);
-          if (target) peeled.set(row.oid, target);
-        }
-        const errors = new Map<string, string>();
-        const finalNames = new Set(
-          sql
-            .exec<{ name: string }>("SELECT name FROM refs")
-            .toArray()
-            .map((r) => r.name),
+      }
+    }
+    if (refPrefixes)
+      for (const update of refUpdates)
+        if (!refPrefixes.some((prefix) => update.name.startsWith(prefix)))
+          errors.set(update.name, "permission denied");
+    for (const name of finalNames) {
+      const components = name.split("/");
+      for (let i = 1; i < components.length; i++) {
+        if (finalNames.has(components.slice(0, i).join("/")))
+          return rejectAll("ref namespace conflict");
+      }
+    }
+    if (errors.size)
+      return refUpdates.map(({ name }) => ({
+        name,
+        ok: false,
+        message: errors.get(name) ?? "atomic push rejected",
+      }));
+    if (packMeta) {
+      sql.exec(
+        "INSERT INTO packs (id, key, idx_key, object_count, size, state) VALUES (?, ?, ?, ?, ?, ?)",
+        packMeta.id,
+        packMeta.key,
+        packMeta.idxKey,
+        packMeta.objectCount,
+        packMeta.size,
+        packMeta.state,
+      );
+      for (const row of objectRows)
+        sql.exec(
+          "INSERT INTO objects (oid, pack_id, offset, end_offset, type, tag_target, peeled_oid) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(oid) DO UPDATE SET tag_target = COALESCE(objects.tag_target, excluded.tag_target), peeled_oid = COALESCE(objects.peeled_oid, excluded.peeled_oid)",
+          row.oid,
+          packMeta.id,
+          row.offset,
+          row.endOffset,
+          row.type,
+          row.tagTarget ?? null,
+          peeled.get(row.oid) ?? null,
         );
-        for (const update of refUpdates) {
-          const current = sql
-            .exec<{ oid: string }>(
-              "SELECT oid FROM refs WHERE name = ?",
-              update.name,
-            )
-            .toArray()[0]?.oid;
-          if (update.newOid === ZERO_OID && !current)
-            errors.set(update.name, "ref does not exist");
-          else if ((current ?? ZERO_OID) !== update.oldOid)
-            errors.set(update.name, "stale old oid");
-          if (update.newOid === ZERO_OID) finalNames.delete(update.name);
-          else {
-            finalNames.add(update.name);
-            const object =
-              newObjects.get(update.newOid) ?? this.object(update.newOid);
-            if (!object) errors.set(update.name, "missing ref target");
-            else if (
-              update.name.startsWith("refs/heads/") &&
-              object.type !== "commit"
-            )
-              errors.set(update.name, "branch target is not a commit");
-            else if (object.type === "tag") {
-              const target = peel(update.newOid);
-              const final = target
-                ? (newObjects.get(target) ?? this.object(target))
-                : undefined;
-              if (!final || final.type === "tag")
-                errors.set(update.name, "missing fully peeled tag target");
-            }
-          }
+    }
+    for (const update of refUpdates) {
+      if (update.newOid === ZERO_OID)
+        sql.exec("DELETE FROM refs WHERE name = ?", update.name);
+      else
+        sql.exec(
+          "INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid",
+          update.name,
+          update.newOid,
+        );
+    }
+    return refUpdates.map(({ name }) => ({ name, ok: true }));
+  }
+
+  /** The stored result of a committed API operation, for replays. */
+  async getOperation(
+    actor: string,
+    key: string,
+  ): Promise<{ requestHash: string; result: CommitResult } | null> {
+    const row = this.ctx.storage.sql
+      .exec<{ request_hash: string; result: string }>(
+        "SELECT request_hash, result FROM operations WHERE actor = ? AND key = ?",
+        actor,
+        key,
+      )
+      .toArray()[0];
+    return row
+      ? { requestHash: row.request_hash, result: JSON.parse(row.result) }
+      : null;
+  }
+
+  /** Commits an API change set through the push transaction and records its
+   * idempotency entry atomically with the ref update. */
+  async commitApi(
+    packMeta: PackMeta,
+    objectRows: ObjectRow[],
+    update: RefUpdate,
+    refPrefixes: readonly string[] | null,
+    operation: {
+      actor: string;
+      key: string;
+      requestHash: string;
+      result: CommitResult;
+    },
+  ): Promise<CommitOutcome> {
+    try {
+      return this.ctx.storage.transactionSync((): CommitOutcome => {
+        const sql = this.ctx.storage.sql;
+        const prior = sql
+          .exec<{ request_hash: string; result: string }>(
+            "SELECT request_hash, result FROM operations WHERE actor = ? AND key = ?",
+            operation.actor,
+            operation.key,
+          )
+          .toArray()[0];
+        if (prior)
+          return prior.request_hash === operation.requestHash
+            ? { status: "replayed", result: JSON.parse(prior.result) }
+            : { status: "key_reused" };
+        const [result] = this.pushTransaction(
+          packMeta,
+          objectRows,
+          [update],
+          refPrefixes,
+        );
+        if (!result?.ok) {
+          const current =
+            sql
+              .exec<{ oid: string }>(
+                "SELECT oid FROM refs WHERE name = ?",
+                update.name,
+              )
+              .toArray()[0]?.oid ?? null;
+          if (result?.message === "permission denied")
+            return { status: "forbidden" };
+          if (
+            result?.message === "stale old oid" ||
+            result?.message === "ref does not exist"
+          )
+            return { status: "conflict", currentHead: current };
+          return { status: "rejected", message: result?.message ?? "rejected" };
         }
-        if (refPrefixes)
-          for (const update of refUpdates)
-            if (!refPrefixes.some((prefix) => update.name.startsWith(prefix)))
-              errors.set(update.name, "permission denied");
-        for (const name of finalNames) {
-          const components = name.split("/");
-          for (let i = 1; i < components.length; i++) {
-            if (finalNames.has(components.slice(0, i).join("/")))
-              return rejectAll("ref namespace conflict");
-          }
-        }
-        if (errors.size)
-          return refUpdates.map(({ name }) => ({
-            name,
-            ok: false,
-            message: errors.get(name) ?? "atomic push rejected",
-          }));
-        if (packMeta) {
-          sql.exec(
-            "INSERT INTO packs (id, key, idx_key, object_count, size, state) VALUES (?, ?, ?, ?, ?, ?)",
-            packMeta.id,
-            packMeta.key,
-            packMeta.idxKey,
-            packMeta.objectCount,
-            packMeta.size,
-            packMeta.state,
-          );
-          for (const row of objectRows)
-            sql.exec(
-              "INSERT INTO objects (oid, pack_id, offset, end_offset, type, tag_target, peeled_oid) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(oid) DO UPDATE SET tag_target = COALESCE(objects.tag_target, excluded.tag_target), peeled_oid = COALESCE(objects.peeled_oid, excluded.peeled_oid)",
-              row.oid,
-              packMeta.id,
-              row.offset,
-              row.endOffset,
-              row.type,
-              row.tagTarget ?? null,
-              peeled.get(row.oid) ?? null,
-            );
-        }
-        for (const update of refUpdates) {
-          if (update.newOid === ZERO_OID)
-            sql.exec("DELETE FROM refs WHERE name = ?", update.name);
-          else
-            sql.exec(
-              "INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid",
-              update.name,
-              update.newOid,
-            );
-        }
-        return refUpdates.map(({ name }) => ({ name, ok: true }));
+        sql.exec(
+          "INSERT INTO operations (actor, key, request_hash, result, created_at) VALUES (?, ?, ?, ?, ?)",
+          operation.actor,
+          operation.key,
+          operation.requestHash,
+          JSON.stringify(operation.result),
+          Date.now(),
+        );
+        return { status: "committed", result: operation.result };
       });
     } catch {
-      return rejectAll("repository transaction failed");
+      return { status: "rejected", message: "repository transaction failed" };
     }
+  }
+
+  /** The current commit of a ref, or null. */
+  async refOid(name: string): Promise<string | null> {
+    return (
+      this.ctx.storage.sql
+        .exec<{ oid: string }>("SELECT oid FROM refs WHERE name = ?", name)
+        .toArray()[0]?.oid ?? null
+    );
   }
 
   /** Peels a stored tag through stored objects only. */

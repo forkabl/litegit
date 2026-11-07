@@ -1,3 +1,4 @@
+import { getFile, getOperation, getRefs, postCommit } from "./agent-api";
 import { bearerCredential, principalFor } from "./auth";
 import { jsonError, methodNotAllowed } from "./errors";
 import { REPO_ID } from "./git/types";
@@ -63,6 +64,7 @@ async function jsonBody(
 export async function repositoryApi(
   request: Request,
   env: Env,
+  ctx: ExecutionContext,
   pathname: string,
 ): Promise<Response> {
   const segments = pathname.slice("/api/v1/repos".length).split("/");
@@ -95,6 +97,23 @@ export async function repositoryApi(
     return (await repo.getRefs())
       ? Response.json(describe())
       : notFound("Repository not found");
+  }
+  // Agent API: any token of the repository may read; commits need write.
+  if (rest.length === 1 && rest[0] === "refs") {
+    if (request.method !== "GET") return methodNotAllowed("GET");
+    return getRefs(repo);
+  }
+  if (rest.length === 1 && rest[0] === "files") {
+    if (request.method !== "GET") return methodNotAllowed("GET");
+    return getFile(request, id, repo, env);
+  }
+  if (rest.length === 1 && rest[0] === "commits") {
+    if (request.method !== "POST") return methodNotAllowed("POST");
+    return postCommit(request, id, repo, principal, env, ctx);
+  }
+  if (rest.length === 2 && rest[0] === "operations") {
+    if (request.method !== "GET") return methodNotAllowed("GET");
+    return getOperation(repo, principal, rest[1] ?? "");
   }
   // Every remaining route manages the repository and needs the admin token.
   if (principal.kind !== "admin") return forbidden();
