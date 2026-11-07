@@ -34,3 +34,8 @@ run = [
 description = "Run the local or remote acceptance suite"
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs"]
+
+[tasks."e2e:git"]
+description = "Run only the Git checks against a local or remote Worker"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Git:"]
