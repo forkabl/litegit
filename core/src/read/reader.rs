@@ -9,85 +9,58 @@ struct Frame {
     meta: Meta,
 }
 impl Engine {
-    fn window(&self, pack: usize, offset: u64) -> Option<usize> {
+    pub(super) fn window(&self, pack: usize, offset: u64) -> Option<usize> {
         self.windows.iter().position(|w| {
             w.pack == pack && offset >= w.offset && offset < w.offset + w.bytes.len() as u64
         })
     }
-    async fn fill_windows(&mut self, loc: Loc, position: u64, end: u64) -> Result<()> {
-        let mut planned: Vec<(usize, u64, usize)> = Vec::with_capacity(RANGE_BATCH);
-        let add = |planned: &mut Vec<(usize, u64, usize)>, pack: usize, offset: u64| {
-            let offset = offset / WINDOW as u64 * WINDOW as u64;
-            let length = (self.packs[pack].end.saturating_sub(offset)).min(WINDOW as u64) as usize;
-            if length > 0
-                && !planned.iter().any(|p| p.0 == pack && p.1 == offset)
-                && !self
-                    .windows
-                    .iter()
-                    .any(|w| w.pack == pack && w.offset == offset && w.bytes.len() >= length)
-            {
-                planned.push((pack, offset, length));
-            }
-        };
-        let mut offset = position / WINDOW as u64 * WINDOW as u64;
-        while offset < end && planned.len() < RANGE_BATCH {
-            add(&mut planned, loc.pack, offset);
-            offset += WINDOW as u64;
-        }
-        // Prefetch other already-looked-up objects in the current frontier.
-        for id in &self.queue[self.cursor..] {
-            if planned.len() == RANGE_BATCH {
-                break;
-            }
-            if let Some(next) = self.nodes[*id as usize].loc {
-                add(&mut planned, next.pack, next.offset);
-            }
-        }
-        if planned.is_empty() {
+    pub(super) async fn fill_windows(&mut self, loc: Loc, position: u64, _end: u64) -> Result<()> {
+        let offset = position / WINDOW as u64 * WINDOW as u64;
+        let end = self.packs[loc.pack].end.min(offset + WINDOW as u64);
+        let existing = self
+            .windows
+            .iter()
+            .position(|w| w.pack == loc.pack && w.offset == offset);
+        let have = existing.map_or(0, |i| self.windows[i].bytes.len());
+        let start = offset + have as u64;
+        if end <= start || position < start {
             return Err(Error::new(C::HostRange, "range planning made no progress"));
         }
-        let ranges = planned
-            .iter()
-            .map(|(pack, offset, length)| Range {
-                pack_id: self.packs[*pack].id.clone(),
-                offset: *offset,
-                length: *length,
-            })
-            .collect();
+        // Growing lookup knowledge extends a cached window instead of rereading its prefix.
+        let length = (end - start) as usize;
+        let ranges = vec![Range {
+            pack_id: self.packs[loc.pack].id.clone(),
+            offset: start,
+            length,
+        }];
         let Answer::Ranges(bytes) = self.io.request(Request::Ranges { ranges }).await else {
             return Err(Error::new(C::InvalidState, "unexpected range answer"));
         };
         self.summary.range_batches += 1;
-        self.summary.range_requests += planned.len() as u64;
+        self.summary.range_requests += 1;
         self.summary.range_bytes = self
             .summary
             .range_bytes
             .checked_add(bytes.len() as u64)
             .filter(|n| *n <= self.limits.max_expanded_bytes)
             .ok_or_else(|| Error::new(C::WorkLimit, "range byte budget exceeded"))?;
-        let mut cursor = 0;
-        for (pack, offset, length) in planned {
-            if let Some(slot) = self
-                .windows
-                .iter()
-                .position(|w| w.pack == pack && w.offset == offset)
-            {
-                let window = self.windows.remove(slot);
-                self.memory.drop_vec(window.bytes);
-            }
+        let mut window = if let Some(slot) = existing {
+            self.windows.remove(slot)
+        } else {
             if self.windows.len() == WINDOWS {
                 let window = self.windows.remove(0);
                 self.memory.drop_vec(window.bytes);
             }
-            let mut window = self.allocate(length)?;
-            window.copy_from_slice(&bytes[cursor..cursor + length]);
-            cursor += length;
-            self.windows.push(Window {
-                pack,
+            let mut data = self.allocate(WINDOW)?;
+            data.clear();
+            Window {
+                pack: loc.pack,
                 offset,
-                bytes: window,
-            });
-        }
+                bytes: data,
+            }
+        };
+        window.bytes.extend_from_slice(&bytes);
+        self.windows.push(window);
         Ok(())
     }
     pub(super) async fn raw(&mut self, loc: Loc) -> Result<Vec<u8>> {
@@ -95,7 +68,7 @@ impl Engine {
         let limit = self
             .limits
             .max_object_bytes
-            .checked_add(WINDOW)
+            .checked_add(CHUNK)
             .ok_or_else(|| Error::new(C::ObjectTooLarge, "entry size overflow"))?;
         let span = loc
             .end
@@ -127,7 +100,11 @@ impl Engine {
         }
         Ok(bytes)
     }
-    async fn read_entry(&mut self, loc: Loc) -> Result<(Header, Meta, Vec<u8>, Loc)> {
+    async fn read_entry(
+        &mut self,
+        loc: Loc,
+        materializing_kind: Option<Kind>,
+    ) -> Result<(Header, Meta, Vec<u8>, Loc)> {
         let prefix_end = loc.offset.checked_add(32).unwrap_or(loc.end).min(loc.end);
         let prefix = self
             .raw(Loc {
@@ -137,6 +114,16 @@ impl Engine {
             })
             .await?;
         let entry = entry_header(&prefix, loc.offset)?;
+        let blob = materializing_kind == Some(Kind::Blob) || entry.header == Header::Blob;
+        if blob && self.walking {
+            return Err(Error::new(
+                C::HostLookup,
+                "blob cannot be inflated during graph walk",
+            ));
+        }
+        if blob {
+            self.summary.blob_inflations += 1;
+        }
         let header_len = (entry.data_offset - loc.offset) as usize;
         if entry.decompressed_size > self.limits.max_object_bytes as u64 {
             return Err(Error::new(
@@ -193,7 +180,7 @@ impl Engine {
             if let Some(window) = window {
                 self.windows.push(window);
             }
-            if offset - loc.offset > self.limits.max_object_bytes as u64 + WINDOW as u64 {
+            if offset - loc.offset > self.limits.max_object_bytes as u64 + CHUNK as u64 {
                 return Err(Error::new(
                     C::ObjectTooLarge,
                     "compressed entry exceeds object limit plus 64 KiB",
@@ -271,7 +258,7 @@ impl Engine {
                 }
                 break;
             }
-            let (header, meta, data, actual) = self.read_entry(loc).await?;
+            let (header, meta, data, actual) = self.read_entry(loc, start.kind).await?;
             let kind = match header {
                 Header::Commit => Some(Kind::Commit),
                 Header::Tree => Some(Kind::Tree),
@@ -334,7 +321,7 @@ impl Engine {
         }
         while let Some(frame) = path.pop() {
             self.step()?;
-            let (_, mut meta, program, actual) = self.read_entry(frame.loc).await?;
+            let (_, mut meta, program, actual) = self.read_entry(frame.loc, start.kind).await?;
             if meta.encoded_hash != frame.meta.encoded_hash {
                 return Err(Error::new(
                     C::RangeChecksum,

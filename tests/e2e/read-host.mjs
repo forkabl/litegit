@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -18,6 +19,10 @@ const wasm = initSync({
 let peak = wasm.memory.buffer.byteLength;
 const sample = () => {
   peak = Math.max(peak, wasm.memory.buffer.byteLength);
+  assert.ok(
+    peak <= 64 * 1024 * 1024,
+    `Wasm linear memory exceeded 64 MiB: ${peak}`,
+  );
 };
 const started = performance.now();
 let generator;
@@ -72,6 +77,7 @@ try {
     sample();
   }
 } catch (error) {
+  sample();
   let typed;
   try {
     typed = JSON.parse(error);

@@ -1,10 +1,7 @@
 #[path = "read-pack/store.rs"]
 mod store;
 use litegit_core::read::{Error, ErrorCode as C, Event, Generator, Limits, Request, Result};
-use std::{
-    io::{Read, Seek, SeekFrom, Write},
-    path::Path,
-};
+use std::{io::Write, path::Path};
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--table") {
@@ -51,16 +48,7 @@ fn run() -> Result<()> {
                 generator.provide_lookup(&rows)?;
             }
             Event::Request(Request::Ranges { ranges }) => {
-                let mut bytes = Vec::new();
-                for range in ranges {
-                    let mut file = std::fs::File::open(dir.join(format!("{}.pack", range.pack_id)))
-                        .map_err(store::io)?;
-                    file.seek(SeekFrom::Start(range.offset))
-                        .map_err(store::io)?;
-                    let start = bytes.len();
-                    bytes.resize(start + range.length, 0);
-                    file.read_exact(&mut bytes[start..]).map_err(store::io)?;
-                }
+                let mut bytes = store::ranges(dir, ranges)?;
                 if fault == Some("short") {
                     bytes.pop();
                 }

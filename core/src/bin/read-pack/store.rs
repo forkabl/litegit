@@ -145,3 +145,16 @@ pub fn inventory(dir: &Path) -> Result<Table> {
     }
     Ok(table)
 }
+
+pub fn ranges(dir: &Path, ranges: Vec<litegit_core::read::Range>) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for range in ranges {
+        let mut file =
+            std::fs::File::open(dir.join(format!("{}.pack", range.pack_id))).map_err(io)?;
+        file.seek(SeekFrom::Start(range.offset)).map_err(io)?;
+        let start = bytes.len();
+        bytes.resize(start + range.length, 0);
+        file.read_exact(&mut bytes[start..]).map_err(io)?;
+    }
+    Ok(bytes)
+}

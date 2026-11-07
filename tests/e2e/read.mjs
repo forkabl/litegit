@@ -9,13 +9,26 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+import { verifyObjectAccess } from "./read-objects.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 process.chdir(root);
 const artifacts = join(root, "core/target/e2e-read/run");
+const { values } = parseArgs({
+  options: { "reuse-corpus": { type: "string" } },
+});
+const reuse = values["reuse-corpus"]
+  ? resolve(values["reuse-corpus"])
+  : undefined;
+assert.ok(
+  !reuse || (reuse !== artifacts && !reuse.startsWith(`${artifacts}/`)),
+  "Frozen corpus must be outside the output directory",
+);
 await rm(artifacts, { recursive: true, force: true });
 await mkdir(artifacts, { recursive: true });
 const core = join(root, "core/target/e2e-core");
@@ -248,6 +261,36 @@ async function verify(
     ]);
     assert.equal(result.code, 0, `${name}/${runtime}: ${result.stderr}`);
     const summary = json(result.stdout);
+    if (runtime === "wasm")
+      assert.ok(
+        summary.peak_wasm_memory <= 64 * 1024 * 1024,
+        `${name}: Wasm memory ceiling`,
+      );
+    assert.ok(
+      summary.peak_tracked_memory <= 56 * 1024 * 1024,
+      `${name}: tracked memory ceiling`,
+    );
+    if (name.endsWith("-clone") && report)
+      assert.equal(
+        summary.blob_inflations,
+        0,
+        "Full clones must not inflate blobs",
+      );
+    if (name === "git-history-clone") {
+      assert.ok(
+        summary.lookup_requests + summary.range_requests <= 150,
+        "Git clone exceeds 150 total storage/RPC requests",
+      );
+      assert.ok(
+        summary.range_bytes <= summary.output_bytes * 1.5,
+        "Git clone exceeds 1.5x read amplification",
+      );
+    }
+    if (name === "git-history-incremental")
+      assert.ok(
+        summary.range_bytes <= summary.output_bytes * 2,
+        "Git incremental exceeds 2x read amplification",
+      );
     const recipient = await bare(join(artifacts, `${name}.${runtime}.git`));
     if (haves.length) {
       const baseline = join(artifacts, `${name}.${runtime}.baseline.pack`);
@@ -311,64 +354,87 @@ async function verify(
     `PASS ${name}: native + Wasm, strict index/fsck and exact object set`,
   );
 }
-console.log("Preparing reader corpora from existing indexer fixtures...");
-const history = await bare(join(artifacts, "git-history.git"));
-const historyExport = join(artifacts, "git-history.export");
-await git(
-  join(core, "cache/git"),
-  [
-    "fast-export",
-    "--signed-tags=strip",
-    "--tag-of-filtered-object=rewrite",
-    "--all",
-  ],
-  { output: historyExport },
-);
-await git(history, ["fast-import", "--quiet"], { inputFile: historyExport });
-const unrelatedHave = await text(history, [
-  "rev-parse",
-  "refs/tags/v2.51.0^{commit}",
-]);
-const older = (
-  await text(history, [
-    "rev-list",
-    "--first-parent",
-    "refs/tags/v2.52.0^{commit}",
-  ])
-)
-  .split("\n")
-  .at(-1);
-await git(history, [
-  "update-ref",
-  "refs/heads/main",
-  await text(history, ["rev-parse", "refs/tags/v2.52.0^{commit}"]),
-]);
-await git(history, ["symbolic-ref", "HEAD", "refs/heads/main"]);
-await git(history, ["repack", "-adb", "--write-bitmap-index"]);
-const gitHistory = { repo: history, haves: [older] };
-const blobSnapshots = await snapshotPair(
-  "incompressible",
-  join(core, "run/blob-repo"),
-  "HEAD",
-  "HEAD",
-);
-const corpora = [
-  { name: "forkabl", repo: root },
-  { name: "limitless", repo: "/Users/arhmjn/projects/forkabl/limitless" },
-  { name: "delta-heavy", repo: join(core, "run/delta-repo") },
-  { name: "incompressible", ...blobSnapshots },
-  { name: "git-history", ...gitHistory },
-];
+let history, unrelatedHave, corpora;
+if (reuse) {
+  console.log("Reusing frozen reader corpora...");
+  const previous = JSON.parse(
+    await readFile(join(reuse, "results.json"), "utf8"),
+  );
+  corpora = previous.manifest.map((corpus) => ({
+    ...corpus,
+    repo: corpus.repo.startsWith(artifacts)
+      ? corpus.repo.replace(artifacts, reuse)
+      : corpus.repo,
+    directory: join(reuse, `${corpus.name}-store`),
+  }));
+  history = corpora.find((corpus) => corpus.name === "git-history").repo;
+  unrelatedHave = await text(history, [
+    "rev-parse",
+    "refs/tags/v2.51.0^{commit}",
+  ]);
+} else {
+  console.log("Preparing reader corpora from existing indexer fixtures...");
+  history = await bare(join(artifacts, "git-history.git"));
+  const historyExport = join(artifacts, "git-history.export");
+  await git(
+    join(core, "cache/git"),
+    [
+      "fast-export",
+      "--signed-tags=strip",
+      "--tag-of-filtered-object=rewrite",
+      "--all",
+    ],
+    { output: historyExport },
+  );
+  await git(history, ["fast-import", "--quiet"], { inputFile: historyExport });
+  unrelatedHave = await text(history, [
+    "rev-parse",
+    "refs/tags/v2.51.0^{commit}",
+  ]);
+  const older = (
+    await text(history, [
+      "rev-list",
+      "--first-parent",
+      "refs/tags/v2.52.0^{commit}",
+    ])
+  )
+    .split("\n")
+    .at(-1);
+  await git(history, [
+    "update-ref",
+    "refs/heads/main",
+    await text(history, ["rev-parse", "refs/tags/v2.52.0^{commit}"]),
+  ]);
+  await git(history, ["symbolic-ref", "HEAD", "refs/heads/main"]);
+  await git(history, ["repack", "-adb", "--write-bitmap-index"]);
+  const gitHistory = { repo: history, haves: [older] };
+  const blobSnapshots = await snapshotPair(
+    "incompressible",
+    join(core, "run/blob-repo"),
+    "HEAD",
+    "HEAD",
+  );
+  corpora = [
+    { name: "forkabl", repo: root },
+    { name: "limitless", repo: "/Users/arhmjn/projects/forkabl/limitless" },
+    { name: "delta-heavy", repo: join(core, "run/delta-repo") },
+    { name: "incompressible", ...blobSnapshots },
+    { name: "git-history", ...gitHistory },
+  ];
+}
 const prepared = [];
 for (const corpus of corpora) {
-  const sourceRefs = await refs(corpus.repo);
+  const sourceRefs = corpus.sourceRefs ?? (await refs(corpus.repo));
   const wants = [...new Set(sourceRefs.map((r) => r.oid))];
   const haves =
     corpus.haves ??
     (await text(corpus.repo, ["rev-list", "--max-count=6", "HEAD"]))
       .split("\n")
       .slice(-1);
-  const directory = await stored(corpus.name, corpus.repo, wants);
+  const directory =
+    corpus.directory ?? (await stored(corpus.name, corpus.repo, wants));
+  // Match normal preparation (stored() builds this inventory before timing).
+  if (reuse) await command(native, ["--table", directory]);
   prepared.push({ ...corpus, sourceRefs, directory, wants, haves });
   manifest.push({ ...corpus, sourceRefs, haves });
   await verify(`${corpus.name}-clone`, corpus.repo, directory, sourceRefs, []);
@@ -511,12 +577,27 @@ for (const [name, fault, limits, expected] of [
   }
   console.log(`PASS ${name}: typed ${expected} in native + Wasm`);
 }
+const objectAccess = await verifyObjectAccess({
+  root,
+  artifacts,
+  command,
+  git,
+  text,
+  stored,
+  prepared,
+  author,
+});
+checks += objectAccess.checks;
 const sourceManifest = JSON.parse(
   await readFile(join(core, "run/results.json"), "utf8"),
 ).manifest;
 await writeFile(
   join(artifacts, "results.json"),
-  JSON.stringify({ checks, sourceManifest, manifest, rows }, null, 2),
+  JSON.stringify(
+    { checks, sourceManifest, manifest, rows, objectAccess },
+    null,
+    2,
+  ),
 );
 console.table(
   rows.map((r) => ({
@@ -534,6 +615,8 @@ console.table(
       : "-",
     "tracked MiB": (r.peak_tracked_memory / 2 ** 20).toFixed(2),
     "copy/delta/full": `${r.copied_full}/${r.copied_delta}/${r.recompressed}`,
+    "blob inflations": r.blob_inflations,
+    "blob fallbacks": r.recompressed_blobs,
   })),
 );
 console.log(
