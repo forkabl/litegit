@@ -34,3 +34,11 @@ run = [
 description = "Run the local or remote acceptance suite"
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs"]
+
+[tasks."e2e:core"]
+description = "Compare native and Node Wasm pack indexes against Git, including hostile packs"
+depends = ["build:core"]
+run = [
+  "cargo build --manifest-path core/Cargo.toml --locked --release --bin index-pack",
+  "node tests/e2e/core.mjs",
+]

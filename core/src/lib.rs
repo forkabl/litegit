@@ -1,3 +1,6 @@
+mod bindings;
+pub mod pack;
+
 use sha1::{Digest, Sha1};
 use wasm_bindgen::prelude::*;
 
