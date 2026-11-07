@@ -1,5 +1,6 @@
 import { initSync, PackGenerator } from "../../../core/pkg/litegit_core.js";
 import coreModule from "../../../core/pkg/litegit_core_bg.wasm";
+import { S3Client } from "../s3";
 import type { PackSource } from "./pack";
 import { PackReadHost, type Range, type Repo } from "./pack-read-host";
 import { PackGenerationError } from "./types";
@@ -17,6 +18,22 @@ export class S3PackSource implements PackSource {
     private readonly env: Env,
     private readonly repo: Repo,
   ) {}
+  async fullClone(
+    wants: readonly string[],
+  ): Promise<ReadableStream<Uint8Array> | null> {
+    const candidate = await this.repo.clonePack([...wants]);
+    if (!candidate) return null;
+    const response = await new S3Client(this.env).request("GET", candidate.key);
+    if (
+      !response.ok ||
+      !response.body ||
+      Number(response.headers.get("content-length")) !== candidate.size
+    ) {
+      await response.body?.cancel();
+      throw new PackGenerationError("Stored clone pack unavailable");
+    }
+    return response.body;
+  }
   async generate(
     wants: readonly string[],
     haves: readonly string[],
@@ -29,6 +46,7 @@ export class S3PackSource implements PackSource {
         JSON.stringify(wants),
         JSON.stringify(haves),
         JSON.stringify({
+          max_compressed_bytes: 2 ** 31 - 1,
           max_objects: Math.min(
             100000,
             Math.max(count, wants.length + haves.length, 1),
@@ -100,5 +118,46 @@ export class S3PackSource implements PackSource {
       },
       { highWaterMark: 0 },
     );
+  }
+}
+
+/** Counts the reachable closure without reading or inflating blob payloads.
+ * Only used before marking a stored pack eligible for the clone fast path. */
+export async function reachableObjectCount(
+  repoId: string,
+  env: Env,
+  repo: Repo,
+  tips: readonly string[],
+  requestBudget: number,
+): Promise<{ objects: number; s3Requests: number; s3ReadBytes: number }> {
+  const count = await repo.packReadObjectCount();
+  const host = new PackReadHost(repoId, env, repo, { requestBudget });
+  const generator = new PackGenerator(
+    JSON.stringify(tips),
+    "[]",
+    JSON.stringify({
+      max_objects: Math.min(100000, Math.max(count, tips.length, 1)),
+      max_compressed_bytes: 2 ** 31 - 1,
+    }),
+    true,
+  );
+  try {
+    for (;;) {
+      const event: Event = JSON.parse(generator.next_event());
+      if (event.kind === "lookup")
+        generator.provide_lookup(await host.lookup(event.oids));
+      else if (event.kind === "ranges")
+        generator.provide_ranges(await host.ranges(event.ranges));
+      else if (event.kind === "done")
+        return {
+          objects: Number(event.summary.objects),
+          s3Requests: host.s3Requests,
+          s3ReadBytes: host.s3ReadBytes,
+        };
+      else throw new PackGenerationError("Unexpected count-only output");
+    }
+  } finally {
+    generator.free();
+    host.close();
   }
 }

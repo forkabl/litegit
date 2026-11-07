@@ -36,6 +36,9 @@ export interface PackIngest {
   ingest(stream: ReadableStream<Uint8Array>): Promise<IngestedPack>;
 }
 export interface PackSource {
+  fullClone?(
+    wants: readonly string[],
+  ): Promise<ReadableStream<Uint8Array> | null>;
   generate(
     wants: readonly string[],
     haves: readonly string[],

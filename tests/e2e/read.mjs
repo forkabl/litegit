@@ -239,20 +239,25 @@ async function verify(
   bitmap = false,
 ) {
   const wants = [...new Set(sourceRefs.map((ref) => ref.oid))];
-  const expected = new Set(
-    (
+  async function closure(roots) {
+    if (!roots.length) return [];
+    return (
       await text(source, [
         "rev-list",
         "--objects",
         "--no-object-names",
         ...(bitmap ? ["--use-bitmap-index"] : []),
-        ...wants,
-        ...(haves.length ? ["--not", ...haves] : []),
+        ...roots,
       ])
     )
       .split("\n")
-      .filter(Boolean),
-  );
+      .filter(Boolean);
+  }
+  // Revision-pruned walks can include trees already reachable from a have,
+  // especially with unrelated want roots. Subtract complete object closures.
+  const [wanted, known] = await Promise.all([closure(wants), closure(haves)]);
+  const expected = new Set(wanted);
+  for (const oid of known) expected.delete(oid);
   for (const runtime of ["native", "wasm"]) {
     const output = join(artifacts, `${name}.${runtime}.pack`);
     const result = await generate(runtime, directory, output, wants, [
@@ -377,7 +382,7 @@ if (reuse) {
   history = await bare(join(artifacts, "git-history.git"));
   const historyExport = join(artifacts, "git-history.export");
   await git(
-    join(core, "cache/git"),
+    join(core, "cache/git-v2.51.0-v2.52.0"),
     [
       "fast-export",
       "--signed-tags=strip",

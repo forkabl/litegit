@@ -1,5 +1,13 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  type CompactJob,
+  type CompactMode,
+  type CompactRow,
+  MAX_MERGED_BYTES,
+  PACK_THRESHOLD,
+  selectPacks,
+} from "./compaction-policy";
+import {
   MAX_NEGOTIATION_IDS,
   MAX_REF_UPDATES,
   type ObjectLocation,
@@ -55,6 +63,11 @@ const MIGRATIONS = [
   `CREATE TABLE operations (actor TEXT NOT NULL, key TEXT NOT NULL,
      request_hash TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL,
      PRIMARY KEY (actor, key));`,
+  `ALTER TABLE repository ADD COLUMN repo_id TEXT;
+   ALTER TABLE repository ADD COLUMN ref_version INTEGER NOT NULL DEFAULT 0;
+   CREATE TABLE compaction_jobs (id TEXT PRIMARY KEY, state TEXT NOT NULL, payload TEXT NOT NULL);
+   CREATE TABLE compaction_rows (oid TEXT PRIMARY KEY, offset INTEGER NOT NULL, end_offset INTEGER NOT NULL);
+   CREATE TABLE clone_pack (singleton INTEGER PRIMARY KEY CHECK(singleton=1), pack_id TEXT NOT NULL, ref_version INTEGER NOT NULL);`,
 ];
 
 /** The 201 body of an API commit, stored for replays and operation lookups. */
@@ -70,7 +83,11 @@ export type CommitOutcome =
   | { status: "key_reused" | "forbidden" }
   | { status: "conflict"; currentHead: string | null }
   | { status: "rejected"; message: string };
-const DEV_FAULTS = new Set(["drop_response_after_commit"]);
+const DEV_FAULTS = new Set([
+  "drop_response_after_commit",
+  "compact_pause_before_swap",
+  "compact_release",
+]);
 
 export type RestorePreparation =
   | { ok: true; bookmark: string; undoBookmark: string }
@@ -142,8 +159,10 @@ export class Repository extends DurableObject<Env> {
     });
   }
 
-  async create(): Promise<boolean> {
-    return this.ctx.storage.transactionSync(
+  async create(id?: string): Promise<boolean> {
+    if (id && !/^[a-z0-9-]{1,64}$/.test(id))
+      throw new Error("Invalid repository ID");
+    const created = this.ctx.storage.transactionSync(
       () =>
         this.ctx.storage.sql
           .exec(
@@ -151,6 +170,12 @@ export class Repository extends DurableObject<Env> {
           )
           .toArray().length === 1,
     );
+    if (id)
+      this.ctx.storage.sql.exec(
+        "UPDATE repository SET repo_id = COALESCE(repo_id, ?) WHERE singleton = 1",
+        id,
+      );
+    return created;
   }
 
   async getRefs(): Promise<RepositoryRefs | null> {
@@ -264,9 +289,11 @@ export class Repository extends DurableObject<Env> {
     refPrefixes: readonly string[] | null = null,
   ): Promise<RefResult[]> {
     try {
-      return this.ctx.storage.transactionSync(() =>
+      const result = this.ctx.storage.transactionSync(() =>
         this.pushTransaction(packMeta, objectRows, refUpdates, refPrefixes),
       );
+      if (result.every((row) => row.ok)) await this.scheduleAfterWrite();
+      return result;
     } catch {
       return refUpdates.map(({ name }) => ({
         name,
@@ -442,6 +469,10 @@ export class Repository extends DurableObject<Env> {
           update.newOid,
         );
     }
+    sql.exec(
+      "UPDATE repository SET ref_version = ref_version + 1 WHERE singleton = 1",
+    );
+    sql.exec("DELETE FROM clone_pack");
     return refUpdates.map(({ name }) => ({ name, ok: true }));
   }
 
@@ -477,7 +508,7 @@ export class Repository extends DurableObject<Env> {
     },
   ): Promise<CommitOutcome> {
     try {
-      return this.ctx.storage.transactionSync((): CommitOutcome => {
+      const result = this.ctx.storage.transactionSync((): CommitOutcome => {
         const sql = this.ctx.storage.sql;
         const prior = sql
           .exec<{ request_hash: string; result: string }>(
@@ -523,6 +554,8 @@ export class Repository extends DurableObject<Env> {
         );
         return { status: "committed", result: operation.result };
       });
+      if (result.status === "committed") await this.scheduleAfterWrite();
+      return result;
     } catch {
       return { status: "rejected", message: "repository transaction failed" };
     }
@@ -556,6 +589,352 @@ export class Repository extends DurableObject<Env> {
         .exec("SELECT 1 FROM repository WHERE singleton = 1")
         .toArray().length === 1
     );
+  }
+
+  private async scheduleAfterWrite() {
+    try {
+      await this.scheduleAutomatic();
+    } catch {
+      console.error(JSON.stringify({ event: "compaction-schedule-failed" }));
+    }
+  }
+
+  private job(id?: string): CompactJob | null {
+    const row = id
+      ? this.ctx.storage.sql
+          .exec<{ payload: string }>(
+            "SELECT payload FROM compaction_jobs WHERE id = ?",
+            id,
+          )
+          .toArray()[0]
+      : this.ctx.storage.sql
+          .exec<{ payload: string }>(
+            "SELECT payload FROM compaction_jobs ORDER BY rowid DESC LIMIT 1",
+          )
+          .toArray()[0];
+    return row ? (JSON.parse(row.payload) as CompactJob) : null;
+  }
+  private saveJob(job: CompactJob) {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO compaction_jobs(id,state,payload) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,payload=excluded.payload",
+      job.id,
+      job.state,
+      JSON.stringify(job),
+    );
+  }
+  async compactionStatus(id?: string) {
+    return {
+      job: this.job(id),
+      packs: await this.listPacks(),
+      cloneReady:
+        this.ctx.storage.sql
+          .exec(
+            "SELECT 1 FROM clone_pack JOIN packs ON packs.id=clone_pack.pack_id JOIN repository ON repository.singleton=1 WHERE packs.state='live' AND clone_pack.ref_version=repository.ref_version AND (SELECT COUNT(*) FROM packs WHERE state='live')=1",
+          )
+          .toArray().length === 1,
+      retired: this.ctx.storage.sql
+        .exec<{ count: number }>(
+          "SELECT COUNT(*) AS count FROM packs WHERE state='retired'",
+        )
+        .one().count,
+    };
+  }
+  async requestCompaction(
+    mode: CompactMode,
+    automatic = false,
+  ): Promise<CompactJob> {
+    const job = this.ctx.storage.transactionSync(() => {
+      if (!this.exists()) throw new Error("Repository not found");
+      const current = this.job();
+      if (
+        current &&
+        ["queued", "running"].includes(current.state) &&
+        current.until > Date.now()
+      )
+        return current;
+      const packs = this.livePacks();
+      const sources = selectPacks(packs, mode);
+      const row = this.ctx.storage.sql
+        .exec<{ repo_id: string | null; ref_version: number }>(
+          "SELECT repo_id,ref_version FROM repository WHERE singleton=1",
+        )
+        .one();
+      const repoId = row.repo_id ?? packs[0]?.key.split("/")[1];
+      if (!repoId) throw new Error("Repository identity unavailable");
+      const tips = this.ctx.storage.sql
+        .exec<{ oid: string }>("SELECT DISTINCT oid FROM refs")
+        .toArray()
+        .map((r) => r.oid);
+      const created: CompactJob = {
+        id: crypto.randomUUID(),
+        repoId,
+        mode,
+        state: sources.length ? "queued" : "noop",
+        phase: sources.length ? "queued" : "complete",
+        sources,
+        tips,
+        refVersion: row.ref_version,
+        until: Date.now() + 20 * 60_000,
+        attempt: 0,
+        dispatches: 0,
+        fence: "",
+        createdAt: Date.now(),
+      };
+      this.saveJob(created);
+      return created;
+    });
+    if (job.state === "queued") {
+      const at = Date.now() + (automatic ? 2000 : 50);
+      const scheduled = await this.ctx.storage.getAlarm();
+      // Sustained pushes must not turn the queue delay into an endless debounce.
+      if (scheduled === null || at < scheduled)
+        await this.ctx.storage.setAlarm(at);
+    }
+    return job;
+  }
+  private async scheduleAutomatic(continuePolicy = false) {
+    const packs = await this.listPacks();
+    if (
+      (packs.length > PACK_THRESHOLD || continuePolicy) &&
+      selectPacks(packs, "geometric").length
+    )
+      await this.requestCompaction("geometric", true);
+  }
+  async alarm(): Promise<void> {
+    const job = this.job();
+    if (!job || !["queued", "running"].includes(job.state)) return;
+    if (job.state === "running" && job.until > Date.now()) {
+      await this.ctx.storage.setAlarm(job.until);
+      return;
+    }
+    if (job.state === "running") {
+      job.state = "queued";
+      this.saveJob(job);
+    }
+    job.dispatches = (job.dispatches ?? 0) + 1;
+    if (job.dispatches > 3) {
+      job.state = "failed";
+      job.error = "Worker dispatch retry limit";
+      this.saveJob(job);
+      return;
+    }
+    this.saveJob(job);
+    try {
+      // Await the Worker response: heavy computation is elsewhere, while this
+      // object remains free to process pushes at fetch/RPC await boundaries.
+      const response = await this.env.COMPACTION_WORKER.fetch(
+        `https://internal/_internal/compact/${job.repoId}/${job.id}`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${this.env.ADMIN_TOKEN}` },
+        },
+      );
+      await response.body?.cancel();
+      if (!response.ok) throw new Error("Compaction Worker failed");
+    } catch {
+      console.error(
+        JSON.stringify({ event: "compaction-dispatch-failed", job: job.id }),
+      );
+      const latest = this.job(job.id);
+      if (latest && ["queued", "running"].includes(latest.state)) {
+        if (latest.attempt >= 3) {
+          latest.state = "failed";
+          latest.error = "Worker dispatch failed";
+          this.saveJob(latest);
+        } else await this.ctx.storage.setAlarm(Date.now() + 30_000);
+      }
+    }
+  }
+  async claimCompaction(id: string, claim: string): Promise<CompactJob | null> {
+    const job = this.job(id);
+    if (job?.state === "running" && job.fence === claim) return job;
+    if (
+      !job ||
+      (job.state !== "queued" &&
+        !(job.state === "running" && job.until <= Date.now()))
+    )
+      return null;
+    job.state = "running";
+    job.phase = "merging";
+    job.fence = claim;
+    job.attempt++;
+    job.until = Date.now() + 20 * 60_000;
+    this.saveJob(job);
+    return job;
+  }
+  async compactionPhase(
+    id: string,
+    fence: string,
+    phase: string,
+  ): Promise<boolean> {
+    const job = this.job(id);
+    if (job?.state !== "running" || job.fence !== fence) return false;
+    job.phase = phase;
+    this.saveJob(job);
+    return true;
+  }
+  async failCompaction(
+    id: string,
+    fence: string,
+    message: string,
+  ): Promise<void> {
+    const job = this.job(id);
+    if (job?.state !== "running" || job.fence !== fence) return;
+    job.state = "failed";
+    job.error = message.slice(0, 200);
+    this.saveJob(job);
+  }
+  async commitCompaction(
+    id: string,
+    fence: string,
+    meta: PackMeta,
+    rows: CompactRow[],
+    cloneSafe: boolean,
+    metrics: Record<string, string | number | boolean | null>,
+  ): Promise<CompactJob | null> {
+    const swapStarted = performance.now();
+    const result = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const job = this.job(id);
+      if (job?.state === "applied" && job.result?.packId === meta.id)
+        return job;
+      if (job?.state !== "running" || job.fence !== fence) return null;
+      const live = sql
+        .exec<{ id: string }>("SELECT id FROM packs WHERE state='live'")
+        .toArray();
+      const ids = new Set(live.map((p) => p.id));
+      if (job.sources.some((p) => !ids.has(p.id))) {
+        job.state = "abandoned";
+        job.phase = "source-conflict";
+        this.saveJob(job);
+        return job;
+      }
+      if (
+        !Number.isSafeInteger(meta.size) ||
+        meta.size < 32 ||
+        meta.size > MAX_MERGED_BYTES ||
+        rows.length !== meta.objectCount ||
+        meta.id === job.sources[0]?.id ||
+        meta.key !== `repos/${job.repoId}/packs/${meta.id}.pack` ||
+        meta.idxKey !== meta.key.replace(/\.pack$/, ".idx")
+      )
+        throw new Error("Invalid merged pack metadata");
+      sql.exec("DELETE FROM compaction_rows");
+      for (let i = 0; i < rows.length; i += 30) {
+        const batch = rows.slice(i, i + 30);
+        const bindings: (string | number)[] = [];
+        for (const row of batch) {
+          if (
+            !OID.test(row.oid) ||
+            !Number.isSafeInteger(row.offset) ||
+            !Number.isSafeInteger(row.endOffset) ||
+            row.offset < 12 ||
+            row.endOffset <= row.offset ||
+            row.endOffset > meta.size - 20
+          )
+            throw new Error("Invalid merged object row");
+          bindings.push(row.oid, row.offset, row.endOffset);
+        }
+        sql.exec(
+          `INSERT INTO compaction_rows(oid,offset,end_offset) VALUES ${batch.map(() => "(?,?,?)").join(",")}`,
+          ...bindings,
+        );
+      }
+      const sourceIds = job.sources.map((p) => p.id);
+      const placeholders = sourceIds.map(() => "?").join(",");
+      const missing = sql
+        .exec<{ n: number }>(
+          `SELECT COUNT(*) AS n FROM objects WHERE pack_id IN (${placeholders}) AND oid NOT IN (SELECT oid FROM compaction_rows)`,
+          ...sourceIds,
+        )
+        .one().n;
+      const unknown = sql
+        .exec<{ n: number }>(
+          "SELECT COUNT(*) AS n FROM compaction_rows LEFT JOIN objects USING(oid) WHERE objects.oid IS NULL",
+        )
+        .one().n;
+      if (missing || unknown)
+        throw new Error("Merged object set differs from registered sources");
+      sql.exec(
+        "INSERT INTO packs(id,key,idx_key,object_count,size,state) VALUES(?,?,?,?,?,'live')",
+        meta.id,
+        meta.key,
+        meta.idxKey,
+        meta.objectCount,
+        meta.size,
+      );
+      sql.exec(
+        `UPDATE objects SET pack_id=?,offset=(SELECT offset FROM compaction_rows WHERE compaction_rows.oid=objects.oid),end_offset=(SELECT end_offset FROM compaction_rows WHERE compaction_rows.oid=objects.oid) WHERE pack_id IN (${placeholders})`,
+        meta.id,
+        ...sourceIds,
+      );
+      sql.exec(
+        `UPDATE packs SET state='retired' WHERE id IN (${placeholders})`,
+        ...sourceIds,
+      );
+      sql.exec("DELETE FROM compaction_rows");
+      sql.exec("DELETE FROM clone_pack");
+      const version = sql
+        .exec<{ ref_version: number }>(
+          "SELECT ref_version FROM repository WHERE singleton=1",
+        )
+        .one().ref_version;
+      const objects = sql
+        .exec<{ n: number }>("SELECT COUNT(*) AS n FROM objects")
+        .one().n;
+      if (
+        cloneSafe &&
+        version === job.refVersion &&
+        live.length === job.sources.length &&
+        objects === meta.objectCount
+      )
+        sql.exec(
+          "INSERT INTO clone_pack(singleton,pack_id,ref_version) VALUES(1,?,?)",
+          meta.id,
+          version,
+        );
+      job.state = "applied";
+      job.phase = "complete";
+      job.result = {
+        ...metrics,
+        swapMs: performance.now() - swapStarted,
+        wallMs: Number(metrics.wallMs) + performance.now() - swapStarted,
+        packId: meta.id,
+        cloneReady:
+          cloneSafe &&
+          version === job.refVersion &&
+          live.length === job.sources.length &&
+          objects === meta.objectCount,
+      };
+      this.saveJob(job);
+      return job;
+    });
+    if (result?.state === "applied" && result.mode === "geometric")
+      await this.scheduleAutomatic(true);
+    return result;
+  }
+  async clonePack(
+    wants: string[],
+  ): Promise<{ key: string; size: number } | null> {
+    const candidate = this.ctx.storage.sql
+      .exec<{ key: string; size: number }>(
+        "SELECT packs.key,packs.size FROM clone_pack JOIN packs ON packs.id=clone_pack.pack_id JOIN repository ON repository.singleton=1 WHERE packs.state='live' AND clone_pack.ref_version=repository.ref_version AND (SELECT COUNT(*) FROM packs WHERE state='live')=1",
+      )
+      .toArray()[0];
+    if (!candidate) return null;
+    const refs = await this.getRefs();
+    const required = new Set(refs?.refs.map((r) => r.oid));
+    const allowed = new Set(
+      refs?.refs.flatMap((r) => (r.peeledOid ? [r.oid, r.peeledOid] : [r.oid])),
+    );
+    const wanted = new Set(wants);
+    if (
+      !required.size ||
+      wants.some((oid) => !allowed.has(oid)) ||
+      [...required].some((oid) => !wanted.has(oid))
+    )
+      return null;
+    return candidate;
   }
 
   // Tokens. Management is admin-only in the Worker.
@@ -676,6 +1055,10 @@ export class Repository extends DurableObject<Env> {
       size: number;
     }[]
   > {
+    return this.livePacks();
+  }
+
+  private livePacks() {
     return this.ctx.storage.sql
       .exec<{
         id: string;

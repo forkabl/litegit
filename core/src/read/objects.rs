@@ -33,7 +33,7 @@ impl ObjectReader {
     pub fn new(oids: &[String], limits: Limits) -> Result<Self> {
         let limits = object_limits(limits, oids.len())?;
         let io = Io::default();
-        let engine = Engine::new(oids, &[], limits, io.clone())?;
+        let engine = Engine::new(oids, &[], limits, io.clone(), false)?;
         Ok(Self {
             driver: Driver::new(io, engine.read_objects()),
         })
@@ -79,7 +79,7 @@ impl PathLookup {
         }
         let limits = object_limits(limits, path.split('/').count() + 2)?;
         let io = Io::default();
-        let engine = Engine::new(&[commit.to_owned()], &[], limits, io.clone())?;
+        let engine = Engine::new(&[commit.to_owned()], &[], limits, io.clone(), false)?;
         Ok(Self {
             driver: Driver::new(io, engine.lookup_path(path.to_owned())),
         })

@@ -88,3 +88,17 @@ run = [
 description = "Record POC journey steps 1 to 9 against a local or remote Worker"
 depends = ["build:core", "sdk:build"]
 run = ["npm ci --prefix worker", "node tests/e2e/journey.mjs"]
+
+[tasks."e2e:compact"]
+description = "Merge real pack series natively and via Node Wasm and verify the result with Git"
+depends = ["build:core"]
+run = [
+  "cargo build --manifest-path core/Cargo.toml --locked --release --bin index-pack --bin merge-packs",
+  "node tests/e2e/compact.mjs",
+
+]
+
+[tasks."e2e:stage4"]
+description = "Run compaction, stored clone, concurrency and corpus measurements"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Stage4:"]

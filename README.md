@@ -182,9 +182,9 @@ multipart upload; remote runs exercise the edge's request buffering. Both requir
 unchanged refs, no pending multipart upload, and a clean clone without the killed
 commit.
 
-The compacted clone checks `X-Litegit-Pack-Source: clone` when supplied. Missing
-path evidence remains optional until Stage 4's documentation is merged; an
-explicit generator fallback fails. Local resources are removed after the run.
+Step 9 waits for the asynchronous compaction job to finish and requires the
+clone response to include `X-Litegit-Pack-Source: clone`. Local resources are
+removed after the run.
 The write token expires after one hour and is revoked on completion. Remote runs
 retain the unique repository and its packs, since there is no repository-delete
 API. The transcript contains token IDs, never token values.

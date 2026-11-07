@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readdir, readFile, symlink } from "node:fs/promises";
+import { readFile, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { createApiFetch } from "./api.mjs";
 import { createGitHarness } from "./git.mjs";
@@ -565,13 +566,46 @@ export async function journeyChecks(context) {
     });
 
     await step(9, async ({ note, skip }) => {
-      const response = await request(`/api/v1/repos/${id}/admin/compact`, {
-        method: "POST",
+      const endpoint = `/api/v1/repos/${id}/admin/compact`;
+      const deadline = Date.now() + 600_000;
+      let final;
+      while (!final) {
+        const response = await request(endpoint, { method: "POST" });
+        await unavailable(response, "Stage 4 compaction API", skip);
+        const { job } = await cleanJson(response, 202, "schedule compaction");
+        for (;;) {
+          assert.ok(Date.now() < deadline, "Compaction timed out");
+          const status = await cleanJson(
+            await request(`${endpoint}?job=${job.id}`),
+            200,
+            "compaction status",
+          );
+          assert.ok(
+            !["failed", "abandoned"].includes(status.job?.state),
+            `Compaction ${status.job?.state}: ${status.job?.error ?? "source conflict"}`,
+          );
+          if (["applied", "noop"].includes(status.job?.state)) {
+            if (status.packs.length === 1) {
+              assert.equal(
+                status.cloneReady,
+                true,
+                "Compaction produced no stored clone pack",
+              );
+              final = status;
+            }
+            break;
+          }
+          await delay(150, undefined, { signal });
+        }
+      }
+      note({
+        compaction: {
+          job: final.job.id,
+          state: final.job.state,
+          live_packs: final.packs.length,
+          metrics: final.job.result,
+        },
       });
-      await unavailable(response, "Stage 4 compaction API", skip);
-      assert.ok(response.ok, `Compaction HTTP ${response.status}`);
-      const body = await response.text();
-      note({ compaction: body ? JSON.parse(body) : null });
       await syncSource();
       const trace = join(helpers.work, "compact-clone-headers.log");
       const verified = await freshClone("after-compaction", {
@@ -583,29 +617,17 @@ export async function journeyChecks(context) {
         },
       });
       const headers = await readFile(trace, "utf8");
-      // Stage 4 currently exposes this marker; keep the assertion optional until
-      // its docs are merged, but never accept an explicit generator fallback.
       const paths = [
         ...headers.matchAll(/x-litegit-pack-source:\s*([^\s\r\n]+)/gi),
       ].map((match) => match[1].toLowerCase());
-      const docs = (await readdir("docs")).filter((name) =>
-        /^stage4.*\.md$/.test(name),
+      assert.ok(
+        paths.length,
+        "Clone response has no X-Litegit-Pack-Source marker",
       );
-      if (paths.length)
-        assert.equal(
-          paths.at(-1),
-          "clone",
-          "Compacted clone used the generator",
-        );
-      else if (docs.length)
-        assert.fail(
-          "Stage 4 docs are present but clone response has no X-Litegit-Pack-Source marker",
-        );
+      assert.equal(paths.at(-1), "clone", "Compacted clone used the generator");
       note({
         clone: "matches and fsck passed",
-        stored_pack: paths.length
-          ? "confirmed by X-Litegit-Pack-Source: clone"
-          : "SKIP: Stage 4 evidence contract not yet documented",
+        stored_pack: "confirmed by X-Litegit-Pack-Source: clone",
         refs: verified.refs,
       });
     });

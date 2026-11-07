@@ -15,6 +15,12 @@ type Pack = { key: string; size: number };
 type Window = { packId: string; offset: number; length: number };
 type Piece = { packId: string; offset: number; length: number; answer: number };
 type Cached = { packId: string; offset: number; bytes: Uint8Array };
+type HostOptions = {
+  requestBudget?: number;
+  maxFetchBytes?: number;
+  concurrency?: number;
+  s3?: S3Client;
+};
 
 /** Answers the core's lookup and range requests from the repository's
  * Durable Object and its packs in S3. One host per response; no repository
@@ -25,14 +31,46 @@ export class PackReadHost {
   private readonly cache = new Map<string, Cached>();
   private cacheBytes = 0;
   private requests = 0;
+  private readonly requestBudget: number;
+  private readonly maxFetchBytes: number;
+  private readonly concurrency: number;
+  s3Requests = 0;
+  s3ReadBytes = 0;
   private closed = false;
 
   constructor(
     private readonly repoId: string,
     env: Env,
     private readonly repo: Repo,
+    options: HostOptions = {},
   ) {
-    this.s3 = new S3Client(env);
+    this.requestBudget = options.requestBudget ?? MAX_REQUESTS;
+    this.maxFetchBytes = options.maxFetchBytes ?? MAX_FETCH;
+    this.concurrency = options.concurrency ?? 6;
+    if (
+      !Number.isInteger(this.requestBudget) ||
+      this.requestBudget < 0 ||
+      this.requestBudget > MAX_REQUESTS ||
+      !Number.isInteger(this.maxFetchBytes) ||
+      this.maxFetchBytes < WINDOW ||
+      this.maxFetchBytes > 4 * WINDOW ||
+      !Number.isInteger(this.concurrency) ||
+      this.concurrency < 1 ||
+      this.concurrency > 6
+    )
+      throw new PackGenerationError("invalid pack read host limits");
+    this.s3 = options.s3 ?? new S3Client(env);
+  }
+
+  /** Register an immutable source plan when offsets come from a stored idx. */
+  addPack(packId: string, size: number) {
+    this.open();
+    if (!Number.isSafeInteger(size) || size < 32 || size >= 2 ** 31)
+      throw new PackGenerationError("invalid source pack size");
+    const known = this.packs.get(packId);
+    if (known && known.size !== size)
+      throw new PackGenerationError("source pack size changed");
+    this.packs.set(packId, { key: packKeys(this.repoId, packId).key, size });
   }
 
   close() {
@@ -46,7 +84,7 @@ export class PackReadHost {
   }
   private request() {
     this.open();
-    if (++this.requests > MAX_REQUESTS)
+    if (++this.requests > this.requestBudget)
       throw new PackGenerationError("pack generation request limit exceeded");
   }
 
@@ -65,10 +103,7 @@ export class PackReadHost {
           answer.push(null);
           continue;
         }
-        this.packs.set(row.packId, {
-          key: packKeys(this.repoId, row.packId).key,
-          size: row.packSize,
-        });
+        this.addPack(row.packId, row.packSize);
         answer.push({
           pack_id: row.packId,
           offset: row.offset,
@@ -121,6 +156,7 @@ export class PackReadHost {
     const pack = this.packs.get(range.packId);
     if (!pack) throw new PackGenerationError("unknown pack location");
     this.request();
+    this.s3Requests++;
     const response = await this.s3.request(
       "GET",
       pack.key,
@@ -156,6 +192,7 @@ export class PackReadHost {
       }
       if (used !== bytes.byteLength)
         throw new PackGenerationError("pack range body truncated");
+      this.s3ReadBytes += used;
       this.remember(range.packId, range.offset, bytes);
       return bytes;
     } finally {
@@ -227,14 +264,14 @@ export class PackReadHost {
         previous &&
         previous.packId === window.packId &&
         previous.offset + previous.length === window.offset &&
-        previous.length + window.length <= MAX_FETCH
+        previous.length + window.length <= this.maxFetchBytes
       )
         previous.length += window.length;
       else groups.push({ ...window });
     }
     let next = 0;
     const workers = Array.from(
-      { length: Math.min(6, groups.length) },
+      { length: Math.min(this.concurrency, groups.length) },
       async () => {
         for (;;) {
           const group = groups[next++];

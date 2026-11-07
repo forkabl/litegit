@@ -253,3 +253,57 @@ to the message.
 Wasm in Node on a synthetic repository and this one, imports each pack with
 `git index-pack --strict`, and requires identical packs from both runtimes,
 `git fsck --full --strict`, and `ls-tree`/`show` output matching the changes.
+
+## Pack merger
+
+`litegit_core::compact::Merger` (JS `PackMerger`) merges stored packs into one
+version 2 pack and its idx without inflating or recompressing. Add each source
+with `add_pack(size, idx_bytes)` in merge order; the first copy of an object
+present in several packs is kept. Then loop: `next_request()` returns
+`{pack, offset, length}` (None when done), answer it exactly with `provide()`,
+and drain `take_output()` after every call. `finish()` returns the remaining
+bytes ending with the pack trailer, the idx, and a summary.
+
+Entry bytes are copied as stored. Only OFS_DELTA base distances are rewritten,
+to the new position of the base's kept copy, which is always earlier in the
+merged pack, so no delta is converted. REF_DELTA entries are unchanged. Each
+source entry is checked against its idx CRC32, and every written entry gets a
+new CRC32. Reads cover runs of kept entries up to `read_window_bytes` (4 MiB);
+dropped duplicates are never read. Memory is bounded per-object metadata
+(112 bytes per input object for records, sort order, output tuples/index and
+depth workspace) plus one read window and the
+undrained output, independent of pack sizes. Offsets stay below 2^31, like the
+indexer.
+
+| Limit | Default |
+| --- | ---: |
+| `max_packs` | 1,024 |
+| `max_delta_depth` | 128 (hard ceiling 128) |
+| `max_objects` | 500,000 input objects |
+| `read_window_bytes` | 4 MiB |
+| `max_pending_output_bytes` | 8 MiB |
+| `max_output_bytes` | 2^31 - 1 |
+| `max_metadata_bytes` | 40 MiB |
+
+Duplicate selection can deepen delta chains across successive merges. The
+merger records each kept entry's base and checks the resulting graph before
+finalizing the output. Cycles and chains deeper than `max_delta_depth` fail
+with `Cycle` or `DepthLimit`; the host must discard the output. Recompression
+with stock Git is the future escape hatch, not an automatic fallback here.
+
+`mise run e2e:compact` builds five overlapping packs (OFS and REF deltas,
+duplicates, a full-history pack) from a synthetic delta history, this
+repository, and a large-object history, indexes them with our indexer, and
+merges them with the native `merge-packs` host and Wasm in Node. It requires
+identical output from both and from a 64 KiB read window, an idx identical to
+`git index-pack`, `git verify-pack`, the union of input objects, and
+`git fsck --full --strict` on a repository built from the merged pack.
+It also builds 129 independently valid depth-one packs, merges the first 128,
+and verifies that adding the last one fails cleanly in both hosts.
+
+The reader also exposes `Generator::new_count(wants, limits)` (fourth JS
+`PackGenerator` argument `true`). It traverses commits, trees and tags, counts
+blobs using verified object-table kinds without reading their payloads, and
+emits only lookup/range/done events. Compaction uses this to attest that a stored
+pack has no unreachable objects before enabling direct clone streaming. The
+object table and source packs must already have passed ingress validation.

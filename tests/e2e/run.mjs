@@ -23,6 +23,7 @@ import { parseArgs } from "node:util";
 import { apiChecks } from "./api.mjs";
 import { gitChecks } from "./git.mjs";
 import { stage3 } from "./stage3.mjs";
+import { stage4Checks } from "./stage4.mjs";
 import { packChecks, preparePacks } from "./worker-packs.mjs";
 
 const { values } = parseArgs({
@@ -448,6 +449,9 @@ try {
   const corpus =
     !values.journey &&
     (!values.only ||
+      "Stage4: 92.7 MiB corpus compaction measurement".startsWith(
+        values.only,
+      ) ||
       "Packs:".startsWith(values.only) ||
       values.only.startsWith("Packs:"))
       ? await preparePacks(command)
@@ -1007,6 +1011,20 @@ try {
       signal: interrupt.signal,
     });
     await stage3Checks.cloneChecks();
+    await stage4Checks({
+      baseUrl,
+      token: config.ADMIN_TOKEN,
+      runId,
+      scratch,
+      check,
+      request,
+      redact,
+      signal: interrupt.signal,
+      target: values.target,
+      directS3,
+      s3Xml,
+      xmlValues,
+    });
     await apiChecks({
       baseUrl,
       token: config.ADMIN_TOKEN,
