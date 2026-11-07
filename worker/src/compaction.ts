@@ -6,6 +6,7 @@ import { packKeys } from "./git/pack";
 import { PackReadHost } from "./git/pack-read-host";
 import { reachableObjectCount } from "./git/pack-source";
 import { idxEntries } from "./pack-ingest";
+import { isRestoreInProgress } from "./restore-state";
 import { S3Client } from "./s3";
 
 const wasm = initSync({ module: coreModule });
@@ -231,7 +232,7 @@ export async function executeCompaction(
       wallMs: performance.now() - started,
     };
     commitStarted = true;
-    const applied = await repo.commitCompaction(
+    const applied = await env.REPOSITORIES.getByName(repoId).commitCompaction(
       job.id,
       job.fence,
       {
@@ -244,6 +245,7 @@ export async function executeCompaction(
       rows,
       cloneSafe,
       metrics,
+      job.generation,
     );
     if (!applied || applied.state === "abandoned") ctx.waitUntil(cleanup());
     return applied;
@@ -257,7 +259,7 @@ export async function executeCompaction(
       .catch(() => {});
     // Never delete an output after an uncertain commit outcome. It may already
     // be registered. Unregistered completed outputs remain invisible for GC.
-    if (!commitStarted) ctx.waitUntil(cleanup());
+    if (!commitStarted || isRestoreInProgress(error)) ctx.waitUntil(cleanup());
     console.error(JSON.stringify({ event: "compaction-failed", id, uploaded }));
     throw error;
   } finally {

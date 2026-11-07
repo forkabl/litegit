@@ -71,13 +71,17 @@ export type paths = {
             };
             cookie?: never;
         };
-        get?: never;
+        /** Read a restore operation while the repository is fenced */
+        get: operations["getRestoreStatus"];
         put?: never;
         /**
          * Restore a repository to an earlier time
-         * @description Uses Durable Object point-in-time recovery. Tokens revoked after the
-         *     restore point stay revoked; tokens created after it are removed.
-         *     Unavailable in local development.
+         * @description Uses Durable Object point-in-time recovery behind a durable fence in a
+         *     separate auth object. Tokens and revocations are never rolled back.
+         *     Requires a new Repository session and verified refs before releasing the
+         *     fence. On failure returns a pending operation and stays fenced. Repeat
+         *     the same key and timestamp to resume; completed requests replay their
+         *     result. A plain local restore is pending with restore_unavailable.
          */
         post: operations["restoreRepository"];
         delete?: never;
@@ -301,7 +305,7 @@ export type components = {
             name: string;
         };
         PutChange: {
-            /** @description File content. A file may not exceed 8 MiB. */
+            /** @description File content. All decoded files in one commit total at most 8 MiB. */
             content_base64: string;
             /** @default false */
             executable?: boolean;
@@ -341,6 +345,21 @@ export type components = {
             remote_url: string;
         };
         RepositoryId: string;
+        RestorePending: {
+            /** Format: date-time */
+            at: string;
+            bookmark?: string;
+            /** @enum {string} */
+            error?: "restore_unavailable" | "restart_unconfirmed" | "verification_failed" | "restore_failed";
+            operation_id: string;
+            /** @enum {string} */
+            phase: "fencing" | "preparing" | "restarting" | "verifying" | "releasing";
+            previous_session?: string;
+            session?: string;
+            /** @enum {string} */
+            status: "pending";
+            undo_bookmark?: string;
+        };
         RestoreRequest: {
             /**
              * Format: date-time
@@ -352,8 +371,22 @@ export type components = {
             /** Format: date-time */
             at: string;
             bookmark: string;
+            operation_id: string;
+            /** @enum {string} */
+            phase: "complete";
+            /** @description Repository session that prepared the restore. */
+            previous_session: string;
             refs: components["schemas"]["Ref"][];
-            tokens_removed: number;
+            /** @description Verified new Repository session. */
+            session: string;
+            /** @enum {string} */
+            status: "complete";
+            /**
+             * @deprecated
+             * @description Always zero; authorization is stored outside the restored database.
+             * @enum {integer}
+             */
+            tokens_removed: 0;
             /** @description Restoring to this bookmark undoes the restore. */
             undo_bookmark: string;
         };
@@ -391,8 +424,26 @@ export type components = {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description A JSON body, structure, string, change-count, or decoded-content budget is exceeded. */
+        JsonTooLarge: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         /** @description The repository does not exist. */
         NotFound: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description A restore is pending. All repository access is fenced; the admin may retry or inspect the restore endpoint. */
+        RestoreInProgress: {
             headers: {
                 [name: string]: unknown;
             };
@@ -411,7 +462,7 @@ export type components = {
         };
     };
     parameters: {
-        /** @description Scoped to the token and repository, and bound to a hash of the request body. */
+        /** @description Scoped to the actor and repository. Commit keys bind the raw body; restore keys bind the parsed target timestamp. */
         IdempotencyKey: components["schemas"]["IdempotencyKey"];
         RepositoryId: components["schemas"]["RepositoryId"];
     };
@@ -443,6 +494,7 @@ export type SchemaRefPrefixes = components['schemas']['RefPrefixes'];
 export type SchemaRefs = components['schemas']['Refs'];
 export type SchemaRepository = components['schemas']['Repository'];
 export type SchemaRepositoryId = components['schemas']['RepositoryId'];
+export type SchemaRestorePending = components['schemas']['RestorePending'];
 export type SchemaRestoreRequest = components['schemas']['RestoreRequest'];
 export type SchemaRestoreResult = components['schemas']['RestoreResult'];
 export type SchemaToken = components['schemas']['Token'];
@@ -451,7 +503,9 @@ export type SchemaTokenId = components['schemas']['TokenId'];
 export type SchemaTokenList = components['schemas']['TokenList'];
 export type ResponseBadRequest = components['responses']['BadRequest'];
 export type ResponseForbidden = components['responses']['Forbidden'];
+export type ResponseJsonTooLarge = components['responses']['JsonTooLarge'];
 export type ResponseNotFound = components['responses']['NotFound'];
+export type ResponseRestoreInProgress = components['responses']['RestoreInProgress'];
 export type ResponseUnauthorized = components['responses']['Unauthorized'];
 export type ParameterIdempotencyKey = components['parameters']['IdempotencyKey'];
 export type ParameterRepositoryId = components['parameters']['RepositoryId'];
@@ -496,6 +550,8 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            413: components["responses"]["JsonTooLarge"];
+            503: components["responses"]["RestoreInProgress"];
         };
     };
     getRepository: {
@@ -520,6 +576,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+            503: components["responses"]["RestoreInProgress"];
         };
     };
     rebuildObjects: {
@@ -554,6 +611,7 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            413: components["responses"]["JsonTooLarge"];
             /** @description The rebuilt table failed verification; nothing changed. */
             500: {
                 headers: {
@@ -572,12 +630,53 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    getRestoreStatus: {
+        parameters: {
+            query: {
+                operation: components["schemas"]["IdempotencyKey"];
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Completed restore. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestoreResult"];
+                };
+            };
+            /** @description Restore pending; the repository remains fenced. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RestorePending"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RestoreInProgress"];
         };
     };
     restoreRepository: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Scoped to the actor and repository. Commit keys bind the raw body; restore keys bind the parsed target timestamp. */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
             path: {
                 id: components["parameters"]["RepositoryId"];
             };
@@ -589,7 +688,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Repository restored. */
+            /** @description Repository restored, verified, and unfenced. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -598,26 +697,37 @@ export interface operations {
                     "application/json": components["schemas"]["RestoreResult"];
                 };
             };
-            400: components["responses"]["BadRequest"];
-            401: components["responses"]["Unauthorized"];
-            403: components["responses"]["Forbidden"];
-            404: components["responses"]["NotFound"];
-            /** @description Point-in-time recovery is unavailable, as in local development. */
-            501: {
+            /** @description Restore pending; retry with the same key and timestamp. */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Error"];
+                    "application/json": components["schemas"]["RestorePending"];
                 };
             };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            413: components["responses"]["JsonTooLarge"];
+            /** @description The restore key was already used with a different timestamp. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IdempotencyKeyReusedError"];
+                };
+            };
+            503: components["responses"]["RestoreInProgress"];
         };
     };
     createCommit: {
         parameters: {
             query?: never;
             header: {
-                /** @description Scoped to the token and repository, and bound to a hash of the request body. */
+                /** @description Scoped to the actor and repository. Commit keys bind the raw body; restore keys bind the parsed target timestamp. */
                 "Idempotency-Key": components["parameters"]["IdempotencyKey"];
             };
             path: {
@@ -676,7 +786,7 @@ export interface operations {
                     "application/json": components["schemas"]["ConflictError"];
                 };
             };
-            /** @description The JSON body exceeds 32 MiB or a file exceeds 8 MiB. */
+            /** @description The JSON body exceeds 32 MiB, a structural budget is exceeded, or decoded content exceeds 8 MiB in total. */
             413: {
                 headers: {
                     [name: string]: unknown;
@@ -694,6 +804,7 @@ export interface operations {
                     "application/json": components["schemas"]["IdempotencyKeyReusedError"];
                 };
             };
+            503: components["responses"]["RestoreInProgress"];
         };
     };
     readFile: {
@@ -741,6 +852,7 @@ export interface operations {
                     "application/json": components["schemas"]["NotFoundError"];
                 };
             };
+            503: components["responses"]["RestoreInProgress"];
         };
     };
     getOperation: {
@@ -774,6 +886,7 @@ export interface operations {
                     "application/json": components["schemas"]["NotFoundError"];
                 };
             };
+            503: components["responses"]["RestoreInProgress"];
         };
     };
     getRefs: {
@@ -798,6 +911,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["NotFound"];
+            503: components["responses"]["RestoreInProgress"];
         };
     };
     listTokens: {
@@ -823,6 +937,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            503: components["responses"]["RestoreInProgress"];
         };
     };
     createToken: {
@@ -853,6 +968,8 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            413: components["responses"]["JsonTooLarge"];
+            503: components["responses"]["RestoreInProgress"];
         };
     };
     revokeToken: {
@@ -877,6 +994,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            503: components["responses"]["RestoreInProgress"];
         };
     };
 }

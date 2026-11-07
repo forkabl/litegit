@@ -1,6 +1,6 @@
 # Litegit Stage 2 contract (orchestrator-defined)
 
-Auth: `Authorization: Bearer <token>` (admin token in Stage 2; repo-scoped tokens arrive in Stage 3). JSON errors: {"error": "<code>", "message": "..."}.
+Auth: `Authorization: Bearer <token>` (admin or repository-scoped token; writes require write access). JSON errors: {"error": "<code>", "message": "..."}.
 
 ## Endpoints (prefix /api/v1)
 - GET /repos/{id}/refs -> 200 {"head": "refs/heads/main", "refs": [{"name", "oid"}]}
@@ -19,3 +19,15 @@ Auth: `Authorization: Bearer <token>` (admin token in Stage 2; repo-scoped token
 - GET /repos/{id}/operations/{idempotency_key} -> 200 {"status":"committed","result":{...same as 201 body}} or 404 {"error":"not_found"} if no committed operation with that key exists for this token and repo.
 
 Commits created by the API go through the same Durable Object push transaction as git pushes and are immediately visible to git fetch.
+
+## Security integration update
+
+- All API responses use `Cache-Control: no-store`. A pending repository restore
+  returns 503 `restore_in_progress`; the admin restore endpoint remains usable.
+- Commit JSON is scanned before parsing. Limits: depth 8, 16,384 nodes, 1,024
+  changes, 1 MiB message, bounded strings, and 8 MiB decoded file content across
+  the entire request. The 32 MiB wire limit remains. Structural/content budgets
+  return 413 `json_limit_exceeded`; duplicate keys and unknown fields are 400.
+- The DO reads the actor's operation and branch head in one synchronous
+  preflight. Replay and 422 key reuse take priority over 409. The final commit
+  transaction still deduplicates concurrent requests atomically.

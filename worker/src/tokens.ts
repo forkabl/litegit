@@ -1,5 +1,5 @@
 // Repository tokens: `lgt_<16 hex id>_<43 base64url secret chars>`. Only the
-// SHA-256 of the whole token is stored, in the repository's Durable Object.
+// SHA-256 of the whole token is stored, in the repository's separate auth object.
 export const TOKEN_PATTERN = /^lgt_([0-9a-f]{16})_[A-Za-z0-9_-]{43}$/;
 export const MAX_REF_PREFIXES = 32;
 

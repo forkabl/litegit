@@ -586,21 +586,41 @@ export function stage3({
     await s3check(
       target === "remote"
         ? "Stage3: restore returns refs to an earlier time"
-        : "Stage3: restore is unavailable locally (typed 501)",
+        : "Stage3: unavailable local restore remains pending and fenced",
       async () => {
         if (target !== "remote") {
-          const body = await expectStatus(
-            await request(`/api/v1/repos/${repoA}/admin/restore`, {
+          const isolated = `e2e-${runId}-restore-unavailable`;
+          await expectStatus(
+            await request("/api/v1/repos", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: isolated }),
+            }),
+            201,
+            "create isolated restore repo",
+          );
+          const body = await expectStatus(
+            await request(`/api/v1/repos/${isolated}/admin/restore`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "Idempotency-Key": `restore:${runId}:local`,
+              },
               body: JSON.stringify({
                 at: new Date(Date.now() - 1000).toISOString(),
               }),
             }),
-            501,
-            "local restore",
+            202,
+            "local restore remains pending",
           );
+          assert.equal(body.status, "pending");
           assert.equal(body.error, "restore_unavailable");
+          const blocked = await expectStatus(
+            await request(`/api/v1/repos/${isolated}`),
+            503,
+            "failed restore stays fenced",
+          );
+          assert.equal(blocked.error, "restore_in_progress");
           return;
         }
         const earlier = await remoteRefs();
@@ -613,15 +633,28 @@ export function stage3({
         await commitFile("after-restore-point.txt", "later\n");
         await git(["push", "-q", urlOf(repoA), "main"], { cwd: source });
         assert.notDeepEqual(await remoteRefs(), earlier);
-        const restored = await expectStatus(
-          await request(`/api/v1/repos/${repoA}/admin/restore`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ at }),
-          }),
-          200,
-          "restore",
-        );
+        let restored;
+        await waitFor("remote restore completion", async () => {
+          const response = await request(
+            `/api/v1/repos/${repoA}/admin/restore`,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "Idempotency-Key": `restore:${runId}:remote`,
+              },
+              body: JSON.stringify({ at }),
+            },
+          );
+          const body = await expectStatus(
+            response,
+            response.status === 202 ? 202 : 200,
+            "restore",
+          );
+          if (body.status === "pending") return false;
+          restored = body;
+          return true;
+        });
         assert.match(restored.bookmark, /\S/);
         assert.match(restored.undo_bookmark, /\S/);
         assert.deepEqual(await remoteRefs(), earlier, "refs were not restored");

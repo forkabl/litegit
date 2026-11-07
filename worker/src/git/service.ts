@@ -1,6 +1,7 @@
 import { basicCredential, principalFor } from "../auth";
 import { devHooksEnabled } from "../dev";
 import { PackIngestError } from "../pack-ingest";
+import { isRestoreInProgress } from "../restore-state";
 import {
   type PackIngest,
   type PackSource,
@@ -181,7 +182,11 @@ export async function receivePack(
   refPrefixes: readonly string[] | null = null,
   // Dev-only fault: report success to nobody after the commit is durable.
   dropResponseAfterCommit?: () => Promise<boolean>,
+  generation?: number,
+  beforeCommit?: () => Promise<void>,
+  freshRepository?: () => DurableObjectStub<import("../repository").Repository>,
 ): Promise<Response> {
+  const expectedGeneration = generation ?? (await repo.requestGeneration());
   const reader = new PacketReader(body);
   const updates: RefUpdate[] = [];
   let caps = new Set<string>();
@@ -233,18 +238,22 @@ export async function receivePack(
               size: ingested.size,
               state: "live",
             };
+      await beforeCommit?.();
+      repo = freshRepository?.() ?? repo;
       const commitStarted = performance.now();
       results = await repo.commitPush(
         meta,
         ingested.objects,
         updates,
         refPrefixes,
+        expectedGeneration,
       );
       timing = serverTiming(
         ingested.timings,
         performance.now() - commitStarted,
       );
     } catch (error) {
+      if (isRestoreInProgress(error)) throw error;
       // The unpack status is one pkt-line; typed errors carry safe messages.
       unpack =
         error instanceof GitProtocolError || error instanceof PackIngestError
@@ -274,6 +283,7 @@ export async function receivePack(
       timing ? { "Server-Timing": timing } : {},
     );
   } catch (error) {
+    if (isRestoreInProgress(error)) throw error;
     return protocolError(
       "git-receive-pack",
       error instanceof GitProtocolError ? error.message : "receive-pack failed",
@@ -439,6 +449,7 @@ export async function uploadPack(
       "X-Litegit-Pack-Source": packPath,
     });
   } catch (error) {
+    if (isRestoreInProgress(error)) throw error;
     return protocolError(
       "git-upload-pack",
       error instanceof GitProtocolError || error instanceof PackGenerationError
@@ -479,6 +490,7 @@ export async function gitRoute(
     return errorResponse("Forbidden: this token is read-only", 403);
   try {
     const repo = env.REPOSITORIES.getByName(repoId);
+    const generation = principal.generation ?? (await repo.requestGeneration());
     const refs = await repo.getRefs();
     if (!refs) return errorResponse("Not found", 404);
     if (path === "info/refs") {
@@ -525,9 +537,13 @@ export async function gitRoute(
           devHooksEnabled(env)
             ? () => repo.takeFault("drop_response_after_commit")
             : undefined,
+          generation,
+          devHooksEnabled(env) ? () => repo.pauseForTest("push") : undefined,
+          () => env.REPOSITORIES.getByName(repoId),
         )
       : await uploadPack(body, repo, refs, new S3PackSource(repoId, env, repo));
-  } catch {
+  } catch (error) {
+    if (isRestoreInProgress(error)) throw error;
     return errorResponse("Repository request failed", 502);
   }
 }

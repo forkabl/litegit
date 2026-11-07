@@ -4,6 +4,7 @@ import {
   PathLookup,
 } from "../../../core/pkg/litegit_core.js";
 import coreModule from "../../../core/pkg/litegit_core_bg.wasm";
+import { isRestoreInProgress } from "../restore-state";
 import { PackReadHost, type Range, type Repo } from "./pack-read-host";
 import type { ObjectType } from "./types";
 
@@ -36,6 +37,7 @@ export class ObjectReadError extends Error {
 }
 
 function coreError(error: unknown): ObjectReadError {
+  if (isRestoreInProgress(error)) throw error;
   if (error instanceof ObjectReadError) return error;
   if (typeof error === "string") {
     try {

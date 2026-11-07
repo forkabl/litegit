@@ -6,14 +6,21 @@ import { executeCompaction } from "./compaction";
 import { devHooksEnabled } from "./dev";
 import { jsonError, methodNotAllowed } from "./errors";
 import { gitRoute } from "./git/service";
+import { JsonBodyError } from "./json-body";
 import { diagnosticPack } from "./pack-ingest";
+import {
+  authFor,
+  isRestoreInProgress,
+  RestoreInProgress,
+} from "./restore-state";
 import { S3Client } from "./s3";
 
 export { Repository } from "./repository";
+export { RepositoryAuth } from "./repository-auth";
 
 initSync({ module: coreModule });
 
-export default {
+const handler = {
   async fetch(
     request: Request,
     env: Env,
@@ -33,7 +40,10 @@ export default {
       }
       try {
         return await repositoryApi(request, env, ctx, apiPath);
-      } catch {
+      } catch (error) {
+        if (isRestoreInProgress(error)) throw error;
+        if (error instanceof JsonBodyError)
+          return jsonError(error.status, error.code, error.message);
         return jsonError(
           502,
           "repository_request_failed",
@@ -53,6 +63,33 @@ export default {
       return jsonError(400, "invalid_path", "Invalid path encoding");
     }
 
+    let repositoryGeneration: number | undefined;
+    const repoPath =
+      /^\/(?:_diag\/repos|_internal\/compact)\/([a-z0-9-]{1,64})(?:\/|$)/.exec(
+        pathname,
+      );
+    if (repoPath?.[1]) {
+      await env.REPOSITORIES.getByName(repoPath[1]).initializeAuth();
+      const state = await authFor(env, repoPath[1]).state();
+      repositoryGeneration = state.generation;
+      if (state.operation) throw new RestoreInProgress();
+    }
+    const security =
+      /^\/_diag\/repos\/([a-z0-9-]{1,64})\/security(?:\/(checkpoint))?$/.exec(
+        pathname,
+      );
+    if (security?.[1]) {
+      if (!devHooksEnabled(env))
+        return jsonError(404, "not_found", "Not found");
+      const repo = env.REPOSITORIES.getByName(security[1]);
+      if (security[2] === "checkpoint") {
+        if (request.method !== "POST") return methodNotAllowed("POST");
+        return Response.json(await authFor(env, security[1]).devCheckpoint());
+      }
+      if (request.method !== "GET") return methodNotAllowed("GET");
+      return Response.json(await repo.securityState());
+    }
+
     const compact =
       /^\/_internal\/compact\/([a-z0-9-]{1,64})\/([a-z0-9-]{1,64})$/.exec(
         pathname,
@@ -63,7 +100,8 @@ export default {
       ctx.waitUntil(work.catch(() => {}));
       try {
         return Response.json({ job: await work });
-      } catch {
+      } catch (error) {
+        if (isRestoreInProgress(error)) throw error;
         return jsonError(500, "compaction_failed", "Compaction failed");
       }
     }
@@ -211,14 +249,19 @@ export default {
           } catch {
             return jsonError(400, "invalid_utf8", "Value is not valid UTF-8");
           }
-          await repo.put(key, value);
+          await env.REPOSITORIES.getByName(match[1]).put(
+            key,
+            value,
+            repositoryGeneration ?? (await repo.requestGeneration()),
+          );
           return Response.json({ key, value });
         }
         const value = await repo.get(key);
         return value === null
           ? jsonError(404, "not_found", "Key not found")
           : Response.json({ key, value });
-      } catch {
+      } catch (error) {
+        if (isRestoreInProgress(error)) throw error;
         return jsonError(
           502,
           "repository_request_failed",
@@ -246,5 +289,36 @@ export default {
     }
 
     return Response.json({ sha1: hasher.finalize(), bytes });
+  },
+} satisfies ExportedHandler<Env>;
+
+export default {
+  async fetch(
+    request: Request,
+    env: Env,
+    ctx: ExecutionContext,
+  ): Promise<Response> {
+    let response: Response;
+    try {
+      response = await handler.fetch(request, env, ctx);
+    } catch (error) {
+      response = isRestoreInProgress(error)
+        ? jsonError(
+            503,
+            "restore_in_progress",
+            "Repository restore is in progress",
+            { "Retry-After": "1", "Cache-Control": "no-store" },
+          )
+        : error instanceof JsonBodyError
+          ? jsonError(error.status, error.code, error.message)
+          : jsonError(
+              502,
+              "repository_request_failed",
+              "Repository request failed",
+            );
+    }
+    if (new URL(request.url).pathname.startsWith("/api/"))
+      response.headers.set("Cache-Control", "no-store");
+    return response;
   },
 } satisfies ExportedHandler<Env>;

@@ -17,6 +17,7 @@ export interface CompactJob {
   dispatches: number;
   fence: string;
   createdAt: number;
+  generation: number;
   result?: Record<string, string | number | boolean | null>;
   error?: string;
 }

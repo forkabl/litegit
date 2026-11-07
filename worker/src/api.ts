@@ -2,12 +2,18 @@ import { getFile, getOperation, getRefs, postCommit } from "./agent-api";
 import { bearerCredential, principalFor } from "./auth";
 import { jsonError, methodNotAllowed } from "./errors";
 import { REPO_ID } from "./git/types";
+import { jsonBody } from "./json-body";
 import { indexStoredPack, PackIngestError } from "./pack-ingest";
+import {
+  authFor,
+  isRestoreInProgress,
+  type RestoreOperation,
+} from "./restore-state";
 import { MAX_REF_PREFIXES, validRefPrefix } from "./tokens";
 
 const RFC3339 =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/i;
-const PITR_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
 
 const unauthorized = () =>
   jsonError(401, "unauthorized", "Missing or invalid token", {
@@ -24,43 +30,6 @@ function parseTime(value: unknown): number | undefined {
   if (typeof value !== "string" || !RFC3339.test(value)) return undefined;
   const time = Date.parse(value);
   return Number.isFinite(time) ? time : undefined;
-}
-
-/** Reads a small JSON object body; undefined if it is missing or invalid. */
-async function jsonBody(
-  request: Request,
-  limit = 16 * 1024,
-  allowEmpty = false,
-): Promise<Record<string, unknown> | undefined> {
-  const reader = request.body?.getReader();
-  const buffer = new Uint8Array(limit);
-  let used = 0;
-  try {
-    if (reader)
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (used + value.length > buffer.length) {
-          await reader.cancel();
-          return undefined;
-        }
-        buffer.set(value, used);
-        used += value.length;
-      }
-    if (used === 0 && allowEmpty) return {};
-    const value: unknown = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-        buffer.subarray(0, used),
-      ),
-    );
-    return typeof value === "object" && value !== null && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : undefined;
-  } catch {
-    return undefined;
-  } finally {
-    reader?.releaseLock();
-  }
 }
 
 export async function repositoryApi(
@@ -82,6 +51,7 @@ export async function repositoryApi(
     bearerCredential(request),
     env,
     id ?? null,
+    rest.length === 2 && rest[0] === "admin" && rest[1] === "restore",
   );
   if (!principal) return unauthorized();
   if (id === undefined) {
@@ -90,6 +60,7 @@ export async function repositoryApi(
     return createRepository(request, env);
   }
   const repo = env.REPOSITORIES.getByName(id);
+  const auth = authFor(env, id);
   const describe = () => ({
     id,
     remote_url: `${new URL(request.url).origin}/${id}.git`,
@@ -120,9 +91,17 @@ export async function repositoryApi(
   // Every remaining route manages the repository and needs the admin token.
   if (principal.kind !== "admin") return forbidden();
   if (rest[0] === "tokens" && rest.length === 1) {
-    if (request.method === "POST") return createToken(request, repo);
+    if (request.method === "POST")
+      return createToken(
+        request,
+        repo,
+        auth,
+        principal.generation ?? (await repo.requestGeneration()),
+      );
     if (request.method === "GET") {
-      const tokens = await repo.listTokens();
+      const tokens = (await repo.initializeAuth())
+        ? await auth.listTokens()
+        : null;
       return tokens
         ? Response.json({ tokens })
         : notFound("Repository not found");
@@ -133,7 +112,10 @@ export async function repositoryApi(
     if (request.method !== "DELETE") return methodNotAllowed("DELETE");
     const tokenId = rest[1] ?? "";
     if (!/^[0-9a-f]{16}$/.test(tokenId)) return notFound("Token not found");
-    return (await repo.revokeToken(tokenId))
+    return (await auth.revokeToken(
+      tokenId,
+      principal.generation ?? (await repo.requestGeneration()),
+    ))
       ? new Response(null, { status: 204 })
       : notFound("Token not found");
   }
@@ -147,7 +129,10 @@ export async function repositoryApi(
           ),
         );
       if (request.method !== "POST") return methodNotAllowed("POST, GET");
-      const body = await jsonBody(request, 16 * 1024, true);
+      const body = await jsonBody(request, {
+        fields: ["mode"],
+        allowEmpty: true,
+      });
       if (!body)
         return jsonError(400, "invalid_request", "Expected a JSON object");
       const mode = body.mode ?? "all";
@@ -163,10 +148,17 @@ export async function repositoryApi(
         );
       try {
         return Response.json(
-          { job: await repo.requestCompaction(mode as "all" | "geometric") },
+          {
+            job: await repo.requestCompaction(
+              mode as "all" | "geometric",
+              false,
+              principal.generation,
+            ),
+          },
           { status: 202 },
         );
-      } catch {
+      } catch (error) {
+        if (isRestoreInProgress(error)) throw error;
         return jsonError(
           409,
           "compaction_unavailable",
@@ -174,16 +166,34 @@ export async function repositoryApi(
         );
       }
     }
+    if (rest[1] === "restore") {
+      if (request.method === "GET") {
+        const key = new URL(request.url).searchParams.get("operation") ?? "";
+        const op = await auth.restoreStatus(key);
+        return op
+          ? restoreResponse(op)
+          : notFound("Restore operation not found");
+      }
+      if (request.method !== "POST") return methodNotAllowed("POST, GET");
+      return restore(request, env, id);
+    }
     if (request.method !== "POST") return methodNotAllowed("POST");
     if (!(await repo.getRefs())) return notFound("Repository not found");
-    if (rest[1] === "restore") return restore(request, env, id);
-    if (rest[1] === "rebuild-objects") return rebuildObjects(env, id);
+    if (rest[1] === "rebuild-objects") {
+      if (request.body)
+        await jsonBody(request, { fields: [], allowEmpty: true });
+      return rebuildObjects(
+        env,
+        id,
+        principal.generation ?? (await repo.requestGeneration()),
+      );
+    }
   }
   return notFound();
 }
 
 async function createRepository(request: Request, env: Env) {
-  const body = await jsonBody(request, 4096);
+  const body = await jsonBody(request, { fields: ["id"] }, 4096);
   if (typeof body?.id !== "string" || !REPO_ID.test(body.id))
     return invalidId();
   const created = await env.REPOSITORIES.getByName(body.id).create(body.id);
@@ -201,8 +211,12 @@ async function createRepository(request: Request, env: Env) {
 async function createToken(
   request: Request,
   repo: DurableObjectStub<import("./repository").Repository>,
+  auth: DurableObjectStub<import("./repository-auth").RepositoryAuth>,
+  generation: number,
 ) {
-  const body = await jsonBody(request);
+  const body = await jsonBody(request, {
+    fields: ["access", "ref_prefixes", "expires_at"],
+  });
   if (!body) return jsonError(400, "invalid_request", "Expected a JSON object");
   const { access, ref_prefixes: prefixes, expires_at: expires } = body;
   if (access !== "read" && access !== "write")
@@ -240,49 +254,74 @@ async function createToken(
       );
     expiresAt = parsed;
   }
-  const created = await repo.createToken(access, refPrefixes, expiresAt);
+  const created = (await repo.initializeAuth())
+    ? await auth.createToken(access, refPrefixes, expiresAt, generation)
+    : null;
   return created
     ? Response.json(created, { status: 201 })
     : notFound("Repository not found");
 }
 
+function restoreResponse(op: RestoreOperation): Response {
+  const complete = op.phase === "complete";
+  return Response.json(
+    {
+      status: complete ? "complete" : "pending",
+      operation_id: op.operation_id,
+      at: new Date(op.at).toISOString(),
+      phase: op.phase,
+      ...(op.error ? { error: op.error } : {}),
+      ...(op.bookmark ? { bookmark: op.bookmark } : {}),
+      ...(op.undo_bookmark ? { undo_bookmark: op.undo_bookmark } : {}),
+      ...(op.before_session ? { previous_session: op.before_session } : {}),
+      ...(op.session ? { session: op.session } : {}),
+      ...(complete ? { tokens_removed: 0, refs: op.refs ?? [] } : {}),
+    },
+    { status: complete ? 200 : 202 },
+  );
+}
 async function restore(request: Request, env: Env, id: string) {
-  const body = await jsonBody(request);
-  const at = parseTime(body?.at);
-  const now = Date.now();
-  if (at === undefined || at > now || at < now - PITR_WINDOW_MS)
+  const key = request.headers.get("Idempotency-Key") ?? "";
+  if (!IDEMPOTENCY_KEY.test(key))
+    return jsonError(
+      400,
+      "invalid_idempotency_key",
+      "A valid Idempotency-Key is required",
+    );
+  const body = await jsonBody(request, { fields: ["at"] });
+  const at = parseTime(body.at);
+  if (at === undefined)
     return jsonError(
       400,
       "invalid_time",
       "at must be an RFC 3339 timestamp within the last 30 days",
     );
-  const repo = env.REPOSITORIES.getByName(id);
-  const liveTokens = await repo.tokenIds();
-  const prepared = await repo.prepareRestore(at);
-  if (!prepared.ok)
+  const auth = authFor(env, id);
+  if (
+    !(await auth.restoreStatus(key)) &&
+    !(await auth.state()).operation &&
+    !(await env.REPOSITORIES.getByName(id).initializeAuth())
+  )
+    return notFound("Repository not found");
+  const result = await auth.restore(key, at);
+  if (result === "invalid_time")
+    return jsonError(400, "invalid_time", "at must be within the last 30 days");
+  if (result === "key_reused")
     return jsonError(
-      501,
-      "restore_unavailable",
-      `Point-in-time recovery is unavailable: ${prepared.message}`,
+      422,
+      "idempotency_key_reused",
+      "This key was used with a different restore target",
     );
-  try {
-    await repo.restart();
-  } catch {
-    // Expected: aborting the object fails the call that requested it.
-  }
-  const restored = env.REPOSITORIES.getByName(id);
-  const revokedSinceRestorePoint = await restored.reconcileTokens(liveTokens);
-  const refs = await restored.getRefs();
-  return Response.json({
-    at: new Date(at).toISOString(),
-    bookmark: prepared.bookmark,
-    undo_bookmark: prepared.undoBookmark,
-    tokens_removed: revokedSinceRestorePoint,
-    refs: refs?.refs.map(({ name, oid }) => ({ name, oid })) ?? [],
-  });
+  if (result === "busy")
+    return jsonError(
+      503,
+      "restore_in_progress",
+      "Another restore operation is pending",
+    );
+  return restoreResponse(result);
 }
 
-async function rebuildObjects(env: Env, id: string) {
+async function rebuildObjects(env: Env, id: string, generation: number) {
   const repo = env.REPOSITORIES.getByName(id);
   const packs = await repo.listPacks();
   const reindexed: {
@@ -296,11 +335,16 @@ async function rebuildObjects(env: Env, id: string) {
         rows: await indexStoredPack(pack.key, pack.idxKey, env),
       });
   } catch (error) {
+    if (isRestoreInProgress(error)) throw error;
     if (error instanceof PackIngestError)
-      return jsonError(error.status, error.code, error.message);
+      return jsonError(
+        502,
+        "rebuild_storage_failed",
+        "Stored packs could not be verified",
+      );
     throw error;
   }
-  const result = await repo.rebuildObjects(
+  const result = await env.REPOSITORIES.getByName(id).rebuildObjects(
     reindexed.map(({ id: packId, rows }) => ({
       id: packId,
       rows: rows.map(({ oid, offset, endOffset, type, tagTarget }) => ({
@@ -311,12 +355,17 @@ async function rebuildObjects(env: Env, id: string) {
         ...(tagTarget ? { tagTarget } : {}),
       })),
     })),
+    generation,
   );
   if (!result.ok)
     return jsonError(
       result.error === "conflict" ? 409 : 500,
-      result.error,
-      result.message,
+      result.error === "conflict"
+        ? "rebuild_conflict"
+        : "rebuild_verification_failed",
+      result.error === "conflict"
+        ? "The pack set changed during rebuild"
+        : "Object table verification failed",
     );
   return Response.json({
     packs: result.packs,

@@ -11,6 +11,8 @@ export type FileMode = components["schemas"]["FileMode"];
 export type Token = components["schemas"]["Token"];
 export type CreatedToken = components["schemas"]["CreatedToken"];
 export type RestoreResult = components["schemas"]["RestoreResult"];
+export type RestorePending = components["schemas"]["RestorePending"];
+export type RestoreOperation = RestoreResult | RestorePending;
 export type RebuildResult = components["schemas"]["RebuildResult"];
 
 export interface TokenInput {
@@ -226,16 +228,35 @@ export class Litegit {
     if (!response.ok) ok(undefined, error, response, "revokeToken");
   }
 
-  /** Point-in-time restore. Admin token only; unavailable locally (501). */
-  async restore(id: string, at: Date | string): Promise<RestoreResult> {
+  /** Admin-only recovery. Pending results stay fenced; retry the same key/at. */
+  async restore(
+    id: string,
+    at: Date | string,
+    idempotencyKey: string,
+  ): Promise<RestoreOperation> {
+    if (!idempotencyKey)
+      throw new TypeError("restore requires an idempotencyKey");
     const { data, error, response } = await this.raw.POST(
       "/api/v1/repos/{id}/admin/restore",
       {
-        params: { path: { id } },
+        params: { path: { id }, header: { "Idempotency-Key": idempotencyKey } },
         body: { at: at instanceof Date ? at.toISOString() : at },
       },
     );
     return ok(data, error, response, "restore");
+  }
+
+  async restoreStatus(
+    id: string,
+    idempotencyKey: string,
+  ): Promise<RestoreOperation> {
+    const { data, error, response } = await this.raw.GET(
+      "/api/v1/repos/{id}/admin/restore",
+      {
+        params: { path: { id }, query: { operation: idempotencyKey } },
+      },
+    );
+    return ok(data, error, response, "restoreStatus");
   }
 
   async rebuildObjects(id: string): Promise<RebuildResult> {

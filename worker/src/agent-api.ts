@@ -3,6 +3,7 @@
 // Durable Object transaction as receive-pack.
 import { CommitBuilder } from "../../core/pkg/litegit_core.js";
 import type { Principal } from "./auth";
+import { devHooksEnabled } from "./dev";
 import { jsonError, snakeCase } from "./errors";
 import {
   ObjectReadError,
@@ -11,8 +12,15 @@ import {
 } from "./git/object-reader";
 import { packKeys, S3PackIngest, serverTiming } from "./git/pack";
 import { OID, type PackMeta, validRefName, ZERO_OID } from "./git/types";
+import {
+  COMMIT_JSON,
+  jsonText,
+  MAX_DECODED_BYTES,
+  readJsonBytes,
+} from "./json-body";
 import { PackIngestError } from "./pack-ingest";
 import type { CommitResult } from "./repository";
+import { isRestoreInProgress, RestoreInProgress } from "./restore-state";
 
 type Repo = DurableObjectStub<import("./repository").Repository>;
 
@@ -44,6 +52,7 @@ export function validPath(path: string): boolean {
 }
 
 function readFailure(error: unknown): Response {
+  if (isRestoreInProgress(error)) throw error;
   if (error instanceof ObjectReadError) {
     console.error(
       JSON.stringify({ event: "object-read-failed", code: error.code }),
@@ -159,41 +168,6 @@ function actorOf(principal: Principal): string {
   return principal.kind === "admin" ? "admin" : principal.id;
 }
 
-// Reads at most 32 MiB. An oversized body is drained, up to another 32 MiB, so
-// the client finishes sending and reads the 413 instead of a reset.
-async function readBody(request: Request): Promise<Uint8Array | "too_large"> {
-  const reader = request.body?.getReader();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  if (reader)
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.byteLength;
-        if (size > MAX_BODY_BYTES) {
-          while (size <= 2 * MAX_BODY_BYTES) {
-            const next = await reader.read();
-            if (next.done) break;
-            size += next.value.byteLength;
-          }
-          await reader.cancel().catch(() => {});
-          return "too_large";
-        }
-        chunks.push(value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  const body = new Uint8Array(size);
-  let at = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, at);
-    at += chunk.byteLength;
-  }
-  return body;
-}
-
 // Strict standard base64, checked in one linear pass: a regex over a multi-MiB
 // string can exhaust the engine's stack.
 function base64Length(text: string): number | undefined {
@@ -246,12 +220,10 @@ function person(value: unknown): Person | undefined {
 }
 
 // Validates the JSON body; returns the parsed request or an error response.
-function parseCommit(body: Uint8Array): CommitRequest | Response {
+function parseCommit(text: string): CommitRequest | Response {
   let value: unknown;
   try {
-    value = JSON.parse(
-      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(body),
-    );
+    value = JSON.parse(text);
   } catch {
     return badRequest("invalid_json", "Request body is not valid JSON");
   }
@@ -293,6 +265,7 @@ function parseCommit(body: Uint8Array): CommitRequest | Response {
   if (!Array.isArray(v.changes) || v.changes.length === 0)
     return badRequest("invalid_changes", "changes must be a non-empty array");
   const changes: Change[] = [];
+  let decodedBytes = 0;
   for (const raw of v.changes) {
     if (typeof raw !== "object" || raw === null)
       return badRequest("invalid_changes", "Each change must be an object");
@@ -324,6 +297,13 @@ function parseCommit(body: Uint8Array): CommitRequest | Response {
       // Reject oversized content before decoding it.
       if (length > MAX_FILE_BYTES)
         return jsonError(413, "file_too_large", "A file exceeds 8 MiB");
+      decodedBytes += length;
+      if (decodedBytes > MAX_DECODED_BYTES)
+        return jsonError(
+          413,
+          "json_limit_exceeded",
+          "Decoded content exceeds 8 MiB",
+        );
       const content = decodeBase64(change.content_base64);
       changes.push({
         op: "put",
@@ -395,31 +375,42 @@ export async function postCommit(
 ): Promise<Response> {
   if (principal.kind === "token" && principal.access !== "write")
     return jsonError(403, "forbidden", "This token is read-only");
+  const generation = principal.generation ?? (await repo.requestGeneration());
   const key = request.headers.get("Idempotency-Key");
   if (key === null || !IDEMPOTENCY_KEY.test(key))
     return badRequest(
       "invalid_idempotency_key",
       "Idempotency-Key must be 1 to 128 of [A-Za-z0-9._:-]",
     );
-  const body = await readBody(request);
-  if (body === "too_large")
-    return jsonError(413, "payload_too_large", "Request body exceeds 32 MiB");
+  if (devHooksEnabled(env) && (await repo.takeFault("api_mark_before_body")))
+    await repo.markBodyStarted();
+  let body: Uint8Array | undefined = await readJsonBytes(
+    request,
+    MAX_BODY_BYTES,
+  );
+  // A restore aborts the old RPC session, so reacquire the stub after reading
+  // a potentially slow body and reject its captured generation before work.
+  repo = env.REPOSITORIES.getByName(repoId);
+  if ((await repo.requestGeneration()) !== generation)
+    throw new RestoreInProgress();
   if (!(await repo.getRefs())) return notFound("Repository not found");
   const actor = actorOf(principal);
   const requestHash = await sha256(body);
-  // Replays need no parsing or storage work.
-  const prior = await repo.getOperation(actor, key);
-  if (prior)
-    return prior.requestHash === requestHash
-      ? Response.json(prior.result, { status: 201 })
+  let text = jsonText(body, COMMIT_JSON);
+  body = undefined;
+  const parsed = parseCommit(text);
+  text = "";
+  if (parsed instanceof Response) return parsed;
+  const ref = `refs/heads/${parsed.branch}`;
+  const preflight = await repo.commitPreflight(actor, key, ref, generation);
+  if (preflight.operation)
+    return preflight.operation.requestHash === requestHash
+      ? Response.json(preflight.operation.result, { status: 201 })
       : jsonError(
           422,
           "idempotency_key_reused",
           "This key was used with a different request",
         );
-  const parsed = parseCommit(body);
-  if (parsed instanceof Response) return parsed;
-  const ref = `refs/heads/${parsed.branch}`;
   const prefixes = principal.kind === "token" ? principal.refPrefixes : null;
   if (prefixes && !prefixes.some((prefix) => ref.startsWith(prefix)))
     return jsonError(
@@ -427,16 +418,16 @@ export async function postCommit(
       "ref_forbidden",
       "The branch is outside this token's ref prefixes",
     );
-  const current = await repo.refOid(ref);
-  if (current !== parsed.expectedHead)
+  if (preflight.currentHead !== parsed.expectedHead)
     return Response.json(
       {
         error: "conflict",
         message: "The branch is not at expected_head",
-        current_head: current,
+        current_head: preflight.currentHead,
       },
       { status: 409 },
     );
+  if (devHooksEnabled(env)) await repo.pauseForTest("api");
   const store = new ObjectStore(repoId, env, repo);
   let built: { commit: string; tree: string; pack: Uint8Array };
   try {
@@ -497,6 +488,9 @@ export async function postCommit(
       builder.free();
     }
   } catch (error) {
+    const fresh = env.REPOSITORIES.getByName(repoId);
+    if ((await fresh.requestGeneration()) !== generation)
+      throw new RestoreInProgress();
     return builderFailure(error);
   } finally {
     store.close();
@@ -528,6 +522,7 @@ export async function postCommit(
     operation_id: crypto.randomUUID(),
   };
   const commitStarted = performance.now();
+  repo = env.REPOSITORIES.getByName(repoId);
   const outcome = await repo.commitApi(
     meta,
     ingested.objects,
@@ -538,6 +533,7 @@ export async function postCommit(
     },
     prefixes,
     { actor, key, requestHash, result },
+    generation,
   );
   switch (outcome.status) {
     case "committed":

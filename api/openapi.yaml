@@ -7,6 +7,12 @@ info:
     JSON API for agents. Git clients use smart HTTP on `/<repo-id>.git` with
     HTTP Basic auth; that protocol is not described here.
 
+    All API responses use Cache-Control: no-store. JSON is checked before parsing:
+    maximum depth 8, 16,384 nodes, 1,024 changes, and bounded strings. Commit content
+    totals at most 8 MiB decoded. Smaller control endpoints have 4 or 16 KiB bodies.
+    A repository under restore returns 503 restore_in_progress, except the admin
+    restore endpoint used to inspect and retry the pending operation.
+
     Errors are JSON objects with a machine-readable `error` and an optional
     human-readable `message`. Requests larger than about 100 MB may be rejected
     by the Cloudflare edge with a non-JSON 413 before reaching the Worker.
@@ -41,6 +47,10 @@ paths:
             schema:
               $ref: "#/components/schemas/CreateRepositoryRequest"
       responses:
+        "413":
+          $ref: "#/components/responses/JsonTooLarge"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
         "201":
           description: Repository created.
           content:
@@ -68,6 +78,8 @@ paths:
       tags: [repositories]
       summary: Look up a repository
       responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
         "200":
           description: The repository.
           content:
@@ -86,6 +98,8 @@ paths:
       tags: [content]
       summary: Read the current refs
       responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
         "200":
           description: The symbolic HEAD and all refs.
           content:
@@ -119,6 +133,8 @@ paths:
           schema:
             $ref: "#/components/schemas/Path"
       responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
         "200":
           description: Raw file bytes. For symlinks, the link target.
           headers:
@@ -176,6 +192,8 @@ paths:
             schema:
               $ref: "#/components/schemas/CommitRequest"
       responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
         "201":
           description: Commit created, or the replay of an earlier response.
           content:
@@ -210,7 +228,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ConflictError"
         "413":
-          description: The JSON body exceeds 32 MiB or a file exceeds 8 MiB.
+          description: The JSON body exceeds 32 MiB, a structural budget is exceeded, or decoded content exceeds 8 MiB in total.
           content:
             application/json:
               schema:
@@ -234,6 +252,8 @@ paths:
       tags: [commits]
       summary: Resolve a committed operation by idempotency key
       responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
         "200":
           description: The committed operation and its original result.
           content:
@@ -263,6 +283,10 @@ paths:
             schema:
               $ref: "#/components/schemas/CreateTokenRequest"
       responses:
+        "413":
+          $ref: "#/components/responses/JsonTooLarge"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
         "201":
           description: Token created.
           content:
@@ -282,6 +306,8 @@ paths:
       tags: [tokens]
       summary: List repository tokens, without secrets
       responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
         "200":
           description: Every token of the repository.
           content:
@@ -308,6 +334,8 @@ paths:
       summary: Revoke a repository token
       description: Revocation applies to every later request.
       responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
         "204":
           description: Token revoked.
         "401":
@@ -319,14 +347,50 @@ paths:
   /api/v1/repos/{id}/admin/restore:
     parameters:
       - $ref: "#/components/parameters/RepositoryId"
+    get:
+      operationId: getRestoreStatus
+      tags: [admin]
+      summary: Read a restore operation while the repository is fenced
+      parameters:
+        - name: operation
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/IdempotencyKey"
+      responses:
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+        "200":
+          description: Completed restore.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestoreResult"
+        "202":
+          description: Restore pending; the repository remains fenced.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestorePending"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
     post:
       operationId: restoreRepository
       tags: [admin]
       summary: Restore a repository to an earlier time
       description: |
-        Uses Durable Object point-in-time recovery. Tokens revoked after the
-        restore point stay revoked; tokens created after it are removed.
-        Unavailable in local development.
+        Uses Durable Object point-in-time recovery behind a durable fence in a
+        separate auth object. Tokens and revocations are never rolled back.
+        Requires a new Repository session and verified refs before releasing the
+        fence. On failure returns a pending operation and stays fenced. Repeat
+        the same key and timestamp to resume; completed requests replay their
+        result. A plain local restore is pending with restore_unavailable.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
@@ -334,12 +398,22 @@ paths:
             schema:
               $ref: "#/components/schemas/RestoreRequest"
       responses:
+        "413":
+          $ref: "#/components/responses/JsonTooLarge"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
         "200":
-          description: Repository restored.
+          description: Repository restored, verified, and unfenced.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/RestoreResult"
+        "202":
+          description: Restore pending; retry with the same key and timestamp.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestorePending"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -348,12 +422,12 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
-        "501":
-          description: Point-in-time recovery is unavailable, as in local development.
+        "422":
+          description: The restore key was already used with a different timestamp.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
+                $ref: "#/components/schemas/IdempotencyKeyReusedError"
   /api/v1/repos/{id}/admin/rebuild-objects:
     parameters:
       - $ref: "#/components/parameters/RepositoryId"
@@ -366,6 +440,10 @@ paths:
         match the stored one, and replaces the object table in one verified
         transaction.
       responses:
+        "413":
+          $ref: "#/components/responses/JsonTooLarge"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
         "200":
           description: Object table rebuilt.
           content:
@@ -417,10 +495,22 @@ components:
       name: Idempotency-Key
       in: header
       required: true
-      description: Scoped to the token and repository, and bound to a hash of the request body.
+      description: Scoped to the actor and repository. Commit keys bind the raw body; restore keys bind the parsed target timestamp.
       schema:
         $ref: "#/components/schemas/IdempotencyKey"
   responses:
+    RestoreInProgress:
+      description: A restore is pending. All repository access is fenced; the admin may retry or inspect the restore endpoint.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    JsonTooLarge:
+      description: A JSON body, structure, string, change-count, or decoded-content budget is exceeded.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     BadRequest:
       description: The request is invalid.
       content:
@@ -527,7 +617,8 @@ components:
         content_base64:
           type: string
           contentEncoding: base64
-          description: File content. A file may not exceed 8 MiB.
+          maxLength: 11184812
+          description: File content. All decoded files in one commit total at most 8 MiB.
         executable:
           type: boolean
           default: false
@@ -566,12 +657,14 @@ components:
             - type: "null"
         message:
           type: string
+          maxLength: 1048576
         author:
           $ref: "#/components/schemas/Person"
         committer:
           $ref: "#/components/schemas/Person"
         changes:
           type: array
+          maxItems: 1024
           description: Paths must be unique within one request.
           items:
             $ref: "#/components/schemas/Change"
@@ -678,23 +771,65 @@ components:
           description: A time within the last 30 days.
     RestoreResult:
       type: object
-      required: [at, bookmark, undo_bookmark, tokens_removed, refs]
+      required: [status, operation_id, at, phase, bookmark, undo_bookmark, previous_session, session, tokens_removed, refs]
       properties:
+        status:
+          type: string
+          enum: [complete]
+        operation_id:
+          type: string
         at:
           type: string
           format: date-time
+        phase:
+          type: string
+          enum: [complete]
         bookmark:
           type: string
         undo_bookmark:
           type: string
           description: Restoring to this bookmark undoes the restore.
+        previous_session:
+          type: string
+          description: Repository session that prepared the restore.
+        session:
+          type: string
+          description: Verified new Repository session.
         tokens_removed:
           type: integer
-          minimum: 0
+          enum: [0]
+          deprecated: true
+          description: Always zero; authorization is stored outside the restored database.
         refs:
           type: array
           items:
             $ref: "#/components/schemas/Ref"
+    RestorePending:
+      type: object
+      required: [status, operation_id, at, phase]
+      properties:
+        status:
+          type: string
+          enum: [pending]
+        operation_id:
+          type: string
+        at:
+          type: string
+          format: date-time
+        phase:
+          type: string
+          enum: [fencing, preparing, restarting, verifying, releasing]
+        error:
+          type: string
+          enum: [restore_unavailable, restart_unconfirmed, verification_failed, restore_failed]
+        bookmark:
+          type: string
+        undo_bookmark:
+          type: string
+        previous_session:
+          type: string
+        session:
+          type: string
     RebuildResult:
       type: object
       required: [packs, objects, refs]

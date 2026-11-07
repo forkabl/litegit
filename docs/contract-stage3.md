@@ -14,3 +14,32 @@
 ## Restore and rebuild (admin only)
 - POST /api/v1/repos/{id}/admin/restore {"at": RFC 3339} -> restores the repository's Durable Object to that point using point-in-time recovery (getBookmarkForTime, onNextSessionRestoreBookmark, then restart the object). Remote-only (PITR is not available locally).
 - POST /api/v1/repos/{id}/admin/rebuild-objects -> rebuilds the objects table by re-indexing every registered pack from the bucket with the same ingest code, then verifies the table; returns counts.
+
+## Recovery and input hardening update
+
+- Tokens live in a separate `RepositoryAuth` SQLite DO, paired by the Repository
+  object ID. Legacy hashes are imported once, lazily, without resetting data.
+  PITR never restores authorization: revoked tokens stay revoked and tokens
+  created after the restore point remain valid.
+- Restore POST requires `Idempotency-Key: <1-128 chars [A-Za-z0-9._:-]>`.
+  Same key and timestamp resumes/replays; another timestamp returns 422
+  `idempotency_key_reused`. Another active restore returns 503.
+- Restore 200 includes `status: "complete"`, `operation_id`, `phase: "complete"`,
+  `at`, `bookmark`, `undo_bookmark`, `previous_session`, `session`,
+  `tokens_removed: 0`, and `refs`. Session IDs must differ.
+- Restore 202 includes `status: "pending"`, `operation_id`, `at`, `phase`, and
+  an optional stable `error`: `restore_unavailable`, `restart_unconfirmed`,
+  `verification_failed`, or `restore_failed`. The fence stays closed on failure.
+  A normal local restore uses this response instead of 501.
+- GET `/repos/{id}/admin/restore?operation=<Idempotency-Key>` returns that 200/202
+  operation, or 404. Admin only; available while fenced, as is restore POST.
+- During restore all other repository routes return JSON 503
+  `restore_in_progress`. Write transactions also reject the old generation
+  after the fence clears. Compaction and rebuild cannot publish through a fence.
+- Restore/rebuild errors never return raw backend messages. Rebuild errors are
+  409 `rebuild_conflict`, 500 `rebuild_verification_failed`, or 502
+  `rebuild_storage_failed`.
+- API responses have `Cache-Control: no-store`. JSON inputs are structurally
+  bounded before parsing: depth 8, 16,384 nodes, bounded strings, no duplicate
+  keys, and no unknown top-level fields. Budget violations return 413
+  `json_limit_exceeded` (or `payload_too_large` for the byte limit).

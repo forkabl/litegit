@@ -7,6 +7,7 @@ import {
   PACK_THRESHOLD,
   selectPacks,
 } from "./compaction-policy";
+import { devHooksEnabled } from "./dev";
 import {
   MAX_NEGOTIATION_IDS,
   MAX_REF_UPDATES,
@@ -21,16 +22,13 @@ import {
   validRefName,
   ZERO_OID,
 } from "./git/types";
+import type { LegacyTokenRow } from "./repository-auth";
 import {
-  fromHex,
-  newToken,
-  TOKEN_PATTERN,
-  type TokenAccess,
-  type TokenDescription,
-  type TokenGrant,
-  toHex,
-  tokenDigest,
-} from "./tokens";
+  isRestoreInProgress,
+  RestoreInProgress,
+  type RestoreSnapshot,
+} from "./restore-state";
+import { toHex } from "./tokens";
 
 const MIGRATIONS = [
   `CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -87,34 +85,21 @@ const DEV_FAULTS = new Set([
   "drop_response_after_commit",
   "compact_pause_before_swap",
   "compact_release",
+  "restore_restart_failure",
+  "api_pause_after_preflight",
+  "api_release",
+  "api_mark_before_body",
+  "push_pause_before_commit",
+  "push_release",
 ]);
 
 export type RestorePreparation =
-  | { ok: true; bookmark: string; undoBookmark: string }
-  | { ok: false; message: string };
+  | { ok: true; bookmark: string; undoBookmark: string; session: string }
+  | { ok: false };
 export type RebuildResult =
   | { ok: true; packs: number; objects: number; refs: number }
   | { ok: false; error: "conflict" | "verification_failed"; message: string };
 
-// A type alias, not an interface, so it satisfies the SQL row constraint.
-type TokenRow = {
-  id: string;
-  hash: string;
-  access: TokenAccess;
-  ref_prefixes: string | null;
-  expires_at: number | null;
-  created_at: number;
-};
-function describeToken(row: TokenRow): TokenDescription {
-  return {
-    id: row.id,
-    access: row.access,
-    ref_prefixes: row.ref_prefixes ? JSON.parse(row.ref_prefixes) : null,
-    expires_at:
-      row.expires_at === null ? null : new Date(row.expires_at).toISOString(),
-    created_at: new Date(row.created_at).toISOString(),
-  };
-}
 function invalidRow(row: ObjectRow, packSize: number): boolean {
   return (
     !OID.test(row.oid) ||
@@ -132,8 +117,48 @@ function invalidRow(row: ObjectRow, packSize: number): boolean {
   );
 }
 const MAX_TAG_DEPTH = 64;
+const RESTORE_TEST_TABLES = [
+  "repository",
+  "packs",
+  "objects",
+  "refs",
+  "operations",
+  "tokens",
+  "kv",
+  "compaction_jobs",
+  "compaction_rows",
+  "clone_pack",
+] as const;
 
 export class Repository extends DurableObject<Env> {
+  private readonly session = crypto.randomUUID();
+  private restoreFence: string | null = null;
+  private generation = 0;
+  private readonly barriers = new Set<string>();
+  private auth() {
+    return this.env.REPOSITORY_AUTH.getByName(this.ctx.id.toString());
+  }
+  private async refreshFence() {
+    const state = await this.auth().state();
+    if (state.operation || state.generation < this.generation)
+      throw new RestoreInProgress();
+    // Only the durable coordinator can authorize reopening. A stale reply
+    // cannot roll back a generation installed by fenceForRestore.
+    this.generation = state.generation;
+    this.restoreFence = null;
+  }
+  private assertOpen(expectedGeneration?: number) {
+    if (
+      this.restoreFence !== null ||
+      (expectedGeneration !== undefined &&
+        expectedGeneration !== this.generation)
+    )
+      throw new RestoreInProgress();
+  }
+  private requireDev() {
+    if (!devHooksEnabled(this.env)) throw new Error("dev_hooks_disabled");
+  }
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
@@ -156,10 +181,30 @@ export class Repository extends DurableObject<Env> {
           sql.exec("INSERT INTO schema_migrations (version) VALUES (?)", i + 1);
         }
       });
+      const auth = this.auth();
+      await auth.importLegacy(
+        ctx.id.toString(),
+        ctx.storage.sql.exec<LegacyTokenRow>("SELECT * FROM tokens").toArray(),
+      );
+      const state = await auth.state();
+      this.generation = state.generation;
+      this.restoreFence = state.operation?.operation_id ?? null;
+      if (state.operation?.test && state.operation.phase === "restarting") {
+        this.requireDev();
+        const snapshot = await auth.testSnapshot(state.operation.at);
+        if (!snapshot) throw new Error("Restore checkpoint missing");
+        this.applyTestSnapshot(snapshot);
+      }
+      // This also removes token rows resurrected by an old PITR image. The auth
+      // object's one-time import marker is outside that image.
+      ctx.storage.sql.exec("DELETE FROM tokens");
+      if (this.restoreFence) this.abandonCompactions();
     });
   }
 
   async create(id?: string): Promise<boolean> {
+    await this.refreshFence();
+    this.assertOpen();
     if (id && !/^[a-z0-9-]{1,64}$/.test(id))
       throw new Error("Invalid repository ID");
     const created = this.ctx.storage.transactionSync(
@@ -178,7 +223,7 @@ export class Repository extends DurableObject<Env> {
     return created;
   }
 
-  async getRefs(): Promise<RepositoryRefs | null> {
+  private readRefs(): RepositoryRefs | null {
     const head = this.ctx.storage.sql
       .exec<{ head: string }>("SELECT head FROM repository WHERE singleton = 1")
       .toArray()[0];
@@ -196,7 +241,21 @@ export class Repository extends DurableObject<Env> {
     return { head: head.head, refs };
   }
 
+  async initializeAuth(): Promise<boolean> {
+    await this.refreshFence();
+    return this.exists();
+  }
+  async requestGeneration(): Promise<number> {
+    this.assertOpen();
+    return this.generation;
+  }
+  async getRefs(): Promise<RepositoryRefs | null> {
+    this.assertOpen();
+    return this.readRefs();
+  }
+
   async lookupObjects(oids: string[]): Promise<StoredObject[]> {
+    this.assertOpen();
     if (oids.length > MAX_NEGOTIATION_IDS || oids.some((oid) => !OID.test(oid)))
       throw new Error("Invalid object lookup");
     const found: StoredObject[] = [];
@@ -209,6 +268,7 @@ export class Repository extends DurableObject<Env> {
 
   /** Bounds generator metadata to this repository, without loading its object table. */
   async packReadObjectCount(): Promise<number> {
+    this.assertOpen();
     return this.ctx.storage.sql
       .exec<{ count: number }>(
         "SELECT COUNT(*) AS count FROM objects JOIN packs ON objects.pack_id = packs.id WHERE packs.state = 'live'",
@@ -220,6 +280,7 @@ export class Repository extends DurableObject<Env> {
   async lookupObjectLocations(
     oids: string[],
   ): Promise<(ObjectLocation | null)[]> {
+    this.assertOpen();
     if (oids.length > 128 || oids.some((oid) => !OID.test(oid)))
       throw new Error("Invalid object lookup batch");
     const found = new Map<string, ObjectLocation>();
@@ -286,15 +347,24 @@ export class Repository extends DurableObject<Env> {
     objectRows: ObjectRow[],
     refUpdates: RefUpdate[],
     // Write tokens may be limited to ref prefixes; null means any ref.
-    refPrefixes: readonly string[] | null = null,
+    refPrefixes: readonly string[] | null,
+    generation: number,
   ): Promise<RefResult[]> {
+    await this.refreshFence();
     try {
-      const result = this.ctx.storage.transactionSync(() =>
-        this.pushTransaction(packMeta, objectRows, refUpdates, refPrefixes),
-      );
+      const result = this.ctx.storage.transactionSync(() => {
+        this.assertOpen(generation);
+        return this.pushTransaction(
+          packMeta,
+          objectRows,
+          refUpdates,
+          refPrefixes,
+        );
+      });
       if (result.every((row) => row.ok)) await this.scheduleAfterWrite();
       return result;
-    } catch {
+    } catch (error) {
+      if (isRestoreInProgress(error)) throw error;
       return refUpdates.map(({ name }) => ({
         name,
         ok: false,
@@ -311,6 +381,7 @@ export class Repository extends DurableObject<Env> {
     refUpdates: RefUpdate[],
     refPrefixes: readonly string[] | null,
   ): RefResult[] {
+    this.assertOpen();
     const rejectAll = (message: string): RefResult[] =>
       refUpdates.map(({ name }) => ({ name, ok: false, message }));
     if (!refUpdates.length || refUpdates.length > MAX_REF_UPDATES)
@@ -481,6 +552,7 @@ export class Repository extends DurableObject<Env> {
     actor: string,
     key: string,
   ): Promise<{ requestHash: string; result: CommitResult } | null> {
+    this.assertOpen();
     const row = this.ctx.storage.sql
       .exec<{ request_hash: string; result: string }>(
         "SELECT request_hash, result FROM operations WHERE actor = ? AND key = ?",
@@ -491,6 +563,35 @@ export class Repository extends DurableObject<Env> {
     return row
       ? { requestHash: row.request_hash, result: JSON.parse(row.result) }
       : null;
+  }
+
+  async commitPreflight(
+    actor: string,
+    key: string,
+    ref: string,
+    generation: number,
+  ) {
+    this.assertOpen(generation);
+    const row = this.ctx.storage.sql
+      .exec<{ request_hash: string; result: string }>(
+        "SELECT request_hash,result FROM operations WHERE actor=? AND key=?",
+        actor,
+        key,
+      )
+      .toArray()[0];
+    const currentHead =
+      this.ctx.storage.sql
+        .exec<{ oid: string }>("SELECT oid FROM refs WHERE name=?", ref)
+        .toArray()[0]?.oid ?? null;
+    return {
+      operation: row
+        ? {
+            requestHash: row.request_hash,
+            result: JSON.parse(row.result) as CommitResult,
+          }
+        : null,
+      currentHead,
+    };
   }
 
   /** Commits an API change set through the push transaction and records its
@@ -506,9 +607,12 @@ export class Repository extends DurableObject<Env> {
       requestHash: string;
       result: CommitResult;
     },
+    generation: number,
   ): Promise<CommitOutcome> {
+    await this.refreshFence();
     try {
       const result = this.ctx.storage.transactionSync((): CommitOutcome => {
+        this.assertOpen(generation);
         const sql = this.ctx.storage.sql;
         const prior = sql
           .exec<{ request_hash: string; result: string }>(
@@ -556,13 +660,15 @@ export class Repository extends DurableObject<Env> {
       });
       if (result.status === "committed") await this.scheduleAfterWrite();
       return result;
-    } catch {
+    } catch (error) {
+      if (isRestoreInProgress(error)) throw error;
       return { status: "rejected", message: "repository transaction failed" };
     }
   }
 
   /** The current commit of a ref, or null. */
   async refOid(name: string): Promise<string | null> {
+    this.assertOpen();
     return (
       this.ctx.storage.sql
         .exec<{ oid: string }>("SELECT oid FROM refs WHERE name = ?", name)
@@ -623,6 +729,7 @@ export class Repository extends DurableObject<Env> {
     );
   }
   async compactionStatus(id?: string) {
+    this.assertOpen();
     return {
       job: this.job(id),
       packs: await this.listPacks(),
@@ -642,7 +749,10 @@ export class Repository extends DurableObject<Env> {
   async requestCompaction(
     mode: CompactMode,
     automatic = false,
+    generation = this.generation,
   ): Promise<CompactJob> {
+    await this.refreshFence();
+    this.assertOpen(generation);
     const job = this.ctx.storage.transactionSync(() => {
       if (!this.exists()) throw new Error("Repository not found");
       const current = this.job();
@@ -679,6 +789,7 @@ export class Repository extends DurableObject<Env> {
         dispatches: 0,
         fence: "",
         createdAt: Date.now(),
+        generation: this.generation,
       };
       this.saveJob(created);
       return created;
@@ -701,6 +812,13 @@ export class Repository extends DurableObject<Env> {
       await this.requestCompaction("geometric", true);
   }
   async alarm(): Promise<void> {
+    try {
+      await this.refreshFence();
+    } catch (error) {
+      if (isRestoreInProgress(error)) return;
+      throw error;
+    }
+    if (this.restoreFence) return;
     const job = this.job();
     if (!job || !["queued", "running"].includes(job.state)) return;
     if (job.state === "running" && job.until > Date.now()) {
@@ -746,6 +864,8 @@ export class Repository extends DurableObject<Env> {
     }
   }
   async claimCompaction(id: string, claim: string): Promise<CompactJob | null> {
+    await this.refreshFence();
+    this.assertOpen();
     const job = this.job(id);
     if (job?.state === "running" && job.fence === claim) return job;
     if (
@@ -757,6 +877,7 @@ export class Repository extends DurableObject<Env> {
     job.state = "running";
     job.phase = "merging";
     job.fence = claim;
+    job.generation = this.generation;
     job.attempt++;
     job.until = Date.now() + 20 * 60_000;
     this.saveJob(job);
@@ -767,6 +888,7 @@ export class Repository extends DurableObject<Env> {
     fence: string,
     phase: string,
   ): Promise<boolean> {
+    this.assertOpen();
     const job = this.job(id);
     if (job?.state !== "running" || job.fence !== fence) return false;
     job.phase = phase;
@@ -778,6 +900,7 @@ export class Repository extends DurableObject<Env> {
     fence: string,
     message: string,
   ): Promise<void> {
+    if (this.restoreFence) return;
     const job = this.job(id);
     if (job?.state !== "running" || job.fence !== fence) return;
     job.state = "failed";
@@ -791,11 +914,16 @@ export class Repository extends DurableObject<Env> {
     rows: CompactRow[],
     cloneSafe: boolean,
     metrics: Record<string, string | number | boolean | null>,
+    generation: number,
   ): Promise<CompactJob | null> {
+    await this.refreshFence();
     const swapStarted = performance.now();
     const result = this.ctx.storage.transactionSync(() => {
+      this.assertOpen(generation);
       const sql = this.ctx.storage.sql;
       const job = this.job(id);
+      if (job && job.generation !== this.generation)
+        throw new RestoreInProgress();
       if (job?.state === "applied" && job.result?.packId === meta.id)
         return job;
       if (job?.state !== "running" || job.fence !== fence) return null;
@@ -916,6 +1044,7 @@ export class Repository extends DurableObject<Env> {
   async clonePack(
     wants: string[],
   ): Promise<{ key: string; size: number } | null> {
+    this.assertOpen();
     const candidate = this.ctx.storage.sql
       .exec<{ key: string; size: number }>(
         "SELECT packs.key,packs.size FROM clone_pack JOIN packs ON packs.id=clone_pack.pack_id JOIN repository ON repository.singleton=1 WHERE packs.state='live' AND clone_pack.ref_version=repository.ref_version AND (SELECT COUNT(*) FROM packs WHERE state='live')=1",
@@ -937,115 +1066,6 @@ export class Repository extends DurableObject<Env> {
     return candidate;
   }
 
-  // Tokens. Management is admin-only in the Worker.
-  async createToken(
-    access: TokenAccess,
-    refPrefixes: string[] | null,
-    expiresAt: number | null,
-  ): Promise<(TokenDescription & { token: string }) | null> {
-    if (!this.exists()) return null;
-    const { id, token } = newToken();
-    const row: TokenRow = {
-      id,
-      hash: toHex(await tokenDigest(token)),
-      access,
-      ref_prefixes: refPrefixes ? JSON.stringify(refPrefixes) : null,
-      expires_at: expiresAt,
-      created_at: Date.now(),
-    };
-    this.ctx.storage.sql.exec(
-      "INSERT INTO tokens (id, hash, access, ref_prefixes, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-      row.id,
-      row.hash,
-      row.access,
-      row.ref_prefixes,
-      row.expires_at,
-      row.created_at,
-    );
-    return { ...describeToken(row), token };
-  }
-
-  async listTokens(): Promise<TokenDescription[] | null> {
-    if (!this.exists()) return null;
-    return this.ctx.storage.sql
-      .exec<TokenRow>("SELECT * FROM tokens ORDER BY created_at, id")
-      .toArray()
-      .map(describeToken);
-  }
-
-  async revokeToken(id: string): Promise<boolean> {
-    return (
-      this.ctx.storage.sql
-        .exec("DELETE FROM tokens WHERE id = ? RETURNING id", id)
-        .toArray().length === 1
-    );
-  }
-
-  /** Returns the grant for a valid, unexpired token of this repository. */
-  async verifyToken(token: string): Promise<TokenGrant | null> {
-    const id = TOKEN_PATTERN.exec(token)?.[1];
-    const supplied = await tokenDigest(token);
-    const row = id
-      ? this.ctx.storage.sql
-          .exec<TokenRow>("SELECT * FROM tokens WHERE id = ?", id)
-          .toArray()[0]
-      : undefined;
-    // Compare a digest even for unknown IDs so both paths do the same work.
-    const expected = row ? fromHex(row.hash) : new Uint8Array(32);
-    const matches = crypto.subtle.timingSafeEqual(supplied, expected);
-    if (!row || !matches || !this.exists()) return null;
-    if (row.expires_at !== null && row.expires_at <= Date.now()) return null;
-    return {
-      id: row.id,
-      access: row.access,
-      refPrefixes: row.ref_prefixes ? JSON.parse(row.ref_prefixes) : null,
-    };
-  }
-
-  async tokenIds(): Promise<string[]> {
-    return this.ctx.storage.sql
-      .exec<{ id: string }>("SELECT id FROM tokens")
-      .toArray()
-      .map((row) => row.id);
-  }
-
-  /** After a restore, removes tokens that did not exist just before it, so
-   * tokens revoked after the restore point are not revived. */
-  async reconcileTokens(liveIds: string[]): Promise<number> {
-    const live = new Set(liveIds);
-    let removed = 0;
-    for (const id of await this.tokenIds())
-      if (!live.has(id)) {
-        this.ctx.storage.sql.exec("DELETE FROM tokens WHERE id = ?", id);
-        removed++;
-      }
-    return removed;
-  }
-
-  // Point-in-time recovery: https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#pitr-point-in-time-recovery-api
-  async prepareRestore(at: number): Promise<RestorePreparation> {
-    try {
-      const bookmark = await this.ctx.storage.getBookmarkForTime(at);
-      const undoBookmark =
-        await this.ctx.storage.onNextSessionRestoreBookmark(bookmark);
-      return { ok: true, bookmark, undoBookmark };
-    } catch (error) {
-      return {
-        ok: false,
-        message: (error instanceof Error ? error.message : String(error)).slice(
-          0,
-          200,
-        ),
-      };
-    }
-  }
-
-  /** Restarts the object so a prepared restore takes effect. Callers see
-   * this call fail, then use a new stub. */
-  async restart(): Promise<void> {
-    this.ctx.abort("restore");
-  }
-
   async listPacks(): Promise<
     {
       id: string;
@@ -1055,6 +1075,7 @@ export class Repository extends DurableObject<Env> {
       size: number;
     }[]
   > {
+    this.assertOpen();
     return this.livePacks();
   }
 
@@ -1083,13 +1104,16 @@ export class Repository extends DurableObject<Env> {
    * registration order, then verifies it. Any failure leaves it unchanged. */
   async rebuildObjects(
     packs: { id: string; rows: ObjectRow[] }[],
+    generation: number,
   ): Promise<RebuildResult> {
+    await this.refreshFence();
     const failure = (
       error: "conflict" | "verification_failed",
       message: string,
     ): RebuildResult => ({ ok: false, error, message });
     try {
       return this.ctx.storage.transactionSync(() => {
+        this.assertOpen(generation);
         const sql = this.ctx.storage.sql;
         const live = sql
           .exec<{ id: string; size: number; object_count: number }>(
@@ -1148,20 +1172,22 @@ export class Repository extends DurableObject<Env> {
         return { ok: true, packs: packs.length, objects, refs: refs.length };
       });
     } catch (error) {
-      return failure(
-        "verification_failed",
-        (error instanceof Error ? error.message : String(error)).slice(0, 200),
-      );
+      if (isRestoreInProgress(error)) throw error;
+      return failure("verification_failed", "Object table verification failed");
     }
   }
 
   // Development-only hooks. The Worker exposes them only when ENVIRONMENT=dev.
   async wipeObjects(): Promise<number> {
+    this.requireDev();
+    this.assertOpen();
     return this.ctx.storage.sql.exec("DELETE FROM objects").rowsWritten;
   }
 
   /** Row count and a SHA-256 over every object row, for comparing tables. */
   async objectsDigest(): Promise<{ objects: number; digest: string }> {
+    this.requireDev();
+    this.assertOpen();
     const rows = this.ctx.storage.sql
       .exec<Record<string, string | number | null>>(
         "SELECT oid, pack_id, offset, end_offset, type, tag_target, peeled_oid FROM objects ORDER BY oid",
@@ -1177,13 +1203,16 @@ export class Repository extends DurableObject<Env> {
   }
 
   async setFault(name: string): Promise<boolean> {
+    this.requireDev();
+    this.assertOpen();
     if (!DEV_FAULTS.has(name)) return false;
-    await this.put(`fault:${name}`, "1");
+    await this.put(`fault:${name}`, "1", this.generation);
     return true;
   }
 
   /** Consumes a one-shot fault. */
   async takeFault(name: string): Promise<boolean> {
+    this.requireDev();
     return (
       this.ctx.storage.sql
         .exec("DELETE FROM kv WHERE key = ? RETURNING key", `fault:${name}`)
@@ -1191,7 +1220,169 @@ export class Repository extends DurableObject<Env> {
     );
   }
 
-  async put(key: string, value: string): Promise<void> {
+  private abandonCompactions() {
+    for (const row of this.ctx.storage.sql
+      .exec<{ payload: string }>(
+        "SELECT payload FROM compaction_jobs WHERE state IN ('queued','running')",
+      )
+      .toArray()) {
+      const job = JSON.parse(row.payload) as CompactJob;
+      job.state = "abandoned";
+      job.phase = "restore";
+      this.saveJob(job);
+    }
+  }
+  async fenceForRestore(id: string, generation: number) {
+    const state = await this.auth().state();
+    if (state.operation?.operation_id !== id || state.generation !== generation)
+      throw new Error("Invalid restore fence");
+    this.restoreFence = id;
+    this.generation = generation;
+    this.abandonCompactions();
+    return this.restoreSession();
+  }
+  async restoreSession() {
+    return {
+      session: this.session,
+      fence: this.restoreFence,
+      generation: this.generation,
+    };
+  }
+  async prepareRestore(
+    id: string,
+    at: number,
+    test = false,
+  ): Promise<RestorePreparation> {
+    if (this.restoreFence !== id) throw new Error("Restore fence required");
+    try {
+      if (test) {
+        this.requireDev();
+        return {
+          ok: true,
+          bookmark: `dev:${at}`,
+          undoBookmark: `dev:undo:${at}`,
+          session: this.session,
+        };
+      }
+      const bookmark = await this.ctx.storage.getBookmarkForTime(at);
+      const undoBookmark =
+        await this.ctx.storage.onNextSessionRestoreBookmark(bookmark);
+      return { ok: true, bookmark, undoBookmark, session: this.session };
+    } catch {
+      return { ok: false };
+    }
+  }
+  async restartForRestore(id: string, session: string) {
+    if (this.restoreFence !== id || this.session !== session)
+      throw new Error("Restore session changed");
+    if (
+      devHooksEnabled(this.env) &&
+      (await this.takeFault("restore_restart_failure"))
+    )
+      throw new Error("Injected restart failure");
+    this.ctx.abort("restore");
+  }
+  async verifyRestore(id: string, before: string, generation: number) {
+    if (
+      this.restoreFence !== id ||
+      this.session === before ||
+      this.generation !== generation ||
+      !this.exists()
+    )
+      return { ok: false as const };
+    const refs = this.readRefs();
+    if (!refs) return { ok: false as const };
+    for (const ref of refs.refs) {
+      const object = this.object(ref.oid);
+      if (
+        !object ||
+        (ref.name.startsWith("refs/heads/") && object.type !== "commit") ||
+        (object.type === "tag" && !this.peelStored(ref.oid))
+      )
+        return { ok: false as const };
+    }
+    return {
+      ok: true as const,
+      session: this.session,
+      refs: refs.refs.map(({ name, oid }) => ({ name, oid })),
+    };
+  }
+  async clearRestoreFence(id: string, session: string, generation: number) {
+    const state = await this.auth().state();
+    if (
+      state.operation?.operation_id !== id ||
+      state.operation.phase !== "releasing" ||
+      this.session !== session ||
+      this.generation !== generation
+    )
+      throw new Error("Restore release not verified");
+    this.restoreFence = null;
+  }
+  async markBodyStarted() {
+    this.requireDev();
+    this.barriers.add("body");
+  }
+  async securityState() {
+    this.requireDev();
+    this.assertOpen();
+    return { ...(await this.restoreSession()), barriers: [...this.barriers] };
+  }
+  async pauseForTest(kind: "api" | "push") {
+    this.requireDev();
+    const flag =
+      kind === "api" ? "api_pause_after_preflight" : "push_pause_before_commit";
+    if (!(await this.takeFault(flag))) return;
+    this.barriers.add(kind);
+    const until = Date.now() + 30000;
+    try {
+      while (!this.restoreFence && !(await this.takeFault(`${kind}_release`))) {
+        if (Date.now() > until) throw new Error("Test barrier timed out");
+        await scheduler.wait(10);
+      }
+    } finally {
+      this.barriers.delete(kind);
+    }
+  }
+  async restoreTestSnapshot(): Promise<RestoreSnapshot> {
+    this.requireDev();
+    this.assertOpen();
+    const snapshot: RestoreSnapshot = {};
+    let count = 0;
+    for (const table of RESTORE_TEST_TABLES) {
+      const rows = this.ctx.storage.sql
+        .exec<Record<string, string | number | null>>(
+          `SELECT * FROM ${table} LIMIT 1001`,
+        )
+        .toArray();
+      count += rows.length;
+      if (count > 1000) throw new Error("Test checkpoint too large");
+      snapshot[table] = rows;
+    }
+    if (JSON.stringify(snapshot).length > 1024 * 1024)
+      throw new Error("Test checkpoint too large");
+    return snapshot;
+  }
+  private applyTestSnapshot(snapshot: RestoreSnapshot) {
+    this.requireDev();
+    this.ctx.storage.transactionSync(() => {
+      for (const table of [...RESTORE_TEST_TABLES].reverse())
+        this.ctx.storage.sql.exec(`DELETE FROM ${table}`);
+      for (const table of RESTORE_TEST_TABLES)
+        for (const row of snapshot[table] ?? []) {
+          const columns = Object.keys(row);
+          if (columns.some((column) => !/^[a-z_]+$/.test(column)))
+            throw new Error("Invalid test snapshot");
+          this.ctx.storage.sql.exec(
+            `INSERT INTO ${table}(${columns.join(",")}) VALUES(${columns.map(() => "?").join(",")})`,
+            ...Object.values(row),
+          );
+        }
+    });
+  }
+
+  async put(key: string, value: string, generation: number): Promise<void> {
+    await this.refreshFence();
+    this.assertOpen(generation);
     this.ctx.storage.sql.exec(
       "INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       key,
@@ -1199,6 +1390,7 @@ export class Repository extends DurableObject<Env> {
     );
   }
   async get(key: string): Promise<string | null> {
+    this.assertOpen();
     return (
       this.ctx.storage.sql
         .exec<{ value: string }>("SELECT value FROM kv WHERE key = ?", key)

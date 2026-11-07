@@ -8,10 +8,10 @@ scale, without organizations, seats, or servers.
 - [What we are building](docs/plan.md)
 - [POC plan](docs/poc.md)
 
-Stage 1 foundation: repository API, Git smart HTTP framing and negotiation,
-and atomic repository metadata on top of the local stack. Non-empty pack ingestion
-and fetch pack generation await the Rust adapters. See the
-[route contract](docs/contract-stage1.md) and [server boundaries](docs/stage1-server.md).
+The POC supports Git push/clone/fetch, the agent API and SDK, repository tokens,
+and stored-pack compaction. See [server boundaries](docs/stage1-server.md),
+[agent API](docs/stage2-server.md), [access and recovery](docs/stage3-access.md),
+and [compaction](docs/stage4-compaction.md).
 
 ## Local development
 
@@ -215,3 +215,16 @@ mise run e2e:api -- --target local
 
 They use the SDK, except for malformed requests, and use the real `git` CLI to
 check that API commits and pushes interoperate, with fsck on every clone.
+
+## Recovery and request limits
+
+Repository tokens and the durable restore fence now live in a separate
+`RepositoryAuth` object. Existing token hashes move lazily on first access, once;
+no reset is needed. Restore never rewinds authorization. A restore needs an
+`Idempotency-Key`; 202 means pending and still fenced, so retry the same key and
+`at`. 200 confirms a new, verified Repository session. Other requests receive
+503 while fenced. See [the recovery contract](docs/contract-stage3.md).
+
+JSON inputs have structural budgets before parsing. Commits allow 1,024 changes,
+a 1 MiB message, and 8 MiB decoded file content in total, within the 32 MiB wire
+limit. API responses always use `Cache-Control: no-store`.

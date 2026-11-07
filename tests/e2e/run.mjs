@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { apiChecks } from "./api.mjs";
 import { gitChecks } from "./git.mjs";
+import { securityChecks } from "./security.mjs";
 import { stage3 } from "./stage3.mjs";
 import { stage4Checks } from "./stage4.mjs";
 import { packChecks, preparePacks } from "./worker-packs.mjs";
@@ -1024,6 +1025,21 @@ try {
       directS3,
       s3Xml,
       xmlValues,
+    });
+    await securityChecks({
+      baseUrl: () => baseUrl,
+      adminToken: config.ADMIN_TOKEN,
+      signal: interrupt.signal,
+      runId,
+      check,
+      request,
+      redact,
+      waitFor,
+      target: values.target,
+      restartWorker: async () => {
+        await stopWorker();
+        await startWorker();
+      },
     });
     await apiChecks({
       baseUrl,
