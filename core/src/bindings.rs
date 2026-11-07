@@ -7,11 +7,15 @@ pub struct PackIndexer {
 }
 #[wasm_bindgen]
 pub struct IndexOutput {
+    object_types: Vec<u8>,
     idx: Vec<u8>,
     summary: String,
 }
 #[wasm_bindgen]
 impl IndexOutput {
+    pub fn object_types(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.object_types)
+    }
     pub fn idx(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.idx)
     }
@@ -87,6 +91,7 @@ impl PackIndexer {
         })?;
         let out = core.finish().map_err(js_error)?;
         Ok(IndexOutput {
+            object_types: out.object_types,
             idx: out.idx,
             summary: serde_json::to_string(&out.summary).map_err(|e| {
                 js_error(pack::Error::new(

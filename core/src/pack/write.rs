@@ -45,6 +45,15 @@ impl Indexer {
         hash.update(&idx);
         idx.extend_from_slice(&digest(hash)?);
         self.memory.drop_vec(order);
+        let mut object_types = self.memory.reserve(count)?;
+        object_types.extend(self.entries.iter().map(|entry| {
+            entry.kind
+                | if matches!(entry.base, super::Base::None) {
+                    0
+                } else {
+                    0x80
+                }
+        }));
         let types = |kind| self.entries.iter().filter(|e| e.kind == kind).count();
         let summary = Summary {
             objects: count,
@@ -62,6 +71,10 @@ impl Indexer {
             compressed_work_bytes: self.resolution.compressed_work,
             lookup_probes: self.lookup_probes,
         };
-        Ok(Output { idx, summary })
+        Ok(Output {
+            idx,
+            summary,
+            object_types,
+        })
     }
 }

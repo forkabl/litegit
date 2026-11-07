@@ -81,6 +81,7 @@ fn run() -> Result<()> {
     }
     let out = indexer.finish()?;
     std::fs::write(&args[2], &out.idx).map_err(io_error)?;
+    std::fs::write(format!("{}.types", args[2]), &out.object_types).map_err(io_error)?;
     println!(
         "{}",
         serde_json::to_string(&out.summary).map_err(|e| Error {

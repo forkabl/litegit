@@ -65,7 +65,11 @@ trailer was verified on ingress; the stored whole pack is not redundantly hashed
 `new PackIndexer(limitsJsonOrUndefined, seed16)` exposes the same operations.
 `next_request()` returns a JSON string or `undefined`. Errors, including wrapper
 serialization failures, throw typed `{code,message}` JSON strings. `finish()`
-returns `IndexOutput`: `summary()` is JSON, and `idx()` transfers its bytes once.
+returns `IndexOutput`: `summary()` is JSON, `idx()` transfers its bytes once,
+and `object_types()` transfers one byte per entry in pack order (logical kinds
+1..4, bit 7 set for a stored delta). The server uses this vector rather than
+rereading the entire pack to classify objects; only full tag targets need a small
+additional read.
 Always free both JS objects, including on failures.
 
 ```js

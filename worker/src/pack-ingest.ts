@@ -193,7 +193,11 @@ class PackWindows {
       }
       const size = Math.min(WINDOW_BYTES, this.packBytes - base);
       if (this.bytes + size > 2 * this.packBytes)
-        throw new PackIngestError("ReadWorkLimit", "S3 range-read budget exceeded", 413);
+        throw new PackIngestError(
+          "ReadWorkLimit",
+          "S3 range-read budget exceeded",
+          413,
+        );
       const response = await this.s3.request(
         "GET",
         this.packKey,
@@ -311,58 +315,38 @@ async function tagTarget(compressed: Uint8Array): Promise<string | undefined> {
  * type is its base's type; entry headers are read from the stored pack. */
 async function classify(
   idx: Uint8Array,
+  objectTypes: Uint8Array,
   packBytes: number,
   windows: PackWindows,
 ): Promise<PackEntry[]> {
   const rows = idxEntries(idx, packBytes);
-  const byOffset = new Map(rows.map((row, i) => [row.offset, i]));
-  const byOid = new Map(rows.map((row, i) => [row.oid, i]));
-  const types: (ObjectType | undefined)[] = [];
-  const bases: (number | undefined)[] = [];
-  const targets: (string | undefined)[] = [];
+  if (rows.length !== objectTypes.length)
+    throw indexError("Index and type vector lengths differ");
+  const entries: PackEntry[] = [];
   for (const [i, row] of rows.entries()) {
-    const header = await windows.read(
-      row.offset,
-      Math.min(32, row.endOffset - row.offset),
-    );
-    let pos = 0;
-    let byte = header[pos++] ?? 0;
-    const code = (byte >> 4) & 7;
-    while (byte & 128) byte = header[pos++] ?? 0;
-    if (code === 6) {
-      byte = header[pos++] ?? 0;
-      let distance = byte & 127;
-      while (byte & 128) {
-        byte = header[pos++] ?? 0;
-        distance = (distance + 1) * 128 + (byte & 127);
-      }
-      bases[i] = byOffset.get(row.offset - distance);
-      if (bases[i] === undefined) throw indexError("Unknown OFS_DELTA base");
-    } else if (code === 7) {
-      bases[i] = byOid.get(hex(header.subarray(pos, pos + 20)));
-      if (bases[i] === undefined) throw indexError("Unknown REF_DELTA base");
-    } else {
-      types[i] = BASE_TYPES[code];
-      if (!types[i]) throw indexError("Unexpected object type");
-      const dataOffset = row.offset + pos;
-      if (code === 4 && row.endOffset - dataOffset <= MAX_TAG_COMPRESSED_BYTES)
-        targets[i] = await tagTarget(
-          await windows.read(dataOffset, row.endOffset - dataOffset),
-        );
+    const flags = objectTypes[i] ?? 0;
+    const type = BASE_TYPES[flags & 127];
+    if (!type) throw indexError("Unexpected logical object type");
+    let target: string | undefined;
+    // Logical types come directly from the validated Rust graph. Only full tags
+    // need an additional small read for the server's immediate tag target.
+    if (flags === 4) {
+      const header = await windows.read(
+        row.offset,
+        Math.min(32, row.endOffset - row.offset),
+      );
+      let pos = 0;
+      let byte = header[pos++] ?? 0;
+      if (((byte >> 4) & 7) !== 4)
+        throw indexError("Stored tag header changed");
+      while (byte & 128) byte = header[pos++] ?? 0;
+      const length = row.endOffset - row.offset - pos;
+      if (length <= MAX_TAG_COMPRESSED_BYTES)
+        target = await tagTarget(await windows.read(row.offset + pos, length));
     }
+    entries.push({ ...row, type, ...(target ? { tagTarget: target } : {}) });
   }
-  return rows.map((row, i) => {
-    let at = i;
-    for (let depth = 0; types[at] === undefined; depth++) {
-      const base = bases[at];
-      if (base === undefined || depth > rows.length)
-        throw indexError("Unresolvable delta base");
-      at = base;
-    }
-    const type = types[at] as ObjectType;
-    const target = targets[i];
-    return { ...row, type, ...(target ? { tagTarget: target } : {}) };
-  });
+  return entries;
 }
 
 /** Answers the core's pass-2 range requests from aligned stored-pack windows. */
@@ -446,7 +430,12 @@ export async function indexStoredPack(
         "Re-indexed pack does not match its stored idx",
         500,
       );
-    const entries = await classify(idx, packBytes, windows);
+    const entries = await classify(
+      idx,
+      output.object_types(),
+      packBytes,
+      windows,
+    );
     if (entries.length !== summary.objects)
       throw indexError("Index and summary object counts differ");
     return entries;
@@ -546,7 +535,12 @@ export async function ingestPack(
     const pass2End = performance.now();
     const rangeRequests = windows.requests;
     const rangeBytes = windows.bytes;
-    const entries = await classify(idx, packBytes, windows);
+    const entries = await classify(
+      idx,
+      output.object_types(),
+      packBytes,
+      windows,
+    );
     if (entries.length !== summary.objects)
       throw indexError("Index and summary object counts differ");
     const classifyEnd = performance.now();

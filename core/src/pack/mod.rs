@@ -66,6 +66,8 @@ pub struct Summary {
     pub lookup_probes: u64,
 }
 pub struct Output {
+    /// Pack-order logical kinds (1..4), with bit 7 set for stored deltas.
+    pub object_types: Vec<u8>,
     pub idx: Vec<u8>,
     pub summary: Summary,
 }

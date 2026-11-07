@@ -67,6 +67,7 @@ try {
   sample();
   const summary = JSON.parse(output.summary());
   await writeFile(idx, output.idx());
+  await writeFile(`${idx}.types`, output.object_types());
   sample();
   console.log(
     JSON.stringify({
