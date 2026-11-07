@@ -65,9 +65,17 @@ function errorResponse(
     { status, headers: { ...NO_CACHE, ...extra } },
   );
 }
-function gitResponse(service: Service, body: BodyInit | null): Response {
+function gitResponse(
+  service: Service,
+  body: BodyInit | null,
+  extra: Record<string, string> = {},
+): Response {
   return new Response(body, {
-    headers: { ...NO_CACHE, "Content-Type": `application/x-${service}-result` },
+    headers: {
+      ...NO_CACHE,
+      ...extra,
+      "Content-Type": `application/x-${service}-result`,
+    },
   });
 }
 function protocolError(service: Service, message: string): Response {
@@ -351,10 +359,12 @@ export async function uploadPack(
     }
     if (!done) return gitResponse("git-upload-pack", concat(response));
     // Open the source before returning a 200 so an absent implementation yields ERR.
-    const pack = await source.generate(
-      [...new Set(wants)],
-      [...new Set(common)],
-    );
+    const clone =
+      haves.length === 0 ? await source.fullClone?.([...new Set(wants)]) : null;
+    const pack =
+      clone ??
+      (await source.generate([...new Set(wants)], [...new Set(common)]));
+    const packPath = clone ? "clone" : "generator";
     const packReader = pack.getReader();
     const sideband = caps.has("side-band-64k");
     let started = false;
@@ -413,7 +423,9 @@ export async function uploadPack(
       },
       { highWaterMark: 0 },
     );
-    return gitResponse("git-upload-pack", output);
+    return gitResponse("git-upload-pack", output, {
+      "X-Litegit-Pack-Source": packPath,
+    });
   } catch (error) {
     return protocolError(
       "git-upload-pack",

@@ -11,6 +11,8 @@ pub enum ErrorCode {
     IndexChecksum,
     InvalidPack,
     CrcMismatch,
+    DepthLimit,
+    Cycle,
     HostRange,
     OutputTooLarge,
     HashCollision,

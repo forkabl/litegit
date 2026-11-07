@@ -83,3 +83,8 @@ run = [
   "node tests/e2e/compact.mjs",
 
 ]
+
+[tasks."e2e:stage4"]
+description = "Run compaction, stored clone, concurrency and corpus measurements"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Stage4:"]

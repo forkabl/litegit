@@ -3,6 +3,7 @@
 // real repositories, indexed by our indexer as the Worker stores them.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   copyFile,
   mkdir,
@@ -16,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
+import { deflateSync } from "node:zlib";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 process.chdir(root);
@@ -472,6 +474,54 @@ await check(
     });
   },
 );
+
+await check("bounds delta depth across repeated merges", async () => {
+  const sources = [];
+  const payload = (i) => Buffer.from(`payload-${String(i).padStart(3, "0")}`);
+  const hash = (bytes) => createHash("sha1").update(bytes).digest();
+  const oid = (bytes) =>
+    hash(Buffer.concat([Buffer.from(`blob ${bytes.length}\0`), bytes]));
+  for (let i = 1; i <= 129; i++) {
+    const base = payload(i - 1),
+      result = payload(i);
+    // Each source is self-contained and has depth one. Duplicate selection
+    // replaces the next full base with its earlier delta representation.
+    const delta = Buffer.concat([
+      Buffer.from([base.length, result.length, result.length]),
+      result,
+    ]);
+    const header = Buffer.from("PACK00000000");
+    header.writeUInt32BE(2, 4);
+    header.writeUInt32BE(2, 8);
+    const bytes = Buffer.concat([
+      header,
+      Buffer.from([0x30 | base.length]),
+      deflateSync(base),
+      Buffer.from([0x70 | delta.length]),
+      oid(base),
+      deflateSync(delta),
+    ]);
+    const pack = join(work, `chain-${i}.pack`);
+    const idx = join(work, `chain-${i}.idx`);
+    await writeFile(pack, Buffer.concat([bytes, hash(bytes)]));
+    await git(root, ["index-pack", "-o", idx, pack]);
+    sources.push({ pack, idx });
+  }
+  await expectError("depth-configured", sources.slice(0, 3), "DepthLimit", {
+    max_delta_depth: 2,
+  });
+  for (const mode of ["native", "wasm"]) {
+    const prior = await merge(mode, `depth-128-${mode}`, sources.slice(0, 128));
+    assert.ok(prior.summary, JSON.stringify(prior.error));
+    assert.equal(prior.summary.max_delta_depth, 128);
+    await git(root, ["verify-pack", "-v", prior.idx]);
+    const rejected = await merge(mode, `depth-129-${mode}`, [
+      prior,
+      sources[128],
+    ]);
+    assert.equal(rejected.error?.code, "DepthLimit");
+  }
+});
 
 await rm(work, { recursive: true, force: true });
 console.table(metrics);

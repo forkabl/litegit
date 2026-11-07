@@ -18,6 +18,7 @@ impl PackGenerator {
         wants_json: &str,
         haves_json: &str,
         limits_json: Option<String>,
+        count_only: Option<bool>,
     ) -> std::result::Result<Self, JsValue> {
         if wants_json.len().saturating_add(haves_json.len()) > 8 * 1024 * 1024 {
             return Err(js_error(Error::new(
@@ -29,8 +30,12 @@ impl PackGenerator {
         let limits: Limits = serde_json::from_str(limits_json.as_deref().unwrap_or("{}"))
             .map_err(|_| js_error(Error::new(ErrorCode::InvalidLimits, "invalid limits")))?;
         Ok(Self {
-            inner: Generator::new(&roots(wants_json)?, &roots(haves_json)?, limits)
-                .map_err(js_error)?,
+            inner: if count_only.unwrap_or(false) {
+                Generator::new_count(&roots(wants_json)?, limits)
+            } else {
+                Generator::new(&roots(wants_json)?, &roots(haves_json)?, limits)
+            }
+            .map_err(js_error)?,
             chunk: None,
         })
     }

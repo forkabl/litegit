@@ -80,6 +80,7 @@ pub struct Summary {
     pub pack_checksum: String,
 }
 struct Engine {
+    count_only: bool,
     limits: Limits,
     memory: Memory,
     io: Io,
@@ -153,7 +154,13 @@ pub fn entry_header(bytes: &[u8], offset: u64) -> Result<gix_pack::data::Entry> 
     ))
 }
 impl Engine {
-    fn new(wants: &[String], haves: &[String], limits: Limits, io: Io) -> Result<Self> {
+    fn new(
+        wants: &[String],
+        haves: &[String],
+        limits: Limits,
+        io: Io,
+        count_only: bool,
+    ) -> Result<Self> {
         limits.validate()?;
         if limits.max_compressed_bytes > (1u64 << 53) - 1 {
             return Err(Error::new(
@@ -201,6 +208,7 @@ impl Engine {
         let cache = memory.reserve(CACHE_SLOTS)?;
         let scratch = memory.bytes(32 * 1024)?;
         let mut engine = Self {
+            count_only,
             limits,
             memory,
             io,
@@ -414,6 +422,14 @@ impl Engine {
             let loc = node
                 .loc
                 .ok_or_else(|| Error::new(C::HostLookup, "missing location"))?;
+            if self.count_only && loc.kind == Some(Kind::Blob) {
+                if phase == WANT {
+                    self.output.push(id as u32);
+                } else {
+                    self.summary.excluded += 1;
+                }
+                continue;
+            }
             let object = self.materialize(loc, Some(node.oid)).await?;
             self.nodes[id].meta = Some(object.meta);
             // gitoxide may allocate a continued commit header; budget its growth.
@@ -507,7 +523,9 @@ impl Engine {
             }
         });
         self.summary.objects = self.output.len();
-        self.write_pack().await?;
+        if !self.count_only {
+            self.write_pack().await?;
+        }
         self.summary.peak_tracked_memory = self.memory.peak;
         Ok(self.summary)
     }

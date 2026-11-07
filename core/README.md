@@ -234,19 +234,27 @@ to the new position of the base's kept copy, which is always earlier in the
 merged pack, so no delta is converted. REF_DELTA entries are unchanged. Each
 source entry is checked against its idx CRC32, and every written entry gets a
 new CRC32. Reads cover runs of kept entries up to `read_window_bytes` (4 MiB);
-dropped duplicates are never read. Memory is per-object metadata (about 80 bytes
-per input object including the output idx) plus one read window and the
+dropped duplicates are never read. Memory is bounded per-object metadata
+(112 bytes per input object for records, sort order, output tuples/index and
+depth workspace) plus one read window and the
 undrained output, independent of pack sizes. Offsets stay below 2^31, like the
 indexer.
 
 | Limit | Default |
 | --- | ---: |
 | `max_packs` | 1,024 |
+| `max_delta_depth` | 128 (hard ceiling 128) |
 | `max_objects` | 500,000 input objects |
 | `read_window_bytes` | 4 MiB |
 | `max_pending_output_bytes` | 8 MiB |
 | `max_output_bytes` | 2^31 - 1 |
 | `max_metadata_bytes` | 40 MiB |
+
+Duplicate selection can deepen delta chains across successive merges. The
+merger records each kept entry's base and checks the resulting graph before
+finalizing the output. Cycles and chains deeper than `max_delta_depth` fail
+with `Cycle` or `DepthLimit`; the host must discard the output. Recompression
+with stock Git is the future escape hatch, not an automatic fallback here.
 
 `mise run e2e:compact` builds five overlapping packs (OFS and REF deltas,
 duplicates, a full-history pack) from a synthetic delta history, this
@@ -255,3 +263,12 @@ merges them with the native `merge-packs` host and Wasm in Node. It requires
 identical output from both and from a 64 KiB read window, an idx identical to
 `git index-pack`, `git verify-pack`, the union of input objects, and
 `git fsck --full --strict` on a repository built from the merged pack.
+It also builds 129 independently valid depth-one packs, merges the first 128,
+and verifies that adding the last one fails cleanly in both hosts.
+
+The reader also exposes `Generator::new_count(wants, limits)` (fourth JS
+`PackGenerator` argument `true`). It traverses commits, trees and tags, counts
+blobs using verified object-table kinds without reading their payloads, and
+emits only lookup/range/done events. Compaction uses this to attest that a stored
+pack has no unreachable objects before enabling direct clone streaming. The
+object table and source packs must already have passed ingress validation.

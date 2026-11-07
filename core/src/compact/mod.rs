@@ -18,6 +18,7 @@ const NONE: u32 = u32::MAX;
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     pub max_packs: usize,
+    pub max_delta_depth: u32,
     pub max_objects: usize,
     /// Largest range the merger requests at once.
     pub read_window_bytes: usize,
@@ -31,6 +32,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_packs: 1024,
+            max_delta_depth: 128,
             max_objects: 500_000,
             read_window_bytes: 4 << 20,
             max_pending_output_bytes: 8 << 20,
@@ -41,7 +43,8 @@ impl Default for Limits {
 }
 impl Limits {
     fn validate(&self) -> Result<()> {
-        let ok = (1..=4096).contains(&self.max_packs)
+        let ok = (1..=128).contains(&self.max_delta_depth)
+            && (1..=4096).contains(&self.max_packs)
             && (1..=2_000_000).contains(&self.max_objects)
             && (64 << 10..=16 << 20).contains(&self.read_window_bytes)
             && self.max_pending_output_bytes >= self.read_window_bytes + MAX_HEADER
@@ -79,6 +82,7 @@ pub struct Summary {
     pub ofs_rebased: usize,
     pub ref_deltas: usize,
     pub metadata_bytes: usize,
+    pub max_delta_depth: u32,
     pub pack_checksum: String,
 }
 pub struct Output {
@@ -99,6 +103,7 @@ struct Record {
     kept: u32,
     new_offset: u32,
     new_crc: u32,
+    base: u32,
 }
 const RECORD_BYTES: usize = std::mem::size_of::<Record>();
 
@@ -183,6 +188,7 @@ impl Merger {
     }
     pub fn finish(mut self) -> Result<Output> {
         self.guard(self.sealed && self.cursor.is_none() && self.pending.is_none())?;
+        self.verify_depth()?;
         let hash = self
             .hash
             .take()
@@ -221,7 +227,7 @@ impl Merger {
 
     fn metadata_bytes(objects: usize) -> Option<usize> {
         // Records, the oid sort order, and the output idx (28 bytes per object).
-        objects.checked_mul(RECORD_BYTES + 4 + 28)
+        objects.checked_mul(RECORD_BYTES + 4 + 28 + 28 + 4)
     }
 
     fn add(&mut self, size: u64, idx_bytes: &[u8]) -> Result<()> {
@@ -266,6 +272,7 @@ impl Merger {
                 kept: NONE,
                 new_offset: NONE,
                 new_crc: 0,
+                base: NONE,
             });
         }
         self.packs.push(Pack {
@@ -467,6 +474,13 @@ impl Merger {
                 if bytes.len() < pos + 20 {
                     return Ok(None);
                 }
+                let mut oid = [0; 20];
+                oid.copy_from_slice(&bytes[pos..pos + 20]);
+                let at = self
+                    .order
+                    .binary_search_by(|i| self.records[*i as usize].oid.cmp(&oid))
+                    .map_err(|_| Error::new(C::InvalidPack, "REF_DELTA base is absent"))?;
+                self.records[cursor.record].base = self.records[self.order[at] as usize].kept;
                 self.summary.ref_deltas += 1;
                 Ok(Some(bytes.to_vec()))
             }
@@ -504,16 +518,18 @@ impl Merger {
                             Error::new(C::InvalidPack, "OFS_DELTA base is not an entry")
                         })?;
                 let kept_index = self.records[base_index].kept as usize;
-                let kept = &self.records[kept_index];
+                let kept_offset = self.records[kept_index].new_offset;
                 let rebased = kept_index != base_index;
-                if kept.new_offset == NONE || kept.new_offset >= record.new_offset {
+                self.records[cursor.record].base = kept_index as u32;
+                let record = &self.records[cursor.record];
+                if kept_offset == NONE || kept_offset >= record.new_offset {
                     return Err(Error::new(
                         C::InvalidPack,
                         "delta base is not written before it",
                     ));
                 }
                 let mut header = bytes[..size_part].to_vec();
-                encode_distance(u64::from(record.new_offset - kept.new_offset), &mut header);
+                encode_distance(u64::from(record.new_offset - kept_offset), &mut header);
                 self.summary.ofs_deltas += 1;
                 if rebased {
                     self.summary.ofs_rebased += 1;
@@ -522,6 +538,55 @@ impl Merger {
             }
             _ => Ok(Some(bytes.to_vec())),
         }
+    }
+
+    // Duplicate selection can redirect a base to another representation. Check
+    // that resulting graph without inflating any payload or recompressing it.
+    fn verify_depth(&mut self) -> Result<()> {
+        let mut depths = vec![0u32; self.records.len()];
+        let mut path = Vec::with_capacity(self.limits.max_delta_depth as usize + 2);
+        for i in 0..self.records.len() {
+            if self.records[i].kept as usize != i {
+                continue;
+            }
+            let mut at = i;
+            while depths[at] == 0 {
+                if path.contains(&at) {
+                    return Err(Error::new(C::Cycle, "merged delta cycle"));
+                }
+                if path.len() > self.limits.max_delta_depth as usize {
+                    return Err(Error::new(
+                        C::DepthLimit,
+                        "merged delta chain exceeds limit",
+                    ));
+                }
+                path.push(at);
+                let base = self.records[at].base;
+                if base == NONE {
+                    break;
+                }
+                at = base as usize;
+            }
+            while let Some(index) = path.pop() {
+                let base = self.records[index].base;
+                let depth = if base == NONE {
+                    1
+                } else {
+                    depths[base as usize]
+                        .checked_add(1)
+                        .ok_or_else(|| Error::new(C::DepthLimit, "depth overflow"))?
+                };
+                if depth - 1 > self.limits.max_delta_depth {
+                    return Err(Error::new(
+                        C::DepthLimit,
+                        "merged delta chain exceeds limit",
+                    ));
+                }
+                depths[index] = depth;
+                self.summary.max_delta_depth = self.summary.max_delta_depth.max(depth - 1);
+            }
+        }
+        Ok(())
     }
 
     fn emit(&mut self, bytes: &[u8]) -> Result<()> {

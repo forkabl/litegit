@@ -99,8 +99,19 @@ pub struct Generator {
 }
 impl Generator {
     pub fn new(wants: &[String], haves: &[String], limits: super::Limits) -> Result<Self> {
+        Self::new_mode(wants, haves, limits, false)
+    }
+    pub fn new_count(wants: &[String], limits: super::Limits) -> Result<Self> {
+        Self::new_mode(wants, &[], limits, true)
+    }
+    fn new_mode(
+        wants: &[String],
+        haves: &[String],
+        limits: super::Limits,
+        count_only: bool,
+    ) -> Result<Self> {
         let io = Io::default();
-        let engine = super::Engine::new(wants, haves, limits, io.clone())?;
+        let engine = super::Engine::new(wants, haves, limits, io.clone(), count_only)?;
         Ok(Self {
             io,
             task: Box::pin(engine.run()),

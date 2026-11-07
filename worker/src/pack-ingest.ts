@@ -252,7 +252,7 @@ function indexError(message: string): PackIngestError {
 }
 
 /** Object IDs and offsets from the core's own idx v2 output, in pack order. */
-function idxEntries(
+export function idxEntries(
   idx: Uint8Array,
   packBytes: number,
 ): { oid: string; offset: number; endOffset: number }[] {
@@ -398,7 +398,8 @@ export async function indexStoredPack(
 ): Promise<PackEntry[]> {
   const s3 = new IngestS3(env);
   const indexer = new PackIndexer(
-    JSON.stringify({ max_compressed_bytes: MAX_PACK_BYTES }),
+    // Compaction can create packs larger than the HTTP ingress ceiling.
+    JSON.stringify({ max_compressed_bytes: 2 ** 31 - 1 }),
     crypto.getRandomValues(new Uint8Array(16)),
   );
   let output: ReturnType<PackIndexer["finish"]> | undefined;

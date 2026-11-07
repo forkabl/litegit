@@ -29,6 +29,7 @@ function parseTime(value: unknown): number | undefined {
 async function jsonBody(
   request: Request,
   limit = 16 * 1024,
+  allowEmpty = false,
 ): Promise<Record<string, unknown> | undefined> {
   const reader = request.body?.getReader();
   const buffer = new Uint8Array(limit);
@@ -45,6 +46,7 @@ async function jsonBody(
         buffer.set(value, used);
         used += value.length;
       }
+    if (used === 0 && allowEmpty) return {};
     const value: unknown = JSON.parse(
       new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
         buffer.subarray(0, used),
@@ -117,6 +119,42 @@ export async function repositoryApi(
       : notFound("Token not found");
   }
   if (rest[0] === "admin" && rest.length === 2) {
+    if (rest[1] === "compact") {
+      if (!(await repo.getRefs())) return notFound("Repository not found");
+      if (request.method === "GET")
+        return Response.json(
+          await repo.compactionStatus(
+            new URL(request.url).searchParams.get("job") ?? undefined,
+          ),
+        );
+      if (request.method !== "POST") return methodNotAllowed("POST, GET");
+      const body = await jsonBody(request, 16 * 1024, true);
+      if (!body)
+        return jsonError(400, "invalid_request", "Expected a JSON object");
+      const mode = body.mode ?? "all";
+      if (
+        typeof mode !== "string" ||
+        !["all", "geometric"].includes(mode) ||
+        Object.keys(body).some((k) => k !== "mode")
+      )
+        return jsonError(
+          400,
+          "invalid_request",
+          "mode must be all or geometric",
+        );
+      try {
+        return Response.json(
+          { job: await repo.requestCompaction(mode as "all" | "geometric") },
+          { status: 202 },
+        );
+      } catch {
+        return jsonError(
+          409,
+          "compaction_unavailable",
+          "Compaction cannot be scheduled",
+        );
+      }
+    }
     if (request.method !== "POST") return methodNotAllowed("POST");
     if (!(await repo.getRefs())) return notFound("Repository not found");
     if (rest[1] === "restore") return restore(request, env, id);
@@ -129,7 +167,7 @@ async function createRepository(request: Request, env: Env) {
   const body = await jsonBody(request, 4096);
   if (typeof body?.id !== "string" || !REPO_ID.test(body.id))
     return invalidId();
-  const created = await env.REPOSITORIES.getByName(body.id).create();
+  const created = await env.REPOSITORIES.getByName(body.id).create(body.id);
   return created
     ? Response.json(
         {
