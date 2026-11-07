@@ -23,5 +23,8 @@
     "esbuild@0.28.2": true,
     "workerd@1.20261104.1": true,
     "fsevents": false
+  },
+  "dependencies": {
+    "aws4fetch": "1.0.20"
   }
 }

@@ -2,6 +2,7 @@
 node = "24.22.2"
 rust = { version = "1.99.1", components = ["rustfmt", "clippy"], targets = ["wasm32-unknown-unknown"] }
 "cargo:wasm-bindgen-cli" = "0.2.130"
+docker-compose = "5.7.0"
 
 [env]
 WRANGLER_SEND_METRICS = "false"
@@ -29,7 +30,7 @@ run = [
   "npm run check --prefix worker",
 ]
 
-[tasks."e2e:sha1"]
-description = "Hash 12 MiB through local Wrangler and compare with shasum"
+[tasks.e2e]
+description = "Run the local or remote acceptance suite"
 depends = ["build:core"]
-run = ["npm ci --prefix worker", "bash tests/e2e/sha1.sh"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs"]

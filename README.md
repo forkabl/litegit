@@ -8,16 +8,18 @@ scale, without organizations, seats, or servers.
 - [What we are building](docs/plan.md)
 - [POC plan](docs/poc.md)
 
-Stage 0a step 1: a local Worker and streaming Rust/Wasm SHA-1 core. No bindings,
-auth, or deployment yet.
+Stage 0a step 2: an authenticated local Worker, streaming Rust/Wasm core,
+S3 multipart uploads, and SQLite-backed repository Durable Objects.
 
 ## Local development
 
-Install [mise](https://mise.jdx.dev/), then run from this repo root:
+With Docker running (Colima on macOS), run from this repo root:
 
 ```sh
 mise trust
 mise install
+cp worker/.dev.vars.example worker/.dev.vars
+mise exec -- docker-compose --env-file worker/.dev.vars up -d
 mise run check
 mise run dev
 ```
@@ -27,17 +29,79 @@ checks formatting, lint, types, native Rust tests, and Worker runtime tests.
 `dev` serves on `http://127.0.0.1:8787`. After Rust changes, run
 `mise run build:core` to regenerate the Wasm module. See [core](core/README.md).
 
-The temporary `POST /_diag/sha1` route accepts raw bytes and returns
-`{"sha1":"<hex>","bytes":<n>}`. Other routes and methods return JSON 404.
+All routes require `Authorization: Bearer <ADMIN_TOKEN>`; configured tokens shorter
+than 32 UTF-8 bytes fail closed. Local configuration is
+in ignored `worker/.dev.vars`; the example contains local-only values. Wrangler
+declares the six required configuration keys and generates their types. The
+three `S3_ENDPOINT`, `S3_REGION`, and `S3_BUCKET` values may also be Worker vars.
+
+| Diagnostic route | Contract |
+| --- | --- |
+| `POST /_diag/sha1` | Raw bytes in; `{sha1, bytes}` out |
+| `PUT /_diag/objects/<key>` | Raw stream in; `{key, bytes, parts}` out |
+| `GET`, `HEAD`, `DELETE /_diag/objects/<key>` | S3 object access; GET supports Range |
+| `PUT`, `GET /_diag/repos/<repoId>/kv/<key>` | UTF-8 string in; `{key, value}` out |
+
+Object keys must start with `e2e/`, contain only ASCII letters, digits, `._~-`
+and `/`, and be at most 1024 bytes. Empty, `.` and `..` segments are rejected.
+Repository IDs match `[a-z0-9-]{1,64}`; KV keys match `[a-zA-Z0-9_-]{1,128}`.
+Values must be valid UTF-8 and at most 64 KiB. Unsupported methods on known paths
+return JSON 405 with `Allow`; repository failures return generic JSON 502.
+
+Streams smaller than 5 MiB use one PutObject, including empty bodies, and report
+`parts: 1`. Larger streams upload sequential 5 MiB parts, with no empty trailing
+part. The part buffer and request copy use about 10 MiB, plus runtime buffers.
+Failures schedule multipart abort with `ctx.waitUntil`; the bucket's multipart
+lifecycle rule remains a backstop only. No R2 bindings.
+
+S3 requests allow 30 seconds to receive headers. Streaming GET bodies have no
+total deadline. Small initiate, complete, and abort requests have a 25-second
+total timeout, leaving room within the `waitUntil` lifetime for abort cleanup.
+
+We use [SeaweedFS 4.52](https://github.com/seaweedfs/seaweedfs/releases/tag/4.52),
+pinned by digest, because [MinIO community is no longer maintained](https://github.com/minio/minio)
+and SeaweedFS provides maintained images with multipart uploads and Range reads.
+Compose creates `litegit-dev` on startup and exposes only S3 on loopback port 8333.
+Stop the development server with Ctrl-C and S3 with:
 
 ```sh
-mise run e2e:sha1
+mise exec -- docker-compose --env-file worker/.dev.vars down
 ```
 
-This starts local Wrangler on port 8788, hashes a random 12 MiB file, compares
-the digest with `shasum -a 1` and checks the byte count, then cleans up. Requires
-`curl`, `dd`, and `shasum`. To use an existing local server instead:
+## Acceptance suite
 
 ```sh
-E2E_BASE_URL=http://127.0.0.1:8787 mise run e2e:sha1
+mise run e2e -- --target local
 ```
+
+The suite starts its own Compose project and Wrangler on unused ports, with
+random credentials and isolated state. It checks auth, streamed storage,
+independent S3 reads, aborted uploads, repository isolation, and Wasm hashes.
+Local checks also restart Wrangler with the same state directory to verify
+durability and use a delayed S3 HTTP fixture to test streaming past 30 seconds.
+The suite prints latencies and sweeps all objects and multipart uploads under
+its run prefix, including on failure or interruption. It removes its containers,
+volumes, and temporary files, and leaves
+`worker/.dev.vars` and any existing development stack untouched. Requires curl
+with `--aws-sigv4` and `shasum`.
+
+For an existing remote deployment, export `E2E_BASE_URL`, `ADMIN_TOKEN`,
+`S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, and
+`S3_SECRET_ACCESS_KEY`, then run the same suite:
+
+```sh
+mise run e2e -- --target remote
+```
+
+Remote mode provisions nothing. Every run uses unique `e2e/<run-id>/` object keys
+and repository IDs. Remote diagnostic KV rows remain in those unique repositories.
+The remote DO check proves isolation and read-after-write, not eviction durability.
+
+For R2, use `S3_REGION=auto` and
+`S3_ENDPOINT=https://<account_id>.r2.cloudflarestorage.com`.
+Verification credentials need ListObjectsV2, GetObject, DeleteObject,
+ListMultipartUploads, ListParts, and AbortMultipartUpload permissions in the test
+bucket. The listing and disconnect checks exercise these operations directly.
+R2 token multipart-listing permissions are pending verification on the first
+remote run; record that run's result here. Local results do not establish R2
+token permissions.

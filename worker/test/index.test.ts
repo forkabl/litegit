@@ -1,11 +1,27 @@
+import { createExecutionContext } from "cloudflare:test";
+import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import worker from "../src/index";
+
+async function fetchAuthenticated(request: Request) {
+  request.headers.set(
+    "Authorization",
+    "Bearer test-admin-token-with-at-least-32-bytes",
+  );
+  return worker.fetch(
+    request,
+    { ...env, ADMIN_TOKEN: "test-admin-token-with-at-least-32-bytes" },
+    createExecutionContext(),
+  );
+}
 
 const url = "https://litegit.test/_diag/sha1";
 
 describe("POST /_diag/sha1", () => {
   it("hashes an empty request", async () => {
-    const response = await worker.fetch(new Request(url, { method: "POST" }));
+    const response = await fetchAuthenticated(
+      new Request(url, { method: "POST" }),
+    );
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toContain("application/json");
     expect(await response.json()).toEqual({
@@ -15,7 +31,7 @@ describe("POST /_diag/sha1", () => {
   });
 
   it("hashes a known vector", async () => {
-    const response = await worker.fetch(
+    const response = await fetchAuthenticated(
       new Request(url, { method: "POST", body: "abc" }),
     );
     expect(await response.json()).toEqual({
@@ -37,7 +53,7 @@ describe("POST /_diag/sha1", () => {
         remaining -= size;
       },
     });
-    const response = await worker.fetch(
+    const response = await fetchAuthenticated(
       new Request(url, { method: "POST", body }),
     );
     expect(await response.json()).toEqual({
@@ -71,7 +87,7 @@ describe("POST /_diag/sha1", () => {
             offset += 63;
           },
         });
-        const response = await worker.fetch(
+        const response = await fetchAuthenticated(
           new Request(url, { method: "POST", body }),
         );
         expect(await response.json()).toEqual({ sha1: expected, bytes: 1025 });
@@ -92,19 +108,21 @@ describe("POST /_diag/sha1", () => {
       },
     });
     await expect(
-      worker.fetch(new Request(url, { method: "POST", body })),
+      fetchAuthenticated(new Request(url, { method: "POST", body })),
     ).rejects.toThrow("Upload interrupted");
   });
 });
 
 it.each([
-  ["GET", "/_diag/sha1"],
-  ["POST", "/missing"],
-  ["POST", "/_diag/sha1/"],
-])("returns JSON 404 for %s %s", async (method, pathname) => {
-  const response = await worker.fetch(
+  ["GET", "/_diag/sha1", 405],
+  ["POST", "/missing", 404],
+  ["POST", "/_diag/sha1/", 404],
+])("returns JSON for %s %s", async (method, pathname, status) => {
+  const response = await fetchAuthenticated(
     new Request(`https://litegit.test${pathname}`, { method }),
   );
-  expect(response.status).toBe(404);
-  expect(await response.json()).toEqual({ error: "Not found" });
+  expect(response.status).toBe(status);
+  expect(await response.json()).toEqual({
+    error: status === 405 ? "Method not allowed" : "Not found",
+  });
 });
