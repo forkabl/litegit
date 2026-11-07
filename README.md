@@ -8,8 +8,10 @@ scale, without organizations, seats, or servers.
 - [What we are building](docs/plan.md)
 - [POC plan](docs/poc.md)
 
-Stage 0a step 2: an authenticated local Worker, streaming Rust/Wasm core,
-S3 multipart uploads, and SQLite-backed repository Durable Objects.
+Stage 1 foundation: repository API, Git smart HTTP framing and negotiation,
+and atomic repository metadata on top of the local stack. Non-empty pack ingestion
+and fetch pack generation await the Rust adapters. See the
+[route contract](docs/contract-stage1.md) and [server boundaries](docs/stage1-server.md).
 
 ## Local development
 
@@ -30,7 +32,9 @@ the end-to-end suite below.
 `dev` serves on `http://127.0.0.1:8787`. After Rust changes, run
 `mise run build:core` to regenerate the Wasm module. See [core](core/README.md).
 
-All routes require `Authorization: Bearer <ADMIN_TOKEN>`; configured tokens shorter
+Admin API and diagnostic routes require `Authorization: Bearer <ADMIN_TOKEN>`.
+Git routes use HTTP Basic with any username and the token as password.
+Configured tokens shorter
 than 32 UTF-8 bytes fail closed. Local configuration is
 in ignored `worker/.dev.vars`; the example contains local-only values. Wrangler
 declares the six required configuration keys and generates their types. The

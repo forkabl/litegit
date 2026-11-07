@@ -1,13 +1,269 @@
 import { DurableObject } from "cloudflare:workers";
+import {
+  MAX_NEGOTIATION_IDS,
+  MAX_REF_UPDATES,
+  type ObjectRow,
+  OID,
+  type PackMeta,
+  type RefResult,
+  type RefUpdate,
+  type RepositoryRefs,
+  type StoredObject,
+  validRefName,
+  ZERO_OID,
+} from "./git/types";
+
+const MIGRATIONS = [
+  `CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+   CREATE TABLE repository (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), head TEXT NOT NULL);
+   CREATE TABLE refs (name TEXT PRIMARY KEY, oid TEXT NOT NULL);
+   CREATE TABLE packs (id TEXT PRIMARY KEY, key TEXT NOT NULL UNIQUE, idx_key TEXT NOT NULL UNIQUE,
+     object_count INTEGER NOT NULL, size INTEGER NOT NULL, state TEXT NOT NULL);
+   CREATE TABLE objects (oid TEXT PRIMARY KEY, pack_id TEXT NOT NULL REFERENCES packs(id),
+     offset INTEGER NOT NULL, type TEXT NOT NULL, peeled_oid TEXT);
+   CREATE INDEX objects_by_pack ON objects(pack_id);
+   CREATE TABLE transactions (id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL);`,
+];
 
 export class Repository extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
-      ctx.storage.sql.exec(
-        "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
-      );
+      ctx.storage.transactionSync(() => {
+        const sql = ctx.storage.sql;
+        sql.exec(
+          "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)",
+        );
+        const version = sql
+          .exec<{ version: number }>(
+            "SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations",
+          )
+          .one().version;
+        if (version > MIGRATIONS.length)
+          throw new Error("Unsupported repository schema version");
+        for (let i = version; i < MIGRATIONS.length; i++) {
+          const migration = MIGRATIONS[i];
+          if (!migration) throw new Error("Missing migration");
+          sql.exec(migration);
+          sql.exec("INSERT INTO schema_migrations (version) VALUES (?)", i + 1);
+        }
+      });
     });
+  }
+
+  async create(): Promise<boolean> {
+    return this.ctx.storage.transactionSync(
+      () =>
+        this.ctx.storage.sql
+          .exec(
+            "INSERT OR IGNORE INTO repository (singleton, head) VALUES (1, 'refs/heads/main') RETURNING singleton",
+          )
+          .toArray().length === 1,
+    );
+  }
+
+  async getRefs(): Promise<RepositoryRefs | null> {
+    const head = this.ctx.storage.sql
+      .exec<{ head: string }>("SELECT head FROM repository WHERE singleton = 1")
+      .toArray()[0];
+    if (!head) return null;
+    const refs = this.ctx.storage.sql
+      .exec<{ name: string; oid: string; peeled_oid: string | null }>(
+        "SELECT refs.name, refs.oid, objects.peeled_oid FROM refs LEFT JOIN objects ON refs.oid = objects.oid ORDER BY refs.name COLLATE BINARY",
+      )
+      .toArray()
+      .map((row) => ({
+        name: row.name,
+        oid: row.oid,
+        ...(row.peeled_oid ? { peeledOid: row.peeled_oid } : {}),
+      }));
+    return { head: head.head, refs };
+  }
+
+  async lookupObjects(oids: string[]): Promise<StoredObject[]> {
+    if (oids.length > MAX_NEGOTIATION_IDS || oids.some((oid) => !OID.test(oid)))
+      throw new Error("Invalid object lookup");
+    const found: StoredObject[] = [];
+    for (const oid of new Set(oids)) {
+      const row = this.object(oid);
+      if (row) found.push(row);
+    }
+    return found;
+  }
+
+  private object(oid: string): StoredObject | undefined {
+    const row = this.ctx.storage.sql
+      .exec<{
+        oid: string;
+        pack_id: string;
+        offset: number;
+        type: StoredObject["type"];
+        peeled_oid: string | null;
+      }>(
+        "SELECT objects.* FROM objects JOIN packs ON objects.pack_id = packs.id WHERE oid = ? AND packs.state = 'live'",
+        oid,
+      )
+      .toArray()[0];
+    return row
+      ? {
+          oid: row.oid,
+          packId: row.pack_id,
+          offset: row.offset,
+          type: row.type,
+          ...(row.peeled_oid ? { peeledOid: row.peeled_oid } : {}),
+        }
+      : undefined;
+  }
+
+  async commitPush(
+    packMeta: PackMeta | null,
+    objectRows: ObjectRow[],
+    refUpdates: RefUpdate[],
+  ): Promise<RefResult[]> {
+    const rejectAll = (message: string): RefResult[] =>
+      refUpdates.map(({ name }) => ({ name, ok: false, message }));
+    if (!refUpdates.length || refUpdates.length > MAX_REF_UPDATES)
+      return rejectAll("invalid update count");
+    try {
+      return this.ctx.storage.transactionSync(() => {
+        const sql = this.ctx.storage.sql;
+        if (
+          !sql.exec("SELECT 1 FROM repository WHERE singleton = 1").toArray()
+            .length
+        )
+          return rejectAll("repository does not exist");
+        const names = new Set<string>();
+        for (const update of refUpdates) {
+          if (
+            !validRefName(update.name) ||
+            !OID.test(update.oldOid) ||
+            !OID.test(update.newOid) ||
+            names.has(update.name)
+          )
+            return rejectAll("invalid ref update");
+          names.add(update.name);
+        }
+        const newObjects = new Map(objectRows.map((row) => [row.oid, row]));
+        if (!packMeta && objectRows.length)
+          return rejectAll("missing pack metadata");
+        if (packMeta) {
+          if (
+            !/^[a-z0-9-]{1,64}$/.test(packMeta.id) ||
+            packMeta.state !== "live" ||
+            !Number.isSafeInteger(packMeta.size) ||
+            packMeta.size < 32 ||
+            packMeta.objectCount !== objectRows.length ||
+            newObjects.size !== objectRows.length ||
+            !/^repos\/[a-z0-9-]{1,64}\/packs\/[a-z0-9-]{1,64}\.pack$/.test(
+              packMeta.key,
+            ) ||
+            !packMeta.key.endsWith(`/${packMeta.id}.pack`) ||
+            packMeta.idxKey !== packMeta.key.replace(/\.pack$/, ".idx")
+          )
+            return rejectAll("invalid pack metadata");
+          for (const row of objectRows) {
+            if (
+              !OID.test(row.oid) ||
+              row.oid === ZERO_OID ||
+              !Number.isSafeInteger(row.offset) ||
+              row.offset < 12 ||
+              row.offset >= packMeta.size - 20 ||
+              !["commit", "tree", "blob", "tag"].includes(row.type) ||
+              (row.peeledOid !== undefined &&
+                (!OID.test(row.peeledOid) ||
+                  row.peeledOid === ZERO_OID ||
+                  row.type !== "tag"))
+            )
+              return rejectAll("invalid object metadata");
+          }
+        }
+        const errors = new Map<string, string>();
+        const finalNames = new Set(
+          sql
+            .exec<{ name: string }>("SELECT name FROM refs")
+            .toArray()
+            .map((r) => r.name),
+        );
+        for (const update of refUpdates) {
+          const current = sql
+            .exec<{ oid: string }>(
+              "SELECT oid FROM refs WHERE name = ?",
+              update.name,
+            )
+            .toArray()[0]?.oid;
+          if (update.newOid === ZERO_OID && !current)
+            errors.set(update.name, "ref does not exist");
+          else if ((current ?? ZERO_OID) !== update.oldOid)
+            errors.set(update.name, "stale old oid");
+          if (update.newOid === ZERO_OID) finalNames.delete(update.name);
+          else {
+            finalNames.add(update.name);
+            const object =
+              newObjects.get(update.newOid) ?? this.object(update.newOid);
+            if (!object) errors.set(update.name, "missing ref target");
+            else if (
+              update.name.startsWith("refs/heads/") &&
+              object.type !== "commit"
+            )
+              errors.set(update.name, "branch target is not a commit");
+            else if (object.type === "tag") {
+              const peeled = object.peeledOid
+                ? (newObjects.get(object.peeledOid) ??
+                  this.object(object.peeledOid))
+                : undefined;
+              if (!peeled || peeled.type === "tag")
+                errors.set(update.name, "missing fully peeled tag target");
+            }
+          }
+        }
+        for (const name of finalNames) {
+          const components = name.split("/");
+          for (let i = 1; i < components.length; i++) {
+            if (finalNames.has(components.slice(0, i).join("/")))
+              return rejectAll("ref namespace conflict");
+          }
+        }
+        if (errors.size)
+          return refUpdates.map(({ name }) => ({
+            name,
+            ok: false,
+            message: errors.get(name) ?? "atomic push rejected",
+          }));
+        if (packMeta) {
+          sql.exec(
+            "INSERT INTO packs (id, key, idx_key, object_count, size, state) VALUES (?, ?, ?, ?, ?, ?)",
+            packMeta.id,
+            packMeta.key,
+            packMeta.idxKey,
+            packMeta.objectCount,
+            packMeta.size,
+            packMeta.state,
+          );
+          for (const row of objectRows)
+            sql.exec(
+              "INSERT INTO objects (oid, pack_id, offset, type, peeled_oid) VALUES (?, ?, ?, ?, ?) ON CONFLICT(oid) DO UPDATE SET peeled_oid = COALESCE(objects.peeled_oid, excluded.peeled_oid)",
+              row.oid,
+              packMeta.id,
+              row.offset,
+              row.type,
+              row.peeledOid ?? null,
+            );
+        }
+        for (const update of refUpdates) {
+          if (update.newOid === ZERO_OID)
+            sql.exec("DELETE FROM refs WHERE name = ?", update.name);
+          else
+            sql.exec(
+              "INSERT INTO refs (name, oid) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET oid = excluded.oid",
+              update.name,
+              update.newOid,
+            );
+        }
+        return refUpdates.map(({ name }) => ({ name, ok: true }));
+      });
+    } catch {
+      return rejectAll("repository transaction failed");
+    }
   }
 
   async put(key: string, value: string): Promise<void> {
@@ -17,11 +273,11 @@ export class Repository extends DurableObject<Env> {
       value,
     );
   }
-
   async get(key: string): Promise<string | null> {
-    const rows = this.ctx.storage.sql
-      .exec<{ value: string }>("SELECT value FROM kv WHERE key = ?", key)
-      .toArray();
-    return rows[0]?.value ?? null;
+    return (
+      this.ctx.storage.sql
+        .exec<{ value: string }>("SELECT value FROM kv WHERE key = ?", key)
+        .toArray()[0]?.value ?? null
+    );
   }
 }
