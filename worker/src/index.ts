@@ -2,7 +2,6 @@ import { initSync, Sha1Hasher } from "../../core/pkg/litegit_core.js";
 import coreModule from "../../core/pkg/litegit_core_bg.wasm";
 import { repositoryApi } from "./api";
 import { authorized } from "./auth";
-import { executeCompaction } from "./compaction";
 import { devHooksEnabled } from "./dev";
 import { jsonError, methodNotAllowed } from "./errors";
 import { gitRoute } from "./git/service";
@@ -64,10 +63,9 @@ const handler = {
     }
 
     let repositoryGeneration: number | undefined;
-    const repoPath =
-      /^\/(?:_diag\/repos|_internal\/compact)\/([a-z0-9-]{1,64})(?:\/|$)/.exec(
-        pathname,
-      );
+    const repoPath = /^\/_diag\/repos\/([a-z0-9-]{1,64})(?:\/|$)/.exec(
+      pathname,
+    );
     if (repoPath?.[1]) {
       await env.REPOSITORIES.getByName(repoPath[1]).initializeAuth();
       const state = await authFor(env, repoPath[1]).state();
@@ -105,22 +103,6 @@ const handler = {
       }
       if (request.method !== "GET") return methodNotAllowed("GET");
       return Response.json(await repo.securityState());
-    }
-
-    const compact =
-      /^\/_internal\/compact\/([a-z0-9-]{1,64})\/([a-z0-9-]{1,64})$/.exec(
-        pathname,
-      );
-    if (compact?.[1] && compact[2]) {
-      if (request.method !== "POST") return methodNotAllowed("POST");
-      const work = executeCompaction(compact[1], compact[2], env, ctx);
-      ctx.waitUntil(work.catch(() => {}));
-      try {
-        return Response.json({ job: await work });
-      } catch (error) {
-        if (isRestoreInProgress(error)) throw error;
-        return jsonError(500, "compaction_failed", "Compaction failed");
-      }
     }
 
     if (pathname.startsWith("/_diag/packs/")) {

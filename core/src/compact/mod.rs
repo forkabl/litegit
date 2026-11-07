@@ -20,6 +20,7 @@ pub struct Limits {
     pub max_packs: usize,
     pub max_delta_depth: u32,
     pub max_objects: usize,
+    pub max_unique_objects: usize,
     /// Largest range the merger requests at once.
     pub read_window_bytes: usize,
     /// Output bytes the host may leave undrained before the next request.
@@ -34,6 +35,7 @@ impl Default for Limits {
             max_packs: 1024,
             max_delta_depth: 128,
             max_objects: 500_000,
+            max_unique_objects: 100_000,
             read_window_bytes: 4 << 20,
             max_pending_output_bytes: 8 << 20,
             max_output_bytes: (1 << 31) - 1,
@@ -46,6 +48,7 @@ impl Limits {
         let ok = (1..=128).contains(&self.max_delta_depth)
             && (1..=4096).contains(&self.max_packs)
             && (1..=2_000_000).contains(&self.max_objects)
+            && (1..=2_000_000).contains(&self.max_unique_objects)
             && (64 << 10..=16 << 20).contains(&self.read_window_bytes)
             && self.max_pending_output_bytes >= self.read_window_bytes + MAX_HEADER
             && self.max_pending_output_bytes <= 32 << 20
@@ -81,6 +84,7 @@ pub struct Summary {
     /// OFS_DELTAs whose base copy was dropped and now point to the kept copy.
     pub ofs_rebased: usize,
     pub ref_deltas: usize,
+    pub ofs_to_ref: usize,
     pub metadata_bytes: usize,
     pub max_delta_depth: u32,
     pub pack_checksum: String,
@@ -93,7 +97,7 @@ pub struct Output {
 }
 
 // Per source object. `kept` is the index of the record whose copy is written:
-// itself, or the first copy of the same object in pack order.
+// itself, or the shallowest copy of the same object.
 #[derive(Clone)]
 struct Record {
     oid: Oid,
@@ -104,6 +108,8 @@ struct Record {
     new_offset: u32,
     new_crc: u32,
     base: u32,
+    pack: u32,
+    depth: u32,
 }
 const RECORD_BYTES: usize = std::mem::size_of::<Record>();
 
@@ -134,6 +140,9 @@ pub struct Merger {
     records: Vec<Record>,
     order: Vec<u32>,
     sealed: bool,
+    prepared: bool,
+    header_next: usize,
+    header_end: usize,
     failed: bool,
     cursor: Option<Cursor>,
     pending: Option<RangeRequest>,
@@ -152,6 +161,9 @@ impl Merger {
             records: Vec::new(),
             order: Vec::new(),
             sealed: false,
+            prepared: false,
+            header_next: 0,
+            header_end: 0,
             failed: false,
             cursor: None,
             pending: None,
@@ -163,7 +175,7 @@ impl Merger {
     }
 
     /// Adds a source pack by its total size and idx v2 bytes. Packs are
-    /// merged in the order added; the first copy of a duplicate object wins.
+    /// emitted in source order; shallowest duplicate representations win.
     pub fn add_pack(&mut self, size: u64, idx_bytes: &[u8]) -> Result<()> {
         self.guard(!self.sealed)?;
         let result = self.add(size, idx_bytes);
@@ -187,8 +199,7 @@ impl Merger {
         std::mem::take(&mut self.output)
     }
     pub fn finish(mut self) -> Result<Output> {
-        self.guard(self.sealed && self.cursor.is_none() && self.pending.is_none())?;
-        self.verify_depth()?;
+        self.guard(self.prepared && self.cursor.is_none() && self.pending.is_none())?;
         let hash = self
             .hash
             .take()
@@ -259,6 +270,9 @@ impl Merger {
         entries.sort_unstable_by_key(|e| e.offset);
         let first = self.records.len();
         let pack_end = (size - 20) as u32;
+        self.records
+            .try_reserve_exact(entries.len())
+            .map_err(|_| Error::new(C::MemoryLimit, "record allocation failed"))?;
         for (i, entry) in entries.iter().enumerate() {
             let end = entries.get(i + 1).map_or(pack_end, |next| next.offset);
             if end <= entry.offset {
@@ -273,6 +287,8 @@ impl Merger {
                 new_offset: NONE,
                 new_crc: 0,
                 base: NONE,
+                pack: self.packs.len() as u32,
+                depth: 0,
             });
         }
         self.packs.push(Pack {
@@ -283,7 +299,17 @@ impl Merger {
         Ok(())
     }
 
-    fn seal(&mut self) -> Result<()> {
+    /// Checks unique-object admission before any host reads or output bytes.
+    pub fn seal(&mut self) -> Result<usize> {
+        self.guard(true)?;
+        if !self.sealed {
+            let result = self.seal_inner();
+            self.failed = result.is_err();
+            result?;
+        }
+        Ok(self.summary.objects)
+    }
+    fn seal_inner(&mut self) -> Result<()> {
         self.sealed = true;
         let mut order: Vec<u32> = (0..self.records.len() as u32).collect();
         // Records are already in pack order, so the index breaks ties.
@@ -304,18 +330,79 @@ impl Merger {
             }
             self.records[i as usize].kept = keeper;
         }
+        if kept > self.limits.max_unique_objects {
+            return Err(Error::new(
+                C::ObjectCountLimit,
+                "unique object limit exceeded",
+            ));
+        }
         self.order = order;
         self.summary.packs = self.packs.len();
         self.summary.input_objects = self.records.len();
         self.summary.objects = kept;
         self.summary.duplicates_dropped = self.records.len() - kept;
         self.summary.metadata_bytes = Self::metadata_bytes(self.records.len()).unwrap_or(0);
+        Ok(())
+    }
+
+    fn prepare(&mut self) -> Result<()> {
+        self.verify_depth(false)?;
+        let mut start = 0;
+        while start < self.order.len() {
+            let oid = self.records[self.order[start] as usize].oid;
+            let mut end = start + 1;
+            while end < self.order.len() && self.records[self.order[end] as usize].oid == oid {
+                end += 1;
+            }
+            let keeper = *self.order[start..end]
+                .iter()
+                .min_by_key(|&&i| (self.records[i as usize].depth, i))
+                .ok_or_else(|| Error::new(C::InvalidState, "empty oid group"))?;
+            for &i in &self.order[start..end] {
+                self.records[i as usize].kept = keeper;
+            }
+            start = end;
+        }
+        for i in 0..self.records.len() {
+            let base = self.records[i].base;
+            if self.records[i].kept as usize == i && base != NONE {
+                self.records[i].base = self.records[base as usize].kept;
+            }
+        }
+        self.verify_depth(true)?;
         let mut header = Vec::with_capacity(12);
         header.extend_from_slice(b"PACK\0\0\0\x02");
-        header.extend_from_slice(&(kept as u32).to_be_bytes());
+        header.extend_from_slice(&(self.summary.objects as u32).to_be_bytes());
         self.emit(&header)?;
         self.cursor = self.next_cursor(0, 0);
+        self.prepared = true;
         Ok(())
+    }
+
+    fn preflight_request(&mut self) -> Result<Option<RangeRequest>> {
+        let Some(first) = self.records.get(self.header_next) else {
+            return Ok(None);
+        };
+        let start = first.offset;
+        let pack = first.pack;
+        let mut end = first.offset + (first.end - first.offset).min(MAX_HEADER as u32);
+        let mut next = self.header_next + 1;
+        while let Some(r) = self.records.get(next) {
+            let header_end = r.offset + (r.end - r.offset).min(MAX_HEADER as u32);
+            if r.pack != pack || header_end - start > self.limits.read_window_bytes as u32 {
+                break;
+            }
+            end = header_end;
+            next += 1;
+        }
+        self.header_end = next;
+        let request = RangeRequest {
+            pack: pack as usize,
+            offset: start as u64,
+            length: (end - start) as usize,
+        };
+        self.pending = Some(request);
+        Ok(Some(request))
     }
 
     // The next kept record at or after (`pack`, `record`).
@@ -349,6 +436,12 @@ impl Merger {
         }
         if let Some(request) = self.pending {
             return Ok(Some(request));
+        }
+        if !self.prepared {
+            if let Some(request) = self.preflight_request()? {
+                return Ok(Some(request));
+            }
+            self.prepare()?;
         }
         if self.output.len() > self.limits.max_pending_output_bytes {
             return Err(Error::new(C::InvalidState, "merged output was not drained"));
@@ -391,6 +484,19 @@ impl Merger {
         }
         self.summary.range_requests += 1;
         self.summary.bytes_read += bytes.len() as u64;
+        if !self.prepared {
+            for i in self.header_next..self.header_end {
+                let r = &self.records[i];
+                let offset = (u64::from(r.offset) - request.offset) as usize;
+                let length = (r.end - r.offset).min(MAX_HEADER as u32) as usize;
+                let (_, _, base) = self
+                    .parse_header(i, &bytes[offset..offset + length])?
+                    .ok_or_else(|| Error::new(C::InvalidPack, "truncated entry header"))?;
+                self.records[i].base = base;
+            }
+            self.header_next = self.header_end;
+            return Ok(());
+        }
         let mut rest = bytes;
         while !rest.is_empty() {
             let mut cursor = self
@@ -453,9 +559,8 @@ impl Merger {
         Ok(())
     }
 
-    // Returns the rewritten header once the buffered bytes form a whole one.
-    fn rewrite_header(&mut self, cursor: &Cursor) -> Result<Option<Vec<u8>>> {
-        let bytes = &cursor.header[..cursor.header_len];
+    // Returns (type, size-prefix length, source base index), without inflating.
+    fn parse_header(&self, index: usize, bytes: &[u8]) -> Result<Option<(u8, usize, u32)>> {
         let kind = (bytes[0] >> 4) & 7;
         if !matches!(kind, 1..=4 | 6 | 7) {
             return Err(Error::new(C::InvalidPack, "invalid entry type"));
@@ -469,23 +574,28 @@ impl Merger {
             byte = next;
             pos += 1;
         }
-        match kind {
+        let prefix = pos;
+        let r = &self.records[index];
+        let base = match kind {
             7 => {
-                if bytes.len() < pos + 20 {
+                let Some(id) = bytes.get(pos..pos + 20) else {
                     return Ok(None);
-                }
+                };
                 let mut oid = [0; 20];
-                oid.copy_from_slice(&bytes[pos..pos + 20]);
-                let at = self
+                oid.copy_from_slice(id);
+                let start = self
                     .order
-                    .binary_search_by(|i| self.records[*i as usize].oid.cmp(&oid))
-                    .map_err(|_| Error::new(C::InvalidPack, "REF_DELTA base is absent"))?;
-                self.records[cursor.record].base = self.records[self.order[at] as usize].kept;
-                self.summary.ref_deltas += 1;
-                Ok(Some(bytes.to_vec()))
+                    .partition_point(|&i| self.records[i as usize].oid < oid);
+                let found = self.order[start..]
+                    .iter()
+                    .take_while(|&&i| self.records[i as usize].oid == oid)
+                    .find(|&&i| self.records[i as usize].pack == r.pack)
+                    .ok_or_else(|| {
+                        Error::new(C::InvalidPack, "REF_DELTA base absent from source")
+                    })?;
+                *found
             }
             6 => {
-                let size_part = pos;
                 let Some(&first) = bytes.get(pos) else {
                     return Ok(None);
                 };
@@ -504,35 +614,72 @@ impl Merger {
                         .map(|d| d + u64::from(byte & 0x7f))
                         .ok_or_else(|| Error::new(C::InvalidPack, "base distance overflow"))?;
                 }
-                let record = &self.records[cursor.record];
-                let base_offset = u64::from(record.offset)
+                let offset = u64::from(r.offset)
                     .checked_sub(distance)
                     .filter(|_| distance > 0)
-                    .ok_or_else(|| Error::new(C::InvalidPack, "OFS_DELTA base before the pack"))?;
-                let pack = &self.packs[cursor.pack];
-                let slice = &self.records[pack.first..pack.first + pack.count];
-                let base_index = pack.first
-                    + slice
-                        .binary_search_by_key(&base_offset, |r| u64::from(r.offset))
+                    .ok_or_else(|| Error::new(C::InvalidPack, "OFS_DELTA before pack"))?;
+                let p = &self.packs[r.pack as usize];
+                (p.first
+                    + self.records[p.first..p.first + p.count]
+                        .binary_search_by_key(&offset, |r| u64::from(r.offset))
                         .map_err(|_| {
                             Error::new(C::InvalidPack, "OFS_DELTA base is not an entry")
-                        })?;
-                let kept_index = self.records[base_index].kept as usize;
-                let kept_offset = self.records[kept_index].new_offset;
-                let rebased = kept_index != base_index;
-                self.records[cursor.record].base = kept_index as u32;
-                let record = &self.records[cursor.record];
-                if kept_offset == NONE || kept_offset >= record.new_offset {
-                    return Err(Error::new(
-                        C::InvalidPack,
-                        "delta base is not written before it",
-                    ));
-                }
-                let mut header = bytes[..size_part].to_vec();
-                encode_distance(u64::from(record.new_offset - kept_offset), &mut header);
-                self.summary.ofs_deltas += 1;
-                if rebased {
-                    self.summary.ofs_rebased += 1;
+                        })?) as u32
+            }
+            _ => NONE,
+        };
+        Ok(Some((kind, prefix, base)))
+    }
+
+    fn rewrite_header(&mut self, cursor: &Cursor) -> Result<Option<Vec<u8>>> {
+        let bytes = &cursor.header[..cursor.header_len];
+        let Some((kind, prefix, source_base)) = self.parse_header(cursor.record, bytes)? else {
+            return Ok(None);
+        };
+        let base = if source_base == NONE {
+            NONE
+        } else {
+            self.records[source_base as usize].kept
+        };
+        let r = &self.records[cursor.record];
+        if r.base != base {
+            return Err(Error::new(
+                C::InvalidPack,
+                "entry base changed after preflight",
+            ));
+        }
+        let depth = if base == NONE {
+            0
+        } else {
+            self.records[base as usize].depth + 1
+        };
+        if depth > self.limits.max_delta_depth || depth != r.depth {
+            return Err(Error::new(
+                C::DepthLimit,
+                "streamed delta depth exceeds admission",
+            ));
+        }
+        match kind {
+            7 => {
+                self.summary.ref_deltas += 1;
+                Ok(Some(bytes.to_vec()))
+            }
+            6 => {
+                let kept = &self.records[base as usize];
+                let mut header = bytes[..prefix].to_vec();
+                if kept.new_offset == NONE || kept.new_offset >= r.new_offset {
+                    // A shallower base can occur later. Forward REF deltas are
+                    // valid and preserve the compressed delta program verbatim.
+                    header[0] = (header[0] & 0x8f) | 0x70;
+                    header.extend_from_slice(&kept.oid);
+                    self.summary.ref_deltas += 1;
+                    self.summary.ofs_to_ref += 1;
+                } else {
+                    encode_distance(u64::from(r.new_offset - kept.new_offset), &mut header);
+                    self.summary.ofs_deltas += 1;
+                    if base != source_base {
+                        self.summary.ofs_rebased += 1;
+                    }
                 }
                 Ok(Some(header))
             }
@@ -542,11 +689,11 @@ impl Merger {
 
     // Duplicate selection can redirect a base to another representation. Check
     // that resulting graph without inflating any payload or recompressing it.
-    fn verify_depth(&mut self) -> Result<()> {
+    fn verify_depth(&mut self, kept_only: bool) -> Result<()> {
         let mut depths = vec![0u32; self.records.len()];
         let mut path = Vec::with_capacity(self.limits.max_delta_depth as usize + 2);
         for i in 0..self.records.len() {
-            if self.records[i].kept as usize != i {
+            if kept_only && self.records[i].kept as usize != i {
                 continue;
             }
             let mut at = i;
@@ -583,7 +730,10 @@ impl Merger {
                     ));
                 }
                 depths[index] = depth;
-                self.summary.max_delta_depth = self.summary.max_delta_depth.max(depth - 1);
+                if kept_only {
+                    self.summary.max_delta_depth = self.summary.max_delta_depth.max(depth - 1);
+                }
+                self.records[index].depth = depth - 1;
             }
         }
         Ok(())

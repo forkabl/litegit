@@ -382,7 +382,9 @@ export async function uploadPack(
     if (!done) return gitResponse("git-upload-pack", concat(response));
     // Open the source before returning a 200 so an absent implementation yields ERR.
     const clone =
-      haves.length === 0 ? await source.fullClone?.([...new Set(wants)]) : null;
+      haves.length === 0 && caps.has("ofs-delta")
+        ? await source.fullClone?.([...new Set(wants)])
+        : null;
     const pack =
       clone ??
       (await source.generate([...new Set(wants)], [...new Set(common)]));

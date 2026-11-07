@@ -14,25 +14,30 @@
   `GET` on the same endpoint, optionally `?job=<id>`, returns job, live packs,
   retired count and `cloneReady`. Terminal states include applied, abandoned,
   failed and noop. Repeated requests reuse an active job.
-- The alarm calls the Worker's `COMPACTION_WORKER` HTTP service binding on an
-  admin-authenticated internal route. Heavy Rust and S3 work runs in that Worker,
-  not in the repository DO. The route keeps the response open until completion
-  and also registers the promise with `waitUntil`; it does not depend on the
-  30-second post-response grace period. The DO awaits I/O without blocking
-  concurrency, so pushes can interleave while it waits.
-- The host supplies source indexes and uses the shared `PackReadHost` for
-  coalesced reads up to 4 MiB with an 8 MiB raw cache. It drains merger chunks
-  with backpressure into the shared parallel multipart uploader, then writes the
-  output index. Merge reads use at most two connections beside at most four
-  multipart parts. Reachability traversal runs after upload and permits six reads.
+- The alarm invokes `COMPACTION_WORKER.compact(repoId, jobId)` on a named
+  `WorkerEntrypoint` in a dedicated script. There is no public internal route and
+  no admin token in RPC arguments or the compactor's bindings. The public Worker
+  and compactor have separate Wasm memories. The dedicated script has no HTTP
+  routes, workers.dev URL or preview URL. Its fallback HTTP handler returns 404.
+- The shared read host coalesces up to 2 MiB with a 4 MiB cache and at most two
+  reads alongside the parallel uploader's four 5 MiB buffers. Header preflight
+  selects shallow copies and admits depth before output. An OFS entry can become
+  REF when its shallower base is later. This avoids repeated-merge depth growth.
+- The compactor accepts one active job per isolate. A busy reply schedules a
+  30-second retry without consuming failure attempts. Missing, null, mismatched
+  or rejected dispatch replies schedule retries; three failed dispatches enter
+  the persisted source-set backoff instead of silently leaving a queued job.
 - The operations-table migration remains version 4. Compaction is migration 5
-  in the integrated server. Both Git pushes and API commits invalidate clone
+  in the integrated server. A compaction-only migration 6 adds failure backoff
+  and removes legacy tip arrays from job payloads. Both Git pushes and API commits invalidate clone
   eligibility inside their shared atomic transaction and schedule after commit;
   idempotent API replays do neither.
 
 ## Atomicity and retention
 
-- A job snapshots source packs and refs/version. Claims have a random fencing
+- A job snapshots source packs, a distinct-tip count and the refs version.
+  Ref tips are reread only for attestation and only while that version matches.
+  Jobs never embed the full tip array. Claims have a random fencing
   token and a 20-minute lease. A duplicate claim/commit is idempotent; an expired
   claim can be superseded. Dispatch retries are bounded.
 - One synchronous SQLite transaction checks that every source is still live,
@@ -43,12 +48,21 @@
 - Source files remain in S3, including after retirement, so existing readers
   retain valid offsets. Known abandoned/failed output is cleaned up. An uncertain
   commit outcome retains output to avoid deleting a possibly registered pack.
-  Garbage collection and orphan recovery remain future work.
-- The Worker caps a job at 64 sources, 100,000 unique output objects and output
+  Garbage collection and orphan recovery remain future work. Retired packs and
+  uncertain outputs are retained indefinitely today. Future GC must retain them
+  for at least the 30-day PITR horizon and account for every restore/undo bookmark;
+  age alone is insufficient because restore can make retired packs live again.
+- The Worker caps a job at 64 sources, 120,000 input records, 100,000 unique
+  output objects and output
   below 2 GiB; source-size sum is checked before scheduling. The core separately
-  bounds metadata/output and rejects merged delta depth over 128. Repeated merges
-  may require an eventual recompressing repack. A limit failure keeps all original
-  packs registered and leaves the job failed for inspection.
+  bounds metadata/output and rejects depth over 128 during preflight and streaming.
+  Unique-count admission happens at `seal()` before ranges or uploads. Failed
+  source sets back off for 24 hours; automatic policy skips those pairs and can
+  merge other eligible pairs. Changed source sets can be tried immediately.
+  At most 128 failure fingerprints and 32 recent terminal jobs are retained
+  (failed jobs referenced by those 128 entries are also kept). Expired active
+  rows are reaped and fenced, including superseded jobs. Limits can reject
+  otherwise valid inputs; originals remain registered for operator recovery.
 
 ## Stored clone eligibility
 
@@ -56,11 +70,14 @@
   tips confirms that every output object is reachable. Blob payloads are neither
   read nor inflated. Only a successful attestation with unchanged ref version
   and matching registered/output object counts creates the clone marker.
-- A full fetch with no haves, all advertised root tips and no unrelated wants
+- A full fetch requesting `ofs-delta`, with no haves, all advertised root tips
+  and no unrelated wants
   streams the immutable pack directly from S3, using the existing side-band
   framing. `X-Litegit-Pack-Source: clone` identifies it; other requests report
   `generator`. Push/ref changes invalidate the marker atomically. Partial wants,
-  incremental fetches and packs with unreachable objects use the generator.
+  incremental fetches, clients without `ofs-delta`, and packs with unreachable
+  objects use the generator. Lookup or S3 GET failures before streaming also
+  fall back to the generator with a structured diagnostic log.
 - This stricter eligibility prevents a force-push or ref deletion from exposing
   unadvertised history through the fast path. Compaction copies objects without
   pruning them; it does not rewrite retention policy.
@@ -91,10 +108,79 @@
   retention and writes `core/target/stage4-local.json` or `stage4-remote.json`.
   Metrics separate merge wall time, DO swap time and their combined wall time;
   RPC transit is only included in end-to-end time. None is Worker CPU.
-- Deploy regenerated Wasm with the Worker. The self-service name currently
-  matches `litegit-dev` in `wrangler.jsonc`; keep the binding matched if renaming
-  the deployment. The existing `limits.cpu_ms=300000` remains. Validate service
-  binding dispatch, large-job CPU/wall/memory, and push concurrency remotely.
+- `mise run check` generates binding types from both Worker configurations.
+  Local development and E2E start both scripts under non-default names to verify
+  binding derivation and RPC isolation. The compactor's dev secrets exclude admin.
+- E2E additionally covers count/depth admission, backoff, null dispatch retry,
+  lease expiry, bounded history, capability/failure fallbacks, cross-source OFS
+  rebuild, and rebuild of the 90,202-object merged corpus. The recovery fixture
+  also restores to before compaction remotely, then clones and runs fsck against
+  retained sources. Locally it asserts typed 501 and an unchanged live pack set.
+  Native indexes remain byte-identical to Git. Actual PITR was not run locally.
+
+## Memory and request budget
+
+| Allocation | Reservation / limit |
+| --- | ---: |
+| Merger metadata | 16 MiB (120,000 input, 100,000 unique) |
+| Merger read / pending output | 2 / 4 MiB |
+| Count-only reader managed memory / metadata | 32 / 16 MiB |
+| Wasm linear memory guard, including prior jobs | 48 MiB |
+| Multipart buffers | 20 MiB |
+| Raw cache | 4 MiB |
+| Network, range answers and emitted chunks | 12 MiB |
+| JS idx | 3 MiB |
+| Object rows | 16 MiB conservative estimate |
+| RPC serialization | 8 MiB conservative estimate |
+| Combined Wasm + JS reservation | at most 111 MiB |
+
+`combinedBudgetBytes` adds observed Wasm linear memory to the 63 MiB JS
+reservation. E2E asserts <=112 MiB and the 16 MiB metadata cap. This is allocation
+accounting, not an exposed V8 RSS measurement; the remainder is runtime/GC
+headroom within 128 MiB. One compaction per isolate prevents two jobs from adding
+these peaks. Public pushes/clones use another script and cannot share this heap.
+Attestation runs after upload/merger release. It may decline clone eligibility
+if its tighter memory/work budget cannot traverse the closure.
+
+The compactor requests `limits.subrequests=10000` on the paid plan and stops S3
+work at 8000 calls. Attestation shares the remaining request budget; fixed RPCs
+and the dev barrier (at most 50 polls) fit the remainder. Validate that the account
+permits this configured limit. The CPU ceiling stays 300000 ms. Preflight adds a
+second source pass; this exchanges additional S3 reads for early depth validation
+and stable shallow duplicate selection.
+
+## Deploy both Workers
+
+The committed configs are `worker/wrangler.jsonc` and
+`worker/wrangler.compaction.jsonc`. Generated ignored configs derive service and
+external DO names from their `name` fields; scripts never name `litegit-dev`.
+`--main-name` / `--compaction-name` override both ends together. Do not deploy the
+raw configs independently after renaming.
+
+For the existing `litegit-dev` deployment:
+
+1. Prepare a protected JSON file (mode 0600, outside Git) with `ADMIN_TOKEN`,
+   `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, and
+   `S3_SECRET_ACCESS_KEY`. Use the existing production values; do not print them.
+2. Run `mise run deploy -- --secrets-file /absolute/path/litegit-secrets.json`.
+   This builds Wasm, deploys `litegit-dev-compaction` first with only the five S3
+   secrets, then deploys `litegit-dev` with the private RPC binding. The filtered
+   temporary secrets file is removed. Existing DO data and namespaces are reused.
+3. Run the remote E2E and journey commands with the existing remote environment.
+   No token setup is needed on the private Worker and no public route is added.
+
+If secrets are already configured on both scripts, `mise run deploy` preserves
+those secrets. For a fresh deployment/name, add `--bootstrap`: the task first
+creates the main script/DO namespace without the compactor binding, then deploys
+the compactor and finally the fully bound main script. Example:
+`mise run deploy -- --bootstrap --main-name example-git --compaction-name example-git-compact --secrets-file /absolute/path/secrets.json`.
+This is ordered deployment, not a cross-script atomic rollout. `--plan` prints
+only the names and order without executing deployment commands.
+
+The private RPC and multi-config type generation follow the
+[Cloudflare service-binding API](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/rpc/).
+Secret files are uploaded with the documented
+[`--secrets-file` workflow](https://developers.cloudflare.com/workers/configuration/secrets/#upload-secrets-alongside-code).
 
 The final integration includes the Stage 2 commit/file/ref APIs. The standalone
 Stage 4 results below predate that integration and retain its original API gap.
@@ -158,3 +244,71 @@ still produces the Git-identical index: 90,202 objects, four packs to one,
 No remote run or deployment was performed. Validation logs are
 `/tmp/litegit-poc-final-*.log`; the journey transcript is under
 `worker/.wrangler/journeys/ffbf5787-81a5-4361-902a-c14a0f9eebcc.json`.
+
+## Hardening validation (2026-11-08)
+
+Based on `d963627`, with compaction-only changes. Authentication, token storage,
+restore implementation and API idempotency preflight were left to the concurrent
+security work. The append-only compaction migration is currently version 6 and
+must follow any new security migration when the branches are combined.
+
+| Review item | Change and evidence |
+| --- | --- |
+| P2-1 | Explicit Worker limits; unique admission at seal before ranges/upload; header/depth preflight and streamed depth checks; shallowest copies; forward REF conversion; failed-set backoff and alternate-pair selection |
+| P2-2 | Separate script/isolate, one active job per isolate, tight merger/count budgets, combined-budget assertion |
+| P2-3 | Private named RPC, no admin token, configuration-derived names, missing/null/mismatched reply retry, paired deployment task |
+| P3 clone paths | `ofs-delta` required; lookup and GET failures fall back before streaming |
+| P3 metadata/liveness | Tip count plus ref-version guard, bounded history/failure cache, expired-row reaping and fencing |
+| P3 recovery/retention | Rebuild after real OFS rebase and large merge; local restore contract plus remote-capable restore/clone drill; 30-day PITR/bookmark GC requirement |
+| P3 swap/subrequests | Set-based `UPDATE ... FROM`; explicit 10000 subrequest configuration and bounded dev polling |
+
+| Validation | Result |
+| --- | --- |
+| `mise run check` | Pass |
+| `mise run e2e:compact` | 7 passed, 0 failed |
+| Focused Stage 4 run | 13 passed, 0 failed |
+| `mise run e2e -- --target local` | 78 passed, 0 failed, 0 skipped |
+| `mise run e2e:journey -- --target local` | 9 passed, 0 failed, 0 skipped |
+| Deployment plan with renamed scripts | Correct private-then-public order; no deployment executed |
+
+Final large-fixture result: 90,202 objects, 70.44 MiB slice input/output,
+109 S3 calls, 144.73 MiB read (2.055x including indexes/attestation), 19.63 MiB
+Wasm, 82.63 MiB combined reservation, 986 ms merge, 690 ms DO swap,
+1,748 ms combined wall and 4,272 ms end-to-end. The original corpus is 92.69 MiB.
+The generated index remains byte-identical to Git. Header preflight accounts for
+the additional source pass; shallow selection prevents cumulative chain growth.
+
+Validation logs: `/tmp/litegit-stage4-hardening-*.log`. The final journey transcript
+is `worker/.wrangler/journeys/3af74e74-cb63-4536-96d3-a3a7756fe1ef.json`.
+No new unit tests, push, deployment, or remote test was performed. The fixture
+builder now disables detached Git maintenance after a reproduced temporary-file
+write failure during repeated corpus preparation.
+
+## Security and hardening merge (2026-11-08)
+
+Integrated `973d1ba` into `908e93d`. Text conflicts were in `repository.ts` and
+`index.ts`; configuration, bounded JSON handling, stable errors and no-store
+headers retained both branches' intent. The main configuration preserves the
+`RepositoryAuth` binding and v2 Wrangler migration alongside the named private
+compactor binding. The compactor has only storage credentials and the external
+Repository namespace, whose methods run with the main Worker's auth binding.
+
+The pack swap refreshes the durable coordinator state and checks both the active
+restore fence and captured generation inside its synchronous transaction. Claims,
+attestation and phase/failure bookkeeping also respect restore generations.
+The local restore image includes compaction failure metadata. A dev-only fault
+hook is never invoked by production alarm dispatch. The obsolete public internal
+route remains removed; authentication stays ahead of restore-state inspection.
+
+Validation: `mise run check` passed; the full local suite passed 88/88; the journey
+passed 9/9, with zero failures or skips. The suite performs real compaction with
+development hooks disabled, then holds another compaction across a simulated
+restore and verifies that the old claim cannot swap its packs. A fresh generation
+then compacts and clones successfully. Auth/token/restore security checks remain
+green. Logs are `/tmp/litegit-final-merge-*.log`; the journey transcript is
+`worker/.wrangler/journeys/20b5c022-22cc-41e8-b43b-c6bda46ae53e.json`.
+
+For the existing deployment the final command remains
+`mise run deploy -- --secrets-file /absolute/path/litegit-secrets.json`.
+The task deploys the private compactor before the public Worker, applying the v2
+auth migration on the latter. No deployment, push or remote run was performed.

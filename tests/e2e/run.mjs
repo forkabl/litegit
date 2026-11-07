@@ -20,6 +20,7 @@ import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { configurations } from "../../worker/scripts/config.mjs";
 import { apiChecks } from "./api.mjs";
 import { gitChecks } from "./git.mjs";
 import { securityChecks } from "./security.mjs";
@@ -381,13 +382,20 @@ async function stopWorker() {
 }
 
 async function startWorker(overrides = {}) {
-  const varsFile = `${scratch}/.dev.vars`;
-  await writeFile(
-    varsFile,
-    Object.entries({ ...config, ...overrides })
-      .map(([name, value]) => `${name}=${JSON.stringify(value)}`)
-      .join("\n"),
-    { mode: 0o600 },
+  const generated = await configurations({
+    directory: `${scratch}/configs`,
+    mainName: `e2e-${runId}`,
+    compactionName: `e2e-${runId}-compact`,
+    vars: { ...config, ...overrides },
+  });
+  assert.ok(
+    !(
+      await readFile(
+        new URL(".dev.vars", `file://${generated.compaction}`),
+        "utf8",
+      )
+    ).includes("ADMIN_TOKEN="),
+    "Compaction Worker received the admin secret",
   );
   const port = await availablePort();
   baseUrl = `http://127.0.0.1:${port}`;
@@ -397,9 +405,9 @@ async function startWorker(overrides = {}) {
       "worker/node_modules/wrangler/bin/wrangler.js",
       "dev",
       "--config",
-      "worker/wrangler.jsonc",
-      "--env-file",
-      varsFile,
+      generated.main,
+      "--config",
+      generated.compaction,
       "--local",
       "--ip",
       "127.0.0.1",

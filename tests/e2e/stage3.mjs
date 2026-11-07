@@ -539,6 +539,36 @@ export function stage3({
                 404,
                 `${method} ${path} in production`,
               );
+            await git(["checkout", "-q", "main"], { cwd: source });
+            await commitFile(
+              "production-compact.txt",
+              "Private RPC without development hooks\n",
+            );
+            await git(["push", "-q", urlOf(repoA), "main"], { cwd: source });
+            const endpoint = `/api/v1/repos/${repoA}/admin/compact`;
+            const { job } = await expectStatus(
+              await request(endpoint, { method: "POST" }),
+              202,
+              "production compaction",
+            );
+            assert.ok(
+              job.sources.length >= 2,
+              "production test must dispatch real merge work",
+            );
+            await waitFor(
+              "production compaction uses private RPC",
+              async () => {
+                const status = await expectStatus(
+                  await request(`${endpoint}?job=${job.id}`),
+                  200,
+                  "production compaction status",
+                );
+                assert.notEqual(status.job.state, "failed", status.job.error);
+                return (
+                  status.job.state === "applied" && status.packs.length === 1
+                );
+              },
+            );
           } finally {
             await restartWorker({});
           }

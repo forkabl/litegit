@@ -105,9 +105,7 @@ export async function securityChecks({
       const databases = async () =>
         (await readdir(join(scratch, "state"), { recursive: true }))
           .filter(
-            (name) =>
-              name.includes("litegit-dev-Repository") &&
-              name.endsWith(".sqlite"),
+            (name) => name.includes("-Repository") && name.endsWith(".sqlite"),
           )
           .sort();
       const before = await databases();

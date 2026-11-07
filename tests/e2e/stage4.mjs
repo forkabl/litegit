@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { deflateSync } from "node:zlib";
 
 export async function stage4Checks({
   baseUrl,
@@ -148,7 +150,7 @@ export async function stage4Checks({
       bytes,
     ]);
   }
-  async function path(expected, subset = false) {
+  async function path(expected, subset = false, ofs = true) {
     const wants = subset
       ? [await git(["rev-parse", "HEAD"], { cwd: source })]
       : [
@@ -176,7 +178,9 @@ export async function stage4Checks({
         },
         body: Buffer.concat([
           ...wants.map((oid, i) =>
-            pkt(`want ${oid}${i === 0 ? " side-band-64k no-progress" : ""}\n`),
+            pkt(
+              `want ${oid}${i === 0 ? ` side-band-64k no-progress${ofs ? " ofs-delta" : ""}` : ""}\n`,
+            ),
           ),
           Buffer.from("0000"),
           pkt("done\n"),
@@ -280,6 +284,45 @@ export async function stage4Checks({
     );
     await git(["fsck", "--full", "--strict", "--no-progress"], { cwd: clone });
   });
+  await check(
+    "Stage4: clone capabilities and pre-stream failures fall back",
+    async ({ skip }) => {
+      await path("generator", false, false);
+      for (const fault of ["compact_clone_lookup", "compact_clone_get"]) {
+        const armed = await request(`/_diag/repos/${repoId}/faults/${fault}`, {
+          method: "POST",
+        });
+        if (armed.status === 404) {
+          skip("failure injection requires development hooks");
+          return;
+        }
+        assert.equal(armed.status, 200);
+        await path("generator");
+      }
+      await path("clone");
+    },
+  );
+  await check(
+    "Stage4: bounded job history and compact tip metadata",
+    async () => {
+      for (let i = 0; i < 40; i++) {
+        const r = await request(api, { method: "POST" });
+        assert.equal(r.status, 202);
+        const { job } = await r.json();
+        assert.equal(job.tipCount, 2);
+        assert.ok(!("tips" in job));
+      }
+      assert.ok((await status()).jobs <= 32);
+      assert.equal(
+        (
+          await request(`/_internal/compact/${repoId}/removed`, {
+            method: "POST",
+          })
+        ).status,
+        404,
+      );
+    },
+  );
   await check("Stage4: incremental fetch after compaction", async () => {
     await push(16);
     await path("generator");
@@ -347,6 +390,330 @@ export async function stage4Checks({
       const fresh = join(work, "orphan-clone");
       await git(["clone", "-q", remote, fresh]);
       await git(["fsck", "--full", "--strict"], { cwd: fresh });
+    },
+  );
+  const recoveryId = `e2e-${runId}-s4rebuild`;
+  const recoveryApi = `/api/v1/repos/${recoveryId}/admin/compact`;
+  let recoveryHead = "0".repeat(40),
+    recoveryReady = false;
+  const hash = (b) => createHash("sha1").update(b).digest();
+  const objectId = (type, b) =>
+    hash(Buffer.concat([Buffer.from(`${type} ${b.length}\0`), b])).toString(
+      "hex",
+    );
+  function entry(kind, b) {
+    let n = b.length,
+      first = (kind << 4) | (n & 15);
+    n = Math.floor(n / 16);
+    const header = [];
+    while (n) {
+      header.push(first | 128);
+      first = n & 127;
+      n = Math.floor(n / 128);
+    }
+    header.push(first);
+    return Buffer.concat([Buffer.from(header), deflateSync(b)]);
+  }
+  function ofs(base, result, distance) {
+    assert.ok(distance < 128);
+    const d = Buffer.concat([
+      Buffer.from([base.length, result.length, result.length]),
+      result,
+    ]);
+    return Buffer.concat([
+      Buffer.from([0x60 | d.length, distance]),
+      deflateSync(d),
+    ]);
+  }
+  async function raw(entries, ordinal) {
+    const tree = Buffer.alloc(0),
+      treeId = objectId("tree", tree);
+    const commit = Buffer.from(
+      `tree ${treeId}\n${recoveryHead === "0".repeat(40) ? "" : `parent ${recoveryHead}\n`}author Stage4 <e2e@litegit.invalid> 1700000000 +0000\ncommitter Stage4 <e2e@litegit.invalid> 1700000000 +0000\n\nRecovery ${ordinal}\n`,
+    );
+    const next = objectId("commit", commit);
+    const header = Buffer.from("PACK00000000");
+    header.writeUInt32BE(2, 4);
+    header.writeUInt32BE(entries.length + 2, 8);
+    const body = Buffer.concat([
+      header,
+      ...entries,
+      entry(2, tree),
+      entry(1, commit),
+    ]);
+    const pack = Buffer.concat([body, hash(body)]);
+    const response = await request(
+      `/${recoveryId}.git/git-receive-pack`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${Buffer.from(`x:${token}`).toString("base64")}`,
+          "Content-Type": "application/x-git-receive-pack-request",
+        },
+        body: Buffer.concat([
+          pkt(
+            `${recoveryHead} ${next} refs/heads/main\0report-status ofs-delta\n`,
+          ),
+          Buffer.from("0000"),
+          pack,
+        ]),
+      },
+      null,
+    );
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /ok refs\/heads\/main/);
+    recoveryHead = next;
+  }
+  async function recoveryStatus(id) {
+    const r = await request(`${recoveryApi}${id ? `?job=${id}` : ""}`);
+    assert.equal(r.status, 200);
+    return r.json();
+  }
+  async function recoveryCompact() {
+    const r = await request(recoveryApi, { method: "POST" });
+    assert.equal(r.status, 202);
+    return (await r.json()).job;
+  }
+  await check(
+    "Stage4: rebuild verifies a merged pack with cross-source OFS bases",
+    async () => {
+      assert.equal(
+        (
+          await request("/api/v1/repos", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: recoveryId }),
+          })
+        ).status,
+        201,
+      );
+      const a = Buffer.from("value-0"),
+        b = Buffer.from("value-1"),
+        c = Buffer.from("value-2");
+      await raw([entry(3, b)], 1);
+      const first = entry(3, a),
+        second = ofs(a, b, first.length),
+        third = ofs(b, c, second.length);
+      await raw([first, second, third], 2);
+      const restoreAt = new Date().toISOString();
+      if (target === "remote") await delay(1250, undefined, { signal });
+      const job = await recoveryCompact();
+      const result = await poll(async () => {
+        const s = await recoveryStatus(job.id);
+        if (s.job.state === "failed") throw new Error(s.job.error);
+        return s.job.state === "applied" ? s : null;
+      });
+      assert.ok(result.job.result.ofs_rebased > 0);
+      const r = await request(
+        `/api/v1/repos/${recoveryId}/admin/rebuild-objects`,
+        { method: "POST" },
+      );
+      assert.equal(r.status, 200);
+      assert.equal((await r.json()).objects, 6);
+      const clone = join(work, "rebuilt-clone");
+      await git([
+        "clone",
+        "-q",
+        new URL(`/${recoveryId}.git`, baseUrl).href,
+        clone,
+      ]);
+      await git(["fsck", "--full", "--strict"], { cwd: clone });
+      assert.equal(
+        await git(["rev-parse", "HEAD"], { cwd: clone }),
+        recoveryHead,
+      );
+      const restored = await request(
+        `/api/v1/repos/${recoveryId}/admin/restore`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": `stage4:${runId}:recovery`,
+          },
+          body: JSON.stringify({ at: restoreAt }),
+        },
+      );
+      assert.equal(restored.status, target === "remote" ? 200 : 501);
+      assert.equal(
+        (await recoveryStatus()).packs.length,
+        target === "remote" ? 2 : 1,
+      );
+      const restoredClone = join(work, "after-restore-clone");
+      await git([
+        "clone",
+        "-q",
+        new URL(`/${recoveryId}.git`, baseUrl).href,
+        restoredClone,
+      ]);
+      await git(["fsck", "--full", "--strict"], { cwd: restoredClone });
+      assert.equal(
+        await git(["rev-parse", "HEAD"], { cwd: restoredClone }),
+        recoveryHead,
+      );
+      recoveryReady = true;
+    },
+  );
+  await check(
+    "Stage4: failed source sets back off and null dispatch retries",
+    async ({ skip }) => {
+      if (!recoveryReady) throw new Error("Recovery fixture missing");
+      const arm = async (name) =>
+        request(`/_diag/repos/${recoveryId}/faults/${name}`, {
+          method: "POST",
+        });
+      const r = await arm("compact_unique_limit");
+      if (r.status === 404) {
+        skip("requires development hooks");
+        return;
+      }
+      assert.equal(r.status, 200);
+      await raw([], 3);
+      const failed = await recoveryCompact();
+      const rejected = await poll(async () => {
+        const s = await recoveryStatus(failed.id);
+        return s.job.state === "failed" ? s : null;
+      });
+      assert.match(rejected.job.error, /unique object limit/);
+      assert.ok(rejected.job.retryAt > Date.now() + 23 * 60 * 60_000);
+      for (let i = 0; i < 4; i++)
+        assert.equal((await recoveryCompact()).id, failed.id);
+      const keys = xmlValues(
+        await s3Xml({ "list-type": "2", prefix: `repos/${recoveryId}/packs/` }),
+        "Key",
+      );
+      assert.equal(keys.length, 8, "Failed admission uploaded output");
+      assert.equal(
+        xmlValues(
+          await s3Xml({ uploads: "", prefix: `repos/${recoveryId}/packs/` }),
+          "UploadId",
+        ).length,
+        0,
+      );
+      await raw([], 4);
+      assert.equal((await arm("compact_null_dispatch")).status, 200);
+      const next = await recoveryCompact();
+      assert.notEqual(next.id, failed.id);
+      await poll(async () => {
+        const s = await recoveryStatus(next.id);
+        return s.job.dispatches === 1 &&
+          s.job.state === "queued" &&
+          s.alarmAt > Date.now()
+          ? s
+          : null;
+      });
+      await poll(async () => {
+        const s = await recoveryStatus(next.id);
+        if (s.job.state === "failed") throw new Error(s.job.error);
+        return s.job.state === "applied" ? s : null;
+      });
+    },
+  );
+  await check(
+    "Stage4: expired work is fenced and does not remain running",
+    async ({ skip }) => {
+      const arm = async (name) =>
+        request(`/_diag/repos/${recoveryId}/faults/${name}`, {
+          method: "POST",
+        });
+      const r = await arm("compact_pause_before_swap");
+      if (r.status === 404) {
+        skip("requires development hooks");
+        return;
+      }
+      assert.equal(r.status, 200);
+      await raw([], 5);
+      const old = await recoveryCompact();
+      await poll(async () => {
+        const s = await recoveryStatus(old.id);
+        return s.job.phase === "ready" ? s : null;
+      });
+      assert.equal((await arm("compact_expire")).status, 200);
+      assert.equal((await recoveryStatus(old.id)).job.state, "abandoned");
+      assert.equal((await arm("compact_release")).status, 200);
+      const next = await recoveryCompact();
+      assert.notEqual(next.id, old.id);
+      await poll(async () => {
+        const s = await recoveryStatus(next.id);
+        if (s.job.state === "failed") throw new Error(s.job.error);
+        return s.job.state === "applied" ? s : null;
+      });
+      assert.equal((await recoveryStatus(old.id)).job.state, "abandoned");
+    },
+  );
+  await check(
+    "Stage4: restore fences and generations block an active swap",
+    async ({ skip }) => {
+      const arm = (name) =>
+        request(`/_diag/repos/${recoveryId}/faults/${name}`, {
+          method: "POST",
+        });
+      const armed = await arm("compact_pause_before_swap");
+      if (armed.status === 404) {
+        skip("local restore simulation requires development hooks");
+        return;
+      }
+      assert.equal(armed.status, 200);
+      await raw([], 6);
+      const old = await recoveryCompact();
+      const prepared = await poll(async () => {
+        const state = await recoveryStatus(old.id);
+        assert.notEqual(state.job.state, "failed", state.job.error);
+        return state.job.phase === "ready" ? state : null;
+      });
+      const checkpointResponse = await request(
+        `/_diag/repos/${recoveryId}/security/checkpoint`,
+        { method: "POST" },
+      );
+      assert.equal(checkpointResponse.status, 200);
+      const checkpoint = await checkpointResponse.json();
+      const key = `stage4:${runId}:fenced-swap`;
+      const restore = () =>
+        request(`/api/v1/repos/${recoveryId}/admin/restore`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": key,
+          },
+          body: JSON.stringify({ at: checkpoint.at }),
+        });
+      assert.equal((await arm("restore_restart_failure")).status, 200);
+      const pending = await restore();
+      assert.equal(pending.status, 202);
+      assert.equal((await pending.json()).error, "restart_unconfirmed");
+      const fenced = await request(recoveryApi, { method: "POST" });
+      assert.equal(fenced.status, 503);
+      assert.equal((await fenced.json()).error, "restore_in_progress");
+      // The held worker observes the fence before its swap. The checkpoint also
+      // contains that old claim, exercising constructor fencing after restart.
+      await delay(400, undefined, { signal });
+      const completed = await restore();
+      assert.equal(completed.status, 200);
+      const after = await recoveryStatus(old.id);
+      assert.equal(after.job.state, "abandoned");
+      assert.deepEqual(
+        after.packs.map((p) => p.id).sort(),
+        prepared.packs.map((p) => p.id).sort(),
+      );
+      const next = await recoveryCompact();
+      assert.ok(next.generation > old.generation);
+      const result = await poll(async () => {
+        const state = await recoveryStatus(next.id);
+        assert.notEqual(state.job.state, "failed", state.job.error);
+        return state.job.state === "applied" ? state : null;
+      });
+      assert.equal(result.packs.length, 1);
+      const clone = join(work, "after-fenced-swap");
+      await git([
+        "clone",
+        "-q",
+        new URL(`/${recoveryId}.git`, baseUrl).href,
+        clone,
+      ]);
+      await git(["fsck", "--full", "--strict"], { cwd: clone });
+      assert.equal(
+        await git(["rev-parse", "HEAD"], { cwd: clone }),
+        recoveryHead,
+      );
     },
   );
   await check("Stage4: 92.7 MiB corpus compaction measurement", async () => {
@@ -486,8 +853,16 @@ export async function stage4Checks({
       endToEndMs: performance.now() - start,
     };
     assert.ok(metrics.wasmLinearMemory <= 64 * 2 ** 20);
-    assert.ok(metrics.s3Requests < 100);
-    assert.ok(metrics.s3ReadBytes <= 1.15 * metrics.input_bytes);
+    assert.ok(metrics.s3Requests < 250);
+    assert.ok(metrics.s3ReadBytes <= 2.2 * metrics.input_bytes);
+    assert.ok(metrics.attestationRequests > 0);
+    assert.ok(metrics.combinedBudgetBytes <= 112 * 2 ** 20);
+    assert.ok(metrics.metadataLimitBytes <= 16 * 2 ** 20);
+    const rebuilt = await request(`/api/v1/repos/${id}/admin/rebuild-objects`, {
+      method: "POST",
+    });
+    assert.equal(rebuilt.status, 200);
+    assert.equal((await rebuilt.json()).objects, metrics.objects);
     console.log("Stage4 large compaction", JSON.stringify(metrics));
     console.table([
       {

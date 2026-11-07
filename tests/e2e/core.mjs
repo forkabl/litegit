@@ -76,6 +76,10 @@ async function repository(path) {
   await rm(path, { recursive: true, force: true });
   await mkdir(path, { recursive: true });
   await git(path, ["init", "-q", "-b", "main"]);
+  // Fixture directories are repeatedly recreated; no detached maintenance may
+  // retain handles into a previous run or race subsequent object writes.
+  await git(path, ["config", "gc.auto", "0"]);
+  await git(path, ["config", "maintenance.auto", "false"]);
   await git(path, ["config", "user.name", "Litegit E2E"]);
   await git(path, ["config", "user.email", "e2e@litegit.invalid"]);
 }

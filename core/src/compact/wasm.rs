@@ -56,6 +56,9 @@ impl WasmPackMerger {
         }
         self.core()?.add_pack(size as u64, idx).map_err(js_error)
     }
+    pub fn seal(&mut self) -> std::result::Result<usize, JsValue> {
+        self.core()?.seal().map_err(js_error)
+    }
     /// JSON `{pack, offset, length}`, or `undefined` once all input is read.
     pub fn next_request(&mut self) -> std::result::Result<Option<String>, JsValue> {
         self.core()?

@@ -7,3 +7,5 @@ target/
 .env*
 /worker/worker-configuration.d.ts
 /sdks/typescript/dist/
+
+/worker/worker-compaction-configuration.d.ts

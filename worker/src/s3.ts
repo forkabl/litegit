@@ -1,5 +1,14 @@
 import { AwsClient } from "aws4fetch";
 
+export type StorageEnv = Pick<
+  Env,
+  | "S3_ENDPOINT"
+  | "S3_REGION"
+  | "S3_BUCKET"
+  | "S3_ACCESS_KEY_ID"
+  | "S3_SECRET_ACCESS_KEY"
+>;
+
 const PART_SIZE = 5 * 1024 * 1024;
 // Part buffers: the one filling plus those in flight. Four keeps upload
 // connections well under the Workers limit of six simultaneous connections.
@@ -28,7 +37,7 @@ function escapeXml(value: string): string {
 export class S3Client {
   private readonly aws: AwsClient;
 
-  constructor(private readonly env: Env) {
+  constructor(private readonly env: StorageEnv) {
     this.aws = new AwsClient({
       accessKeyId: env.S3_ACCESS_KEY_ID,
       secretAccessKey: env.S3_SECRET_ACCESS_KEY,

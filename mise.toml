@@ -102,3 +102,8 @@ run = [
 description = "Run compaction, stored clone, concurrency and corpus measurements"
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Stage4:"]
+
+[tasks.deploy]
+description = "Deploy the private compaction Worker, then the public Git Worker"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node worker/scripts/deploy.mjs"]

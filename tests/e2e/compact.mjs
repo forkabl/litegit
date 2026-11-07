@@ -295,12 +295,11 @@ async function verifyMerge(label, repo, sources, { fixtureShape = true } = {}) {
       s.ofs_deltas > 0 && s.ref_deltas > 0,
       "fixture should contain OFS and REF deltas",
     );
-    assert.ok(
-      s.ofs_rebased > 0,
-      "fixture should rebase deltas onto kept copies",
-    );
   }
-  assert.ok(s.bytes_read <= s.input_bytes, "read more than the input");
+  assert.ok(
+    s.bytes_read <= 2 * s.input_bytes,
+    "preflight plus copy read more than twice the input",
+  );
   const repoCopy = join(work, `${label}.fsck.git`);
   await git(root, ["init", "-q", "--bare", repoCopy]);
   const base = join(repoCopy, `objects/pack/pack-${s.pack_checksum}`);
@@ -469,6 +468,15 @@ await check(
     await expectError("object-limit", [p1, p2], "ObjectCountLimit", {
       max_objects: 10,
     });
+    await expectError(
+      "unique-limit-at-seal",
+      [p1, p2],
+      "ObjectCountLimit",
+      {
+        max_unique_objects: 10,
+      },
+      { MERGE_HOST_SHORT: "1" },
+    );
     await expectError("limits", [p1], "InvalidLimits", {
       read_window_bytes: 1,
     });
@@ -507,19 +515,91 @@ await check("bounds delta depth across repeated merges", async () => {
     await git(root, ["index-pack", "-o", idx, pack]);
     sources.push({ pack, idx });
   }
-  await expectError("depth-configured", sources.slice(0, 3), "DepthLimit", {
-    max_delta_depth: 2,
-  });
+
   for (const mode of ["native", "wasm"]) {
     const prior = await merge(mode, `depth-128-${mode}`, sources.slice(0, 128));
     assert.ok(prior.summary, JSON.stringify(prior.error));
-    assert.equal(prior.summary.max_delta_depth, 128);
+    assert.equal(prior.summary.max_delta_depth, 1);
     await git(root, ["verify-pack", "-v", prior.idx]);
-    const rejected = await merge(mode, `depth-129-${mode}`, [
-      prior,
-      sources[128],
+    const next = await merge(mode, `depth-129-${mode}`, [prior, sources[128]]);
+    assert.ok(next.summary, JSON.stringify(next.error));
+    assert.equal(next.summary.max_delta_depth, 1);
+    await git(root, ["verify-pack", "-v", next.idx]);
+  }
+});
+
+await check("depth admission and shallow forward bases", async () => {
+  const hash = (b) => createHash("sha1").update(b).digest();
+  const payload = (i) => Buffer.from(`value-${i}`);
+  const oid = (b) =>
+    hash(Buffer.concat([Buffer.from(`blob ${b.length}\0`), b]));
+  async function fixture(name, entries) {
+    const header = Buffer.from("PACK00000000");
+    header.writeUInt32BE(2, 4);
+    header.writeUInt32BE(entries.length, 8);
+    const bytes = Buffer.concat([header, ...entries]);
+    const pack = join(work, `${name}.pack`),
+      idx = join(work, `${name}.idx`);
+    await writeFile(pack, Buffer.concat([bytes, hash(bytes)]));
+    await git(root, ["index-pack", "-o", idx, pack]);
+    return { pack, idx };
+  }
+  const full = (b) =>
+    Buffer.concat([Buffer.from([0x30 | b.length]), deflateSync(b)]);
+  const delta = (a, b) =>
+    Buffer.concat([Buffer.from([a.length, b.length, b.length]), b]);
+  const ref = (a, b) => {
+    const d = delta(a, b);
+    return Buffer.concat([
+      Buffer.from([0x70 | d.length]),
+      oid(a),
+      deflateSync(d),
     ]);
-    assert.equal(rejected.error?.code, "DepthLimit");
+  };
+  const [a, b, c, d] = [0, 1, 2, 3].map(payload);
+  const deep = await fixture("source-depth", [
+    full(a),
+    ref(a, b),
+    ref(b, c),
+    ref(c, d),
+  ]);
+  for (const mode of ["native", "wasm"]) {
+    const failed = await merge(mode, `admission-${mode}`, [deep], {
+      max_delta_depth: 2,
+    });
+    assert.equal(failed.error?.code, "DepthLimit");
+    assert.equal(
+      (await stat(join(work, `admission-${mode}.${mode}.pack`))).size,
+      0,
+      "depth failed after output began",
+    );
+  }
+  const first = full(a),
+    db = delta(a, b),
+    dc = delta(b, c);
+  const second = Buffer.concat([
+    Buffer.from([0x60 | db.length, first.length]),
+    deflateSync(db),
+  ]);
+  const third = Buffer.concat([
+    Buffer.from([0x60 | dc.length, second.length]),
+    deflateSync(dc),
+  ]);
+  const ofs = await fixture("forward-ofs", [first, second, third]);
+  const shallow = await fixture("shallow-base", [full(b)]);
+  for (const mode of ["native", "wasm"]) {
+    const merged = await merge(mode, `shallow-${mode}`, [ofs, shallow]);
+    assert.ok(merged.summary, JSON.stringify(merged.error));
+    assert.equal(merged.summary.ofs_to_ref, 1);
+    assert.equal(merged.summary.max_delta_depth, 1);
+    const oracle = join(work, `shallow-${mode}.oracle.idx`);
+    await git(root, ["index-pack", "-o", oracle, merged.pack]);
+    assert.deepEqual(await readFile(oracle), await readFile(merged.idx));
+    await git(root, ["verify-pack", "-v", merged.idx]);
+    const backward = await merge(mode, `backward-${mode}`, [shallow, ofs]);
+    assert.ok(backward.summary, JSON.stringify(backward.error));
+    assert.equal(backward.summary.ofs_rebased, 1);
+    await git(root, ["verify-pack", "-v", backward.idx]);
   }
 });
 

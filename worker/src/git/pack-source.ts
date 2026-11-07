@@ -1,6 +1,7 @@
 import { initSync, PackGenerator } from "../../../core/pkg/litegit_core.js";
 import coreModule from "../../../core/pkg/litegit_core_bg.wasm";
-import { S3Client } from "../s3";
+import { devHooksEnabled } from "../dev";
+import { S3Client, type StorageEnv } from "../s3";
 import type { PackSource } from "./pack";
 import { PackReadHost, type Range, type Repo } from "./pack-read-host";
 import { PackGenerationError } from "./types";
@@ -21,18 +22,36 @@ export class S3PackSource implements PackSource {
   async fullClone(
     wants: readonly string[],
   ): Promise<ReadableStream<Uint8Array> | null> {
-    const candidate = await this.repo.clonePack([...wants]);
-    if (!candidate) return null;
-    const response = await new S3Client(this.env).request("GET", candidate.key);
-    if (
-      !response.ok ||
-      !response.body ||
-      Number(response.headers.get("content-length")) !== candidate.size
-    ) {
-      await response.body?.cancel();
-      throw new PackGenerationError("Stored clone pack unavailable");
+    try {
+      if (
+        devHooksEnabled(this.env) &&
+        (await this.repo.takeFault("compact_clone_lookup"))
+      )
+        throw new Error("Injected clone lookup failure");
+      const candidate = await this.repo.clonePack([...wants]);
+      if (!candidate) return null;
+      const fault =
+        devHooksEnabled(this.env) &&
+        (await this.repo.takeFault("compact_clone_get"));
+      const response = await new S3Client(this.env).request(
+        "GET",
+        candidate.key + (fault ? ".missing" : ""),
+      );
+      if (
+        response.status !== 200 ||
+        !response.body ||
+        Number(response.headers.get("content-length")) !== candidate.size
+      ) {
+        await response.body?.cancel();
+        throw new Error("Stored clone pack unavailable");
+      }
+      return response.body;
+    } catch {
+      console.error(
+        JSON.stringify({ event: "clone-pack-fallback", repoId: this.repoId }),
+      );
+      return null;
     }
-    return response.body;
   }
   async generate(
     wants: readonly string[],
@@ -125,19 +144,25 @@ export class S3PackSource implements PackSource {
  * Only used before marking a stored pack eligible for the clone fast path. */
 export async function reachableObjectCount(
   repoId: string,
-  env: Env,
+  env: StorageEnv,
   repo: Repo,
   tips: readonly string[],
   requestBudget: number,
 ): Promise<{ objects: number; s3Requests: number; s3ReadBytes: number }> {
   const count = await repo.packReadObjectCount();
-  const host = new PackReadHost(repoId, env, repo, { requestBudget });
+  const host = new PackReadHost(repoId, env, repo, {
+    requestBudget,
+    concurrency: 2,
+    cacheBytes: 4 * 1024 * 1024,
+  });
   const generator = new PackGenerator(
     JSON.stringify(tips),
     "[]",
     JSON.stringify({
       max_objects: Math.min(100000, Math.max(count, tips.length, 1)),
       max_compressed_bytes: 2 ** 31 - 1,
+      max_memory_bytes: 32 * 1024 * 1024,
+      max_metadata_bytes: 16 * 1024 * 1024,
     }),
     true,
   );

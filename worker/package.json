@@ -4,14 +4,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev --local --ip 127.0.0.1",
-    "types": "wrangler types",
+    "dev": "node scripts/cli.mjs dev --local --ip 127.0.0.1",
+    "types": "node scripts/cli.mjs types",
     "typecheck": "npm run types && tsc --noEmit",
     "check": "biome check .. && npm run typecheck",
     "format": "biome format --write .."
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.6",
+    "jsonc-parser": "3.3.1",
     "typescript": "7.0.2",
     "wrangler": "4.158.0"
   },
