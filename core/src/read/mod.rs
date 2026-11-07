@@ -11,10 +11,10 @@ use protocol::{Answer, Io};
 pub use protocol::{Event, Generator, Kind, Location, Range, Request};
 use serde::Serialize;
 type Oid = [u8; 20];
-const WINDOW: usize = 64 * 1024;
-const WINDOWS: usize = 64;
-const RANGE_BATCH: usize = 4;
-const LOOKUP_BATCH: usize = 128;
+const CHUNK: usize = 64 * 1024;
+const WINDOW: usize = 1024 * 1024;
+const WINDOWS: usize = 16;
+const LOOKUP_BATCH: usize = 256;
 const CACHE_SLOTS: usize = 1024;
 const MAX_PACKS: usize = 1024;
 const FIXED: usize = 2 * 1024 * 1024;
@@ -69,6 +69,10 @@ pub struct Summary {
     pub copied_full: usize,
     pub copied_delta: usize,
     pub recompressed: usize,
+    pub recompressed_blobs: usize,
+    pub walk_objects_materialized: usize,
+    pub walk_blobs_skipped: usize,
+    pub blob_inflations: usize,
     pub lookup_requests: u64,
     pub lookup_oids: u64,
     pub range_requests: u64,
@@ -98,6 +102,7 @@ struct Engine {
     scratch: Vec<u8>,
     steps: u64,
     summary: Summary,
+    walking: bool,
 }
 fn oid(text: &str) -> Result<Oid> {
     let value = gix_hash::ObjectId::from_hex(text.as_bytes())
@@ -112,11 +117,6 @@ fn oid(text: &str) -> Result<Oid> {
 }
 fn hex(oid: Oid) -> String {
     gix_hash::ObjectId::from(oid).to_string()
-}
-fn encoded_hash(bytes: &[u8]) -> Result<Oid> {
-    let mut hash = gix_hash::hasher(gix_hash::Kind::Sha1);
-    hash.update(bytes);
-    digest(hash)
 }
 fn hash(kind: Kind, bytes: &[u8]) -> Result<Oid> {
     let mut hash = gix_hash::hasher(gix_hash::Kind::Sha1);
@@ -219,6 +219,7 @@ impl Engine {
             scratch,
             steps: 0,
             summary: Summary::default(),
+            walking: true,
         };
         for root in haves {
             let id = engine.intern(oid(root)?)?;
@@ -276,10 +277,15 @@ impl Engine {
         Ok(index)
     }
     fn allocate(&mut self, size: usize) -> Result<Vec<u8>> {
-        while self.memory.live.saturating_add(size) > self.limits.max_memory_bytes
-            && !self.cache.is_empty()
-        {
-            self.evict();
+        while self.memory.live.saturating_add(size) > self.limits.max_memory_bytes {
+            if !self.cache.is_empty() {
+                self.evict();
+            } else if !self.windows.is_empty() {
+                let window = self.windows.remove(0);
+                self.memory.drop_vec(window.bytes);
+            } else {
+                break;
+            }
         }
         Ok(self.memory.bytes(size)?)
     }
@@ -400,9 +406,19 @@ impl Engine {
         }
         while self.cursor < self.queue.len() {
             self.step()?;
+            let first = self.queue[self.cursor] as usize;
+            if self.nodes[first].loc.is_none() && !self.nodes[first].missing {
+                self.lookup(first).await?;
+                let end = (self.cursor + LOOKUP_BATCH).min(self.queue.len());
+                self.queue[self.cursor..end].sort_unstable_by_key(|id| {
+                    self.nodes[*id as usize]
+                        .loc
+                        .map(|loc| (loc.pack, loc.offset))
+                        .unwrap_or((usize::MAX, u64::MAX))
+                });
+            }
             let id = self.queue[self.cursor] as usize;
             self.cursor += 1;
-            self.lookup(id).await?;
             let node = &self.nodes[id];
             if node.missing {
                 if node.flags & REQUIRED != 0 {
@@ -414,6 +430,16 @@ impl Engine {
             let loc = node
                 .loc
                 .ok_or_else(|| Error::new(C::HostLookup, "missing location"))?;
+            if loc.kind == Some(Kind::Blob) {
+                self.summary.walk_blobs_skipped += 1;
+                if phase == WANT {
+                    self.output.push(id as u32);
+                } else {
+                    self.summary.excluded += 1;
+                }
+                continue;
+            }
+            self.summary.walk_objects_materialized += 1;
             let object = self.materialize(loc, Some(node.oid)).await?;
             self.nodes[id].meta = Some(object.meta);
             // gitoxide may allocate a continued commit header; budget its growth.
@@ -495,6 +521,7 @@ impl Engine {
     async fn run(mut self) -> Result<Summary> {
         self.walk(HAVE).await?;
         self.walk(WANT).await?;
+        self.walking = false;
         self.output.sort_unstable_by(|a, b| {
             let left = self.nodes[*a as usize].loc;
             let right = self.nodes[*b as usize].loc;
