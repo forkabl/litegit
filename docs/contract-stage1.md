@@ -4,7 +4,7 @@ Repo IDs: [a-z0-9-]{1,64}. One Repository Durable Object per repo ID.
 
 ## Admin API (JSON, `Authorization: Bearer <ADMIN_TOKEN>`)
 - POST /api/v1/repos  body {"id": "<repo-id>"}
-  -> 201 {"id", "remote_url": "<origin>/<repo-id>.git"}; 409 {"error":"Repository exists"} if it exists; 400 on invalid ID.
+  -> 201 {"id", "remote_url": "<origin>/<repo-id>.git"}; 409 {"error":"repository_exists", "message":"Repository already exists"} if it exists; 400 on invalid ID.
 - GET /api/v1/repos/<id> -> 200 {"id", "remote_url"} or 404.
 
 ## Git smart HTTP (protocol v0/v1 framing; Git may request v2 for fetch, server may answer v0)

@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import {
   MAX_NEGOTIATION_IDS,
   MAX_REF_UPDATES,
+  type ObjectLocation,
   type ObjectRow,
   OID,
   type PackMeta,
@@ -161,6 +162,52 @@ export class Repository extends DurableObject<Env> {
       if (row) found.push(row);
     }
     return found;
+  }
+
+  /** Bounds generator metadata to this repository, without loading its object table. */
+  async packReadObjectCount(): Promise<number> {
+    return this.ctx.storage.sql
+      .exec<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM objects JOIN packs ON objects.pack_id = packs.id WHERE packs.state = 'live'",
+      )
+      .one().count;
+  }
+
+  /** One reply per requested OID, including nulls and duplicate positions. */
+  async lookupObjectLocations(
+    oids: string[],
+  ): Promise<(ObjectLocation | null)[]> {
+    if (oids.length > 128 || oids.some((oid) => !OID.test(oid)))
+      throw new Error("Invalid object lookup batch");
+    const found = new Map<string, ObjectLocation>();
+    const unique = [...new Set(oids)];
+    // SQLite permits 100 bound parameters; leave room below that ceiling.
+    for (let i = 0; i < unique.length; i += 90) {
+      const batch = unique.slice(i, i + 90);
+      const rows = this.ctx.storage.sql.exec<{
+        oid: string;
+        pack_id: string;
+        offset: number;
+        end_offset: number;
+        type: StoredObject["type"];
+        pack_size: number;
+      }>(
+        `SELECT objects.oid, objects.pack_id, objects.offset, objects.end_offset, objects.type, packs.size AS pack_size
+          FROM objects JOIN packs ON objects.pack_id = packs.id
+          WHERE packs.state = 'live' AND objects.oid IN (${batch.map(() => "?").join(",")})`,
+        ...batch,
+      );
+      for (const row of rows)
+        found.set(row.oid, {
+          oid: row.oid,
+          packId: row.pack_id,
+          offset: row.offset,
+          endOffset: row.end_offset,
+          type: row.type,
+          packSize: row.pack_size,
+        });
+    }
+    return oids.map((oid) => found.get(oid) ?? null);
   }
 
   private object(oid: string): StoredObject | undefined {

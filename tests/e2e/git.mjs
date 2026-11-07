@@ -623,6 +623,67 @@ export async function gitChecks({
     await assertSameWorkTree(source, cloneA);
   });
 
+  await check("Git: sideband framing and no-progress", async () => {
+    const want = expected["refs/heads/main"];
+    assert.ok(want);
+    for (const quiet of [false, true]) {
+      const response = await request(
+        new URL("git-upload-pack", `${url}/`).pathname,
+        {
+          method: "POST",
+          headers: {
+            Authorization: basic,
+            "Content-Type": "application/x-git-upload-pack-request",
+          },
+          body: Buffer.concat([
+            pktLine(
+              `want ${want} side-band-64k ofs-delta${quiet ? " no-progress" : ""}\n`,
+            ),
+            Buffer.from("0000"),
+            pktLine("done\n"),
+          ]),
+        },
+        null,
+      );
+      assert.equal(response.status, 200);
+      const bytes = Buffer.from(await response.arrayBuffer());
+      const chunks = [];
+      const progress = [];
+      let at = 0;
+      while (at < bytes.length) {
+        const size = Number.parseInt(bytes.subarray(at, at + 4).toString(), 16);
+        assert.ok(
+          Number.isInteger(size) &&
+            (size === 0 || (size >= 5 && size <= 65520)),
+          "valid sideband pkt-line length",
+        );
+        if (size === 0) {
+          at += 4;
+          continue;
+        }
+        assert.ok(at + size <= bytes.length, "complete sideband pkt-line");
+        const payload = bytes.subarray(at + 4, at + size);
+        at += size;
+        if (payload.toString() === "NAK\n") continue;
+        if (payload[0] === 1) chunks.push(payload.subarray(1));
+        else if (payload[0] === 2) progress.push(payload.subarray(1));
+        else
+          assert.fail(
+            `unexpected sideband ${payload[0]}: ${clean(payload.subarray(1).toString())}`,
+          );
+      }
+      assert.equal(at, bytes.length);
+      if (quiet)
+        assert.equal(progress.length, 0, "no-progress suppresses band 2");
+      else
+        assert.match(Buffer.concat(progress).toString(), /Enumerating objects/);
+      const pack = join(work, `sideband-${quiet}.pack`);
+      await writeFile(pack, Buffer.concat(chunks));
+      await git(["index-pack", "--strict", pack]);
+      await git(["verify-pack", "-v", pack.replace(/\.pack$/, ".idx")]);
+    }
+  });
+
   await check("Git: stale push rejected, ref unchanged", async () => {
     const cloneB = join(work, "clone-b");
     await git(["clone", "-q", url, cloneB]);

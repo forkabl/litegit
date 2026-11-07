@@ -1,5 +1,5 @@
 import { ingestPack, MAX_PACK_BYTES } from "../pack-ingest";
-import { type ObjectRow, PackNotImplementedError, REPO_ID } from "./types";
+import { type ObjectRow, REPO_ID } from "./types";
 
 export interface IngestedPack {
   packId: string | null;
@@ -107,14 +107,5 @@ async function drain(reader: ReadableStreamDefaultReader<Uint8Array>) {
     /* The client may have gone away. */
   } finally {
     await reader.cancel().catch(() => {});
-  }
-}
-
-export class UnimplementedPackSource implements PackSource {
-  async generate(
-    _wants: readonly string[],
-    _haves: readonly string[],
-  ): Promise<ReadableStream<Uint8Array>> {
-    throw new PackNotImplementedError("pack generation not implemented");
   }
 }

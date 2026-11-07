@@ -44,10 +44,11 @@ unregistered and invisible, pending the planned garbage collector.
 
 `ObjectRow` has `oid`, `offset` and `endOffset` (entry start and end, as byte
 offsets from the pack start), `type` (`commit`, `tree`, `blob`, or `tag`), and an
-optional `tagTarget`. The core exports only the idx and summary counts, so after
-indexing, `ingestPack` reads OIDs and offsets from the idx it produced. Each
-entry ends where the next begins, or at the pack size minus the 20-byte trailer.
-Types come from entry headers in the stored pack; a delta has its base's type.
+optional `tagTarget`. The core exports the idx, summary counts, and a compact pack-order logical type
+vector (bit 7 marks a stored delta). `ingestPack` reads OIDs and offsets from the
+idx it produced; each entry ends where the next begins, or at pack size minus
+the 20-byte trailer. Types come directly from the validated Rust delta graph,
+which avoids a second header scan.
 For a non-deltified annotated tag, the tag's `object` line gives `tagTarget`.
 
 `commitPush` fully peels annotated tags through new rows and stored objects and
@@ -58,8 +59,20 @@ target is present in the new pack or its object table, and that branch targets
 are commits.
 
 `PackSource` receives unique wants and known common commit OIDs. It must stream a
-self-contained pack. Pack generation is not implemented yet. Opening an
-unavailable source returns a Git `ERR` before any pack data is sent.
+self-contained pack. `S3PackSource` in `worker/src/git/pack-source.ts` drives the
+Rust `PackGenerator`: lookup events use repository-scoped batched SQL RPCs;
+range events use an 8 MiB cache of coalesced S3 reads, at most 2 MiB per GET and
+six concurrent GETs. Replies preserve the core's requested order and exact byte
+length. Each stream owns its generator/cache and frees them on completion,
+failure or cancellation. Backpressure advances the core only as chunks are read.
+The repository's live object count bounds generator metadata allocation.
+
+Upload-pack wraps raw output in side-band-64k only when negotiated, emits band-2
+progress unless `no-progress` is selected, and reports late stream failures on
+band 3. Without sideband, a late failure errors the stream so Git cannot accept
+a partial pack. HTTP errors use the shared JSON error shape; Git protocol errors
+use pkt-line `ERR` framing. The single ingest path and token/restore/rebuild
+behavior are preserved.
 
 ## Protocol behavior
 

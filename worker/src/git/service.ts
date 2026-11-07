@@ -6,8 +6,8 @@ import {
   type PackSource,
   packKeys,
   S3PackIngest,
-  UnimplementedPackSource,
 } from "./pack";
+import { S3PackSource } from "./pack-source";
 import {
   concat,
   FLUSH,
@@ -20,8 +20,8 @@ import {
   GitProtocolError,
   MAX_NEGOTIATION_IDS,
   MAX_REF_UPDATES,
+  PackGenerationError,
   type PackMeta,
-  PackNotImplementedError,
   REPO_ID,
   type RefResult,
   type RefUpdate,
@@ -46,14 +46,24 @@ function errorResponse(
   status: number,
   extra: Record<string, string> = {},
 ): Response {
-  return new Response(`${message}\n`, {
-    status,
-    headers: {
-      ...NO_CACHE,
-      "Content-Type": "text/plain; charset=utf-8",
-      ...extra,
-    },
-  });
+  const error =
+    status === 401
+      ? "unauthorized"
+      : status === 403
+        ? "forbidden"
+        : status === 404
+          ? "not_found"
+          : status === 405
+            ? "method_not_allowed"
+            : status === 415
+              ? "unsupported_media_type"
+              : status === 400
+                ? "invalid_request"
+                : "repository_unavailable";
+  return Response.json(
+    { error, message },
+    { status, headers: { ...NO_CACHE, ...extra } },
+  );
 }
 function gitResponse(service: Service, body: BodyInit | null): Response {
   return new Response(body, {
@@ -221,9 +231,7 @@ export async function receivePack(
     } catch (error) {
       // The unpack status is one pkt-line; typed errors carry safe messages.
       unpack =
-        error instanceof PackNotImplementedError ||
-        error instanceof GitProtocolError ||
-        error instanceof PackIngestError
+        error instanceof GitProtocolError || error instanceof PackIngestError
           ? error.message.replace(/\s+/g, " ").slice(0, 200)
           : "pack ingestion failed";
       results = updates.map(({ name }) => ({
@@ -356,6 +364,13 @@ export async function uploadPack(
         pull: async (controller) => {
           if (!started) {
             controller.enqueue(concat(response));
+            if (sideband && !caps.has("no-progress")) {
+              for (const frame of sideBand(
+                2,
+                new TextEncoder().encode("Enumerating objects...\n"),
+              ))
+                controller.enqueue(frame);
+            }
             started = true;
             return;
           }
@@ -402,8 +417,7 @@ export async function uploadPack(
   } catch (error) {
     return protocolError(
       "git-upload-pack",
-      error instanceof GitProtocolError ||
-        error instanceof PackNotImplementedError
+      error instanceof GitProtocolError || error instanceof PackGenerationError
         ? error.message
         : "upload-pack failed",
     );
@@ -488,7 +502,7 @@ export async function gitRoute(
             ? () => repo.takeFault("drop_response_after_commit")
             : undefined,
         )
-      : await uploadPack(body, repo, refs, new UnimplementedPackSource());
+      : await uploadPack(body, repo, refs, new S3PackSource(repoId, env, repo));
   } catch {
     return errorResponse("Repository request failed", 502);
   }

@@ -1,9 +1,8 @@
 # Stage 3: tokens, restore, rebuild, and failure tests
 
-Routes follow [the contract](contract-stage3.md). This branch has no
-`api/openapi.yaml`; add these endpoints when the Stage 2 spec merges:
-`POST`/`GET /api/v1/repos/{id}/tokens`, `DELETE /api/v1/repos/{id}/tokens/{token_id}`,
-`POST /api/v1/repos/{id}/admin/restore`, and `POST /api/v1/repos/{id}/admin/rebuild-objects`.
+Routes follow [the contract](contract-stage3.md). The merged Stage 2 OpenAPI
+spec and SDK include tokens, restore and rebuild. The Stage 2 commit/file/ref
+server implementation is still separate; this integration covers Git clone/fetch.
 
 ## Repository tokens
 

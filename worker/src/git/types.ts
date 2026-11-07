@@ -65,4 +65,12 @@ export function validRefName(name: string): boolean {
 }
 
 export class GitProtocolError extends Error {}
-export class PackNotImplementedError extends Error {}
+export class PackGenerationError extends Error {}
+
+export interface ObjectLocation
+  extends Pick<
+    StoredObject,
+    "oid" | "packId" | "offset" | "endOffset" | "type"
+  > {
+  packSize: number;
+}
