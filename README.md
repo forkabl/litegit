@@ -149,6 +149,37 @@ bucket. Remote probes verified that R2 Object Read & Write account tokens allow
 ListMultipartUploads and ListParts. The suite's listing and cleanup checks use
 direct S3 access; the local disconnect check also exercises ListParts.
 
+### POC demo journey
+
+```sh
+mise run e2e:journey -- --target local
+# With the remote environment variables above:
+mise run e2e:journey -- --target remote
+```
+
+Runs [demo steps 1 to 9](docs/poc.md#demo-journey) in order: create a repository
+and write token, push, clone and fsck, fetch a second push, read and commit through
+the API and SDK, fetch those commits, race Git against the API, interrupt a real
+Git push, then compact and clone. Each step prints its outcome and duration as it
+finishes, followed by a summary table. The recording is the demo. A redacted JSON
+transcript is saved under ignored `worker/.wrangler/journeys/<run-id>.json`,
+including on failure.
+
+Missing Stage 2 or Stage 4 endpoints (HTTP 404 or 501) produce explicit SKIPs;
+step 6 also skips if step 5 could not create a commit. Other failures stop the
+journey and exit nonzero. The interrupted push is held after 6 MiB by a local
+proxy, then its Git process is killed. Local runs first confirm an active S3
+multipart upload; remote runs exercise the edge's request buffering. Both require
+unchanged refs, no pending multipart upload, and a clean clone without the killed
+commit.
+
+The compacted clone checks `X-Litegit-Pack-Source: clone` when supplied. Missing
+path evidence remains optional until Stage 4's documentation is merged; an
+explicit generator fallback fails. Local resources are removed after the run.
+The write token expires after one hour and is revoked on completion. Remote runs
+retain the unique repository and its packs, since there is no repository-delete
+API. The transcript contains token IDs, never token values.
+
 ## Agent API and SDK
 
 [`api/openapi.yaml`](api/openapi.yaml) is the OpenAPI 3.1 contract for the

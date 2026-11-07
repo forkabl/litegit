@@ -10,6 +10,16 @@ const USERNAME = "litegit-e2e";
 const GIT_TIMEOUT_MS = 10 * 60_000;
 const MiB = 1024 * 1024;
 
+export async function responseJson(response, status, label, clean = String) {
+  const text = await response.text();
+  assert.equal(
+    response.status,
+    status,
+    `${label}: HTTP ${response.status} ${clean(text).slice(0, 400)}`,
+  );
+  return text ? JSON.parse(text) : undefined;
+}
+
 // Stage 3 checks (docs/contract-stage3.md and the failure tests in
 // docs/poc.md): repository tokens, rebuild, restore, and failure handling.
 // Checks share one repository and run in order; the first failure stops the
@@ -176,15 +186,8 @@ export function stage3({
     );
   }
 
-  async function expectStatus(response, status, label) {
-    const text = await response.text();
-    assert.equal(
-      response.status,
-      status,
-      `${label}: HTTP ${response.status} ${clean(text).slice(0, 400)}`,
-    );
-    return text ? JSON.parse(text) : undefined;
-  }
+  const expectStatus = (response, status, label) =>
+    responseJson(response, status, label, clean);
 
   async function createToken(id, body) {
     const created = await expectStatus(

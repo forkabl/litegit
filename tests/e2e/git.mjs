@@ -23,20 +23,18 @@ const RACE_CONTENDERS = 4;
 
 const sha256 = (input) => createHash("sha256").update(input).digest("hex");
 
-// Runs the Stage 1 Git checks (docs/contract-stage1.md) with the real git CLI.
-// `check`, `request`, and `redact` come from run.mjs. Checks share one
-// repository and build on each other, so the first failure stops the rest.
-export async function gitChecks({
+// Shared real-Git setup and assertions for the Git suite and POC journey.
+export async function createGitHarness({
   baseUrl,
   token,
   runId,
   scratch,
-  check,
   request,
   redact,
   signal,
+  workName = "git",
 }) {
-  const work = join(scratch, "git");
+  const work = join(scratch, workName);
   const home = join(work, "home");
   await mkdir(join(home, "hooks"), { recursive: true });
   const basic = `Basic ${Buffer.from(`${USERNAME}:${token}`).toString("base64")}`;
@@ -119,6 +117,7 @@ export async function gitChecks({
         cwd,
         env: options.env ?? env,
         stdio: ["pipe", "pipe", "pipe"],
+        detached: options.detached ?? false,
         signal: AbortSignal.any([signal, AbortSignal.timeout(GIT_TIMEOUT_MS)]),
       });
       const stdout = [];
@@ -131,10 +130,15 @@ export async function gitChecks({
       child.on("close", (code, exitSignal) => {
         const result = {
           code,
+          signal: exitSignal,
           stdout: Buffer.concat(stdout),
           stderr: clean(Buffer.concat(stderr).toString()),
         };
-        if (code === 0 || (allowFailure && code !== null)) resolveRun(result);
+        if (
+          code === 0 ||
+          (allowFailure && (code !== null || options.allowSignal))
+        )
+          resolveRun(result);
         else
           reject(
             new Error(
@@ -144,6 +148,7 @@ export async function gitChecks({
       });
       child.stdin.on("error", () => {});
       child.stdin.end(input);
+      options.onSpawn?.(child);
     });
   }
 
@@ -430,6 +435,86 @@ export async function gitChecks({
       ) ?? "";
     return { lines, status, ok: status === `ok ${update.ref}` };
   }
+
+  return {
+    work,
+    home,
+    basic,
+    clean,
+    baseEnv,
+    withPassword,
+    env,
+    git,
+    gitText,
+    expectGitFailure,
+    expectJson,
+    repoId,
+    remoteUrl,
+    createRepo,
+    createRepoOk,
+    refsIn,
+    clonedRefs,
+    lsRemote,
+    assertRemote,
+    reachableObjects,
+    verifyClone,
+    snapshot,
+    assertSameWorkTree,
+    writeFileIn,
+    commitAll,
+    commitFile,
+    packBetween,
+    pktLine,
+    parsePktLines,
+    receivePack,
+  };
+}
+
+// Stage 1 checks share repositories and stop on the first failure.
+export async function gitChecks({
+  baseUrl,
+  token,
+  runId,
+  scratch,
+  check,
+  request,
+  redact,
+  signal,
+}) {
+  const {
+    work,
+    basic,
+    clean,
+    baseEnv,
+    withPassword,
+    git,
+    gitText,
+    expectGitFailure,
+    expectJson,
+    repoId,
+    remoteUrl,
+    createRepo,
+    createRepoOk,
+    refsIn,
+    lsRemote,
+    assertRemote,
+    verifyClone,
+    assertSameWorkTree,
+    writeFileIn,
+    commitAll,
+    commitFile,
+    packBetween,
+    pktLine,
+    receivePack,
+  } = await createGitHarness({
+    baseUrl,
+    token,
+    runId,
+    scratch,
+    request,
+    redact,
+    signal,
+  });
 
   const gitPaths = [
     ["info/refs?service=git-upload-pack", "GET"],

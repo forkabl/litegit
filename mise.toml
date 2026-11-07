@@ -74,3 +74,8 @@ run = [
   "cargo build --manifest-path core/Cargo.toml --locked --release --bin read-pack",
   "node tests/e2e/read.mjs",
 ]
+
+[tasks."e2e:journey"]
+description = "Record POC journey steps 1 to 9 against a local or remote Worker"
+depends = ["build:core", "sdk:build"]
+run = ["npm ci --prefix worker", "node tests/e2e/journey.mjs"]
