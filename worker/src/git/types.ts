@@ -7,13 +7,17 @@ export const OID = /^[0-9a-f]{40}$/;
 export type ObjectType = "commit" | "tree" | "blob" | "tag";
 export interface ObjectRow {
   oid: string;
+  // Entry start and end, as byte offsets from the pack start.
   offset: number;
+  endOffset: number;
   type: ObjectType;
-  // Required for an annotated tag that becomes a ref target, fully peeled.
-  peeledOid?: string;
+  // Object named by an annotated tag, when known from the pack.
+  tagTarget?: string;
 }
 export interface StoredObject extends ObjectRow {
   packId: string;
+  // Final non-tag object of an annotated tag chain, computed by the repository.
+  peeledOid?: string;
 }
 export interface PackMeta {
   id: string;

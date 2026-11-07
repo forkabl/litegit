@@ -388,7 +388,13 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 try {
   await mkdir("worker/.wrangler", { recursive: true });
   scratch = await mkdtemp(resolve("worker/.wrangler/e2e-"));
-  const corpus = await preparePacks(command);
+  // Building the pack corpus is slow; skip it when --only excludes those checks.
+  const corpus =
+    !values.only ||
+    "Packs:".startsWith(values.only) ||
+    values.only.startsWith("Packs:")
+      ? await preparePacks(command)
+      : [];
   if (values.target === "local") {
     Object.assign(config, {
       ADMIN_TOKEN: randomBytes(32).toString("hex"),
@@ -447,14 +453,14 @@ try {
         assert.equal(response.status, 401, `${method} ${path}`);
         assert.match(response.headers.get("content-type"), /application\/json/);
         if (method !== "HEAD")
-          assert.deepEqual(await response.json(), { error: "Unauthorized" });
+          assert.equal((await response.json()).error, "unauthorized");
       }
     }
   });
   await check("Auth: admin token", async () => {
     const response = await request("/missing");
     assert.equal(response.status, 404);
-    assert.deepEqual(await response.json(), { error: "Not found" });
+    assert.equal((await response.json()).error, "not_found");
   });
   if (values.target === "local") {
     await check("Auth: weak configured token fails closed", async () => {
@@ -467,7 +473,7 @@ try {
           "too-short",
         );
         assert.equal(response.status, 401);
-        assert.deepEqual(await response.json(), { error: "Unauthorized" });
+        assert.equal((await response.json()).error, "unauthorized");
       } finally {
         await stopWorker();
         if (!interrupted) await startWorker();
@@ -607,7 +613,7 @@ try {
     assert.equal(deleted.status, 204);
     const response = await request(objectPath);
     assert.equal(response.status, 404);
-    assert.deepEqual(await response.json(), { error: "Not found" });
+    assert.equal((await response.json()).error, "not_found");
   });
   if (values.target === "local") {
     await check("Storage: disconnect aborts multipart", async () => {
@@ -846,19 +852,20 @@ try {
       }
     });
   }
-  await packChecks({
-    command,
-    request,
-    directS3,
-    check,
-    prefix,
-    scratch,
-    waitFor,
-    s3Xml,
-    xmlValues,
-    corpus,
-    target: values.target,
-  });
+  if (corpus.length)
+    await packChecks({
+      command,
+      request,
+      directS3,
+      check,
+      prefix,
+      scratch,
+      waitFor,
+      s3Xml,
+      xmlValues,
+      corpus,
+      target: values.target,
+    });
   await check("Wasm: 12 MiB SHA-1 vs shasum", async () => {
     const expectedSha1 = (await command("shasum", ["-a", "1", file])).split(
       " ",

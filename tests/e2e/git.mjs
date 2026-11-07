@@ -170,8 +170,12 @@ export async function gitChecks({
       status,
       `${label}: HTTP ${response.status} ${clean(text.slice(0, 500))}`,
     );
-    if (body !== undefined)
-      assert.deepEqual(JSON.parse(text), body, `${label}: body`);
+    // Compares the expected fields; error bodies may add a message.
+    if (body !== undefined) {
+      const parsed = JSON.parse(text);
+      for (const [name, value] of Object.entries(body))
+        assert.deepEqual(parsed[name], value, `${label}: ${name}`);
+    }
   }
 
   const repoId = (name) => {
@@ -492,7 +496,7 @@ export async function gitChecks({
     await expectJson(
       await createRepo(mainId),
       409,
-      { error: "Repository exists" },
+      { error: "repository_exists" },
       "Duplicate create",
     );
     await expectJson(

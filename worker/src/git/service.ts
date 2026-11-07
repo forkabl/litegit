@@ -1,5 +1,5 @@
 import { basicAuthorized } from "../auth";
-import { S3Client } from "../s3";
+import { PackIngestError } from "../pack-ingest";
 import {
   type PackIngest,
   type PackSource,
@@ -210,10 +210,12 @@ export async function receivePack(
             };
       results = await repo.commitPush(meta, ingested.objects, updates);
     } catch (error) {
+      // The unpack status is one pkt-line; typed errors carry safe messages.
       unpack =
         error instanceof PackNotImplementedError ||
-        error instanceof GitProtocolError
-          ? error.message
+        error instanceof GitProtocolError ||
+        error instanceof PackIngestError
+          ? error.message.replace(/\s+/g, " ").slice(0, 200)
           : "pack ingestion failed";
       results = updates.map(({ name }) => ({
         name,
@@ -453,7 +455,7 @@ export async function gitRoute(
           body,
           repo,
           repoId,
-          new S3PackIngest(repoId, new S3Client(env), ctx),
+          new S3PackIngest(repoId, env, ctx),
         )
       : await uploadPack(body, repo, refs, new UnimplementedPackSource());
   } catch {

@@ -23,7 +23,21 @@ const MIGRATIONS = [
      offset INTEGER NOT NULL, type TEXT NOT NULL, peeled_oid TEXT);
    CREATE INDEX objects_by_pack ON objects(pack_id);
    CREATE TABLE transactions (id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, result TEXT NOT NULL, created_at INTEGER NOT NULL);`,
+  // Entry end offsets and immediate tag targets. Existing rows take the next
+  // stored offset in their pack, or the pack size minus its 20-byte trailer.
+  `CREATE TABLE objects_v2 (oid TEXT PRIMARY KEY, pack_id TEXT NOT NULL REFERENCES packs(id),
+     offset INTEGER NOT NULL, end_offset INTEGER NOT NULL, type TEXT NOT NULL,
+     tag_target TEXT, peeled_oid TEXT, CHECK (end_offset > offset));
+   INSERT INTO objects_v2 (oid, pack_id, offset, end_offset, type, peeled_oid)
+     SELECT objects.oid, objects.pack_id, objects.offset,
+       COALESCE(LEAD(objects.offset) OVER (PARTITION BY objects.pack_id ORDER BY objects.offset), packs.size - 20),
+       objects.type, objects.peeled_oid
+     FROM objects JOIN packs ON packs.id = objects.pack_id;
+   DROP TABLE objects;
+   ALTER TABLE objects_v2 RENAME TO objects;
+   CREATE INDEX objects_by_pack ON objects(pack_id, offset);`,
 ];
+const MAX_TAG_DEPTH = 64;
 
 export class Repository extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -97,7 +111,9 @@ export class Repository extends DurableObject<Env> {
         oid: string;
         pack_id: string;
         offset: number;
+        end_offset: number;
         type: StoredObject["type"];
+        tag_target: string | null;
         peeled_oid: string | null;
       }>(
         "SELECT objects.* FROM objects JOIN packs ON objects.pack_id = packs.id WHERE oid = ? AND packs.state = 'live'",
@@ -109,7 +125,9 @@ export class Repository extends DurableObject<Env> {
           oid: row.oid,
           packId: row.pack_id,
           offset: row.offset,
+          endOffset: row.end_offset,
           type: row.type,
+          ...(row.tag_target ? { tagTarget: row.tag_target } : {}),
           ...(row.peeled_oid ? { peeledOid: row.peeled_oid } : {}),
         }
       : undefined;
@@ -166,16 +184,46 @@ export class Repository extends DurableObject<Env> {
               !OID.test(row.oid) ||
               row.oid === ZERO_OID ||
               !Number.isSafeInteger(row.offset) ||
+              !Number.isSafeInteger(row.endOffset) ||
               row.offset < 12 ||
-              row.offset >= packMeta.size - 20 ||
+              row.endOffset <= row.offset ||
+              row.endOffset > packMeta.size - 20 ||
               !["commit", "tree", "blob", "tag"].includes(row.type) ||
-              (row.peeledOid !== undefined &&
-                (!OID.test(row.peeledOid) ||
-                  row.peeledOid === ZERO_OID ||
+              (row.tagTarget !== undefined &&
+                (!OID.test(row.tagTarget) ||
+                  row.tagTarget === ZERO_OID ||
                   row.type !== "tag"))
             )
               return rejectAll("invalid object metadata");
           }
+        }
+        // Fully peel annotated tags through new rows and stored objects.
+        const peeled = new Map<string, string>();
+        const peel = (oid: string): string | undefined => {
+          let current = oid;
+          for (let depth = 0; depth < MAX_TAG_DEPTH; depth++) {
+            const known = peeled.get(current);
+            if (known) return known;
+            const fresh = newObjects.get(current);
+            if (fresh) {
+              if (fresh.type !== "tag") return current;
+              if (!fresh.tagTarget) return undefined;
+              current = fresh.tagTarget;
+              continue;
+            }
+            const stored = this.object(current);
+            if (!stored) return undefined;
+            if (stored.type !== "tag") return current;
+            if (stored.peeledOid) return stored.peeledOid;
+            if (!stored.tagTarget) return undefined;
+            current = stored.tagTarget;
+          }
+          return undefined;
+        };
+        for (const row of objectRows) {
+          if (row.type !== "tag") continue;
+          const target = peel(row.oid);
+          if (target) peeled.set(row.oid, target);
         }
         const errors = new Map<string, string>();
         const finalNames = new Set(
@@ -207,11 +255,11 @@ export class Repository extends DurableObject<Env> {
             )
               errors.set(update.name, "branch target is not a commit");
             else if (object.type === "tag") {
-              const peeled = object.peeledOid
-                ? (newObjects.get(object.peeledOid) ??
-                  this.object(object.peeledOid))
+              const target = peel(update.newOid);
+              const final = target
+                ? (newObjects.get(target) ?? this.object(target))
                 : undefined;
-              if (!peeled || peeled.type === "tag")
+              if (!final || final.type === "tag")
                 errors.set(update.name, "missing fully peeled tag target");
             }
           }
@@ -241,12 +289,14 @@ export class Repository extends DurableObject<Env> {
           );
           for (const row of objectRows)
             sql.exec(
-              "INSERT INTO objects (oid, pack_id, offset, type, peeled_oid) VALUES (?, ?, ?, ?, ?) ON CONFLICT(oid) DO UPDATE SET peeled_oid = COALESCE(objects.peeled_oid, excluded.peeled_oid)",
+              "INSERT INTO objects (oid, pack_id, offset, end_offset, type, tag_target, peeled_oid) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(oid) DO UPDATE SET tag_target = COALESCE(objects.tag_target, excluded.tag_target), peeled_oid = COALESCE(objects.peeled_oid, excluded.peeled_oid)",
               row.oid,
               packMeta.id,
               row.offset,
+              row.endOffset,
               row.type,
-              row.peeledOid ?? null,
+              row.tagTarget ?? null,
+              peeled.get(row.oid) ?? null,
             );
         }
         for (const update of refUpdates) {

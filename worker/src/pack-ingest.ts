@@ -1,13 +1,26 @@
 import { initSync, PackIndexer } from "../../core/pkg/litegit_core.js";
 import coreModule from "../../core/pkg/litegit_core_bg.wasm";
+import { jsonError, methodNotAllowed, snakeCase } from "./errors";
+import type { ObjectType } from "./git/types";
 import { S3Client } from "./s3";
 
 const wasm = initSync({ module: coreModule });
 const CHUNK_BYTES = 64 * 1024;
 const WINDOW_BYTES = 1024 * 1024;
 const CACHE_WINDOWS = 8;
+const MAX_TAG_COMPRESSED_BYTES = 1024 * 1024;
+const TRAILER_BYTES = 20;
 export const MAX_PACK_BYTES = 95 * 1024 * 1024;
 
+/** One object of an indexed pack. `endOffset` is where its entry ends. */
+export interface PackEntry {
+  oid: string;
+  offset: number;
+  endOffset: number;
+  type: ObjectType;
+  /** Object named by a non-deltified annotated tag. */
+  tagTarget?: string;
+}
 export interface PackIngestResult {
   packKey: string;
   idxKey: string;
@@ -17,6 +30,7 @@ export interface PackIngestResult {
   timings: {
     pass1Ms: number;
     pass2Ms: number;
+    classifyMs: number;
     indexWriteMs: number;
     totalMs: number;
   };
@@ -25,6 +39,7 @@ export interface PackIngestResult {
   s3Requests: number;
   rangeRequests: number;
   rangeBytes: number;
+  entries: PackEntry[];
 }
 interface Summary {
   objects: number;
@@ -33,13 +48,16 @@ interface Summary {
   peak_tracked_memory: number;
 }
 
+/** `code` is snake_case, including codes mapped from the Rust core. */
 export class PackIngestError extends Error {
+  readonly code: string;
   constructor(
-    public readonly code: string,
+    code: string,
     message: string,
     public readonly status: number,
   ) {
     super(message);
+    this.code = snakeCase(code);
   }
 }
 function coreError(error: unknown): PackIngestError | undefined {
@@ -139,11 +157,210 @@ async function readRange(
         "Storage range body is truncated",
         502,
       );
-    return bytes;
+    return bytes.subarray(0, length);
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+
+/** Aligned 1 MiB windows of the stored pack, with an eight-window LRU. */
+class PackWindows {
+  requests = 0;
+  bytes = 0;
+  private readonly cache = new Map<number, Uint8Array>();
+  constructor(
+    private readonly s3: IngestS3,
+    private readonly packKey: string,
+    private readonly packBytes: number,
+  ) {}
+
+  async window(base: number): Promise<Uint8Array> {
+    let window = this.cache.get(base);
+    if (window) {
+      this.cache.delete(base);
+    } else {
+      // Reuse an evicted allocation before reading: the cache owns at most
+      // eight buffers, without depending on GC to reclaim MiB-sized arrays.
+      let reusable: Uint8Array | undefined;
+      if (this.cache.size === CACHE_WINDOWS) {
+        const oldest = this.cache.keys().next().value;
+        if (oldest !== undefined) {
+          const evicted = this.cache.get(oldest);
+          reusable = evicted && new Uint8Array(evicted.buffer);
+          this.cache.delete(oldest);
+        }
+      }
+      const size = Math.min(WINDOW_BYTES, this.packBytes - base);
+      const response = await this.s3.request(
+        "GET",
+        this.packKey,
+        {},
+        { headers: { Range: `bytes=${base}-${base + size - 1}` } },
+      );
+      window = await readRange(response, base, size, this.packBytes, reusable);
+      this.requests++;
+      this.bytes += size;
+    }
+    this.cache.set(base, window);
+    return window;
+  }
+
+  /** Copies `length` bytes at `offset`, crossing window boundaries if needed. */
+  async read(offset: number, length: number): Promise<Uint8Array> {
+    const out = new Uint8Array(length);
+    let done = 0;
+    while (done < length) {
+      const position = offset + done;
+      const base = Math.floor(position / WINDOW_BYTES) * WINDOW_BYTES;
+      const window = await this.window(base);
+      const start = position - base;
+      if (start >= window.byteLength)
+        throw new PackIngestError("CoreRange", "Read past pack end", 500);
+      const part = window.subarray(start, start + length - done);
+      out.set(part, done);
+      done += part.byteLength;
+    }
+    return out;
+  }
+}
+
+const HEX = Array.from({ length: 256 }, (_, i) =>
+  i.toString(16).padStart(2, "0"),
+);
+function hex(bytes: Uint8Array): string {
+  let out = "";
+  for (const byte of bytes) out += HEX[byte];
+  return out;
+}
+
+// Error names and messages from storage, streams, and the core carry no secrets.
+function describeError(error: unknown): string {
+  return error instanceof Error
+    ? `${error.name}: ${error.message}`.slice(0, 500)
+    : String(error).slice(0, 500);
+}
+
+function indexError(message: string): PackIngestError {
+  return new PackIngestError("PackClassification", message, 500);
+}
+
+/** Object IDs and offsets from the core's own idx v2 output, in pack order. */
+function idxEntries(
+  idx: Uint8Array,
+  packBytes: number,
+): { oid: string; offset: number; endOffset: number }[] {
+  const view = new DataView(idx.buffer, idx.byteOffset, idx.byteLength);
+  if (
+    idx.byteLength < 1072 ||
+    view.getUint32(0) !== 0xff744f63 ||
+    view.getUint32(4) !== 2
+  )
+    throw indexError("Unexpected index format");
+  const count = view.getUint32(8 + 255 * 4);
+  const oids = 1032;
+  const offsets = oids + count * 24;
+  const large = offsets + count * 4;
+  if (idx.byteLength < large + 40) throw indexError("Truncated index");
+  const rows = Array.from({ length: count }, (_, i) => {
+    let offset = view.getUint32(offsets + i * 4);
+    if (offset & 0x80000000) {
+      const at = large + (offset & 0x7fffffff) * 8;
+      offset = view.getUint32(at) * 2 ** 32 + view.getUint32(at + 4);
+    }
+    return {
+      oid: hex(idx.subarray(oids + i * 20, oids + i * 20 + 20)),
+      offset,
+      endOffset: 0,
+    };
+  });
+  rows.sort((a, b) => a.offset - b.offset);
+  for (const [i, row] of rows.entries())
+    row.endOffset = rows[i + 1]?.offset ?? packBytes - TRAILER_BYTES;
+  return rows;
+}
+
+const BASE_TYPES: Record<number, ObjectType> = {
+  1: "commit",
+  2: "tree",
+  3: "blob",
+  4: "tag",
+};
+
+async function tagTarget(compressed: Uint8Array): Promise<string | undefined> {
+  const reader = new Blob([compressed])
+    .stream()
+    .pipeThrough(new DecompressionStream("deflate"))
+    .getReader();
+  let text = "";
+  try {
+    while (text.length < 48) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      text += new TextDecoder().decode(value, { stream: true });
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return /^object ([0-9a-f]{40})\n/.exec(text)?.[1];
+}
+
+/** Classifies every object of a pack the core has fully validated. A delta's
+ * type is its base's type; entry headers are read from the stored pack. */
+async function classify(
+  idx: Uint8Array,
+  packBytes: number,
+  windows: PackWindows,
+): Promise<PackEntry[]> {
+  const rows = idxEntries(idx, packBytes);
+  const byOffset = new Map(rows.map((row, i) => [row.offset, i]));
+  const byOid = new Map(rows.map((row, i) => [row.oid, i]));
+  const types: (ObjectType | undefined)[] = [];
+  const bases: (number | undefined)[] = [];
+  const targets: (string | undefined)[] = [];
+  for (const [i, row] of rows.entries()) {
+    const header = await windows.read(
+      row.offset,
+      Math.min(32, row.endOffset - row.offset),
+    );
+    let pos = 0;
+    let byte = header[pos++] ?? 0;
+    const code = (byte >> 4) & 7;
+    while (byte & 128) byte = header[pos++] ?? 0;
+    if (code === 6) {
+      byte = header[pos++] ?? 0;
+      let distance = byte & 127;
+      while (byte & 128) {
+        byte = header[pos++] ?? 0;
+        distance = (distance + 1) * 128 + (byte & 127);
+      }
+      bases[i] = byOffset.get(row.offset - distance);
+      if (bases[i] === undefined) throw indexError("Unknown OFS_DELTA base");
+    } else if (code === 7) {
+      bases[i] = byOid.get(hex(header.subarray(pos, pos + 20)));
+      if (bases[i] === undefined) throw indexError("Unknown REF_DELTA base");
+    } else {
+      types[i] = BASE_TYPES[code];
+      if (!types[i]) throw indexError("Unexpected object type");
+      const dataOffset = row.offset + pos;
+      if (code === 4 && row.endOffset - dataOffset <= MAX_TAG_COMPRESSED_BYTES)
+        targets[i] = await tagTarget(
+          await windows.read(dataOffset, row.endOffset - dataOffset),
+        );
+    }
+  }
+  return rows.map((row, i) => {
+    let at = i;
+    for (let depth = 0; types[at] === undefined; depth++) {
+      const base = bases[at];
+      if (base === undefined || depth > rows.length)
+        throw indexError("Unresolvable delta base");
+      at = base;
+    }
+    const type = types[at] as ObjectType;
+    const target = targets[i];
+    return { ...row, type, ...(target ? { tagTarget: target } : {}) };
+  });
 }
 
 /** Caller authenticates and registers the returned objects before moving refs.
@@ -212,9 +429,7 @@ export async function ingestPack(
   try {
     await s3.upload(packKey, indexed, ctx);
     const pass1End = performance.now();
-    let rangeRequests = 0;
-    let rangeBytes = 0;
-    const windows = new Map<number, Uint8Array>();
+    const windows = new PackWindows(s3, packKey, packBytes);
     for (;;) {
       const json = indexer.next_request();
       sample();
@@ -235,32 +450,7 @@ export async function ingestPack(
         );
       }
       const base = Math.floor(offset / WINDOW_BYTES) * WINDOW_BYTES;
-      let window = windows.get(base);
-      if (!window) {
-        // Reuse an evicted allocation before reading: the cache owns at most
-        // eight buffers, without depending on GC to reclaim MiB-sized arrays.
-        let reusable: Uint8Array | undefined;
-        if (windows.size === CACHE_WINDOWS) {
-          const oldest = windows.keys().next().value;
-          if (oldest !== undefined) {
-            reusable = windows.get(oldest);
-            windows.delete(oldest);
-          }
-        }
-        const size = Math.min(WINDOW_BYTES, packBytes - base);
-        const response = await s3.request(
-          "GET",
-          packKey,
-          {},
-          { headers: { Range: `bytes=${base}-${base + size - 1}` } },
-        );
-        window = await readRange(response, base, size, packBytes, reusable);
-        rangeRequests++;
-        rangeBytes += size;
-      } else {
-        windows.delete(base);
-      }
-      windows.set(base, window);
+      const window = await windows.window(base);
       if (offset + length > base + window.byteLength)
         throw new PackIngestError(
           "CoreRange",
@@ -276,6 +466,12 @@ export async function ingestPack(
     const idx = output.idx();
     sample();
     const pass2End = performance.now();
+    const rangeRequests = windows.requests;
+    const rangeBytes = windows.bytes;
+    const entries = await classify(idx, packBytes, windows);
+    if (entries.length !== summary.objects)
+      throw indexError("Index and summary object counts differ");
+    const classifyEnd = performance.now();
     const stored = await checked(
       await s3.request("PUT", idxKey, {}, { body: idx }),
     );
@@ -295,9 +491,11 @@ export async function ingestPack(
       timings: {
         pass1Ms: pass1End - started,
         pass2Ms: pass2End - pass1End,
-        indexWriteMs: ended - pass2End,
+        classifyMs: classifyEnd - pass2End,
+        indexWriteMs: ended - classifyEnd,
         totalMs: ended - started,
       },
+      entries,
     };
   } catch (error) {
     await reader?.cancel().catch(() => {});
@@ -317,9 +515,14 @@ export async function ingestPack(
       if (s3.uploadId) calls.push(remove(packKey, { uploadId: s3.uploadId }));
       calls.push(remove(packKey), remove(idxKey));
       const results = await Promise.allSettled(calls);
-      if (results.some((r) => r.status === "rejected"))
+      const failure = results.find((r) => r.status === "rejected");
+      if (failure)
         console.error(
-          JSON.stringify({ event: "pack-cleanup-failed", packKey }),
+          JSON.stringify({
+            event: "pack-cleanup-failed",
+            packKey,
+            reason: describeError(failure.reason),
+          }),
         );
     };
     ctx.waitUntil(cleanup());
@@ -327,7 +530,13 @@ export async function ingestPack(
     if (cause instanceof PackIngestError) throw cause;
     const typed = coreError(cause);
     if (typed) throw typed;
-    console.error(JSON.stringify({ event: "pack-ingest-failed", packKey }));
+    console.error(
+      JSON.stringify({
+        event: "pack-ingest-failed",
+        packKey,
+        reason: describeError(cause),
+      }),
+    );
     throw new PackIngestError("Storage", "Pack ingest failed", 502);
   } finally {
     output?.free();
@@ -349,26 +558,24 @@ export async function diagnosticPack(
     !/^[A-Za-z0-9._~-]+(\/[A-Za-z0-9._~-]+)*$/.test(keyPrefix) ||
     keyPrefix.split("/").some((p) => p === "." || p === "..")
   ) {
-    return Response.json({ error: "Invalid pack key prefix" }, { status: 400 });
+    return jsonError(400, "invalid_pack_key_prefix", "Invalid pack key prefix");
   }
-  if (request.method !== "POST")
-    return Response.json(
-      { error: "Method not allowed" },
-      { status: 405, headers: { Allow: "POST" } },
-    );
+  if (request.method !== "POST") return methodNotAllowed("POST");
   const length = request.headers.get("content-length");
   if (length !== null && Number(length) > MAX_PACK_BYTES)
-    return Response.json(
-      { error: "Pack too large", code: "CompressedLimit" },
-      { status: 413 },
-    );
+    return jsonError(413, "compressed_limit", "Pack too large");
   try {
-    return Response.json(await ingestPack(request.body, keyPrefix, env, ctx));
+    const { entries, ...result } = await ingestPack(
+      request.body,
+      keyPrefix,
+      env,
+      ctx,
+    );
+    const types = { commit: 0, tree: 0, blob: 0, tag: 0 };
+    for (const entry of entries) types[entry.type]++;
+    return Response.json({ ...result, types });
   } catch (error) {
     if (!(error instanceof PackIngestError)) throw error;
-    return Response.json(
-      { error: error.message, code: error.code },
-      { status: error.status },
-    );
+    return jsonError(error.status, error.code, error.message);
   }
 }

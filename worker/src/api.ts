@@ -1,3 +1,4 @@
+import { jsonError, methodNotAllowed } from "./errors";
 import { REPO_ID } from "./git/types";
 
 export async function repositoryApi(
@@ -8,11 +9,7 @@ export async function repositoryApi(
   const origin = new URL(request.url).origin;
   const describe = (id: string) => ({ id, remote_url: `${origin}/${id}.git` });
   if (pathname === "/api/v1/repos") {
-    if (request.method !== "POST")
-      return Response.json(
-        { error: "Method not allowed" },
-        { status: 405, headers: { Allow: "POST" } },
-      );
+    if (request.method !== "POST") return methodNotAllowed("POST");
     const reader = request.body?.getReader();
     const buffer = new Uint8Array(4096);
     let used = 0;
@@ -36,7 +33,7 @@ export async function repositoryApi(
         ),
       );
     } catch {
-      return Response.json({ error: "Invalid repository ID" }, { status: 400 });
+      return invalidId();
     } finally {
       reader?.releaseLock();
     }
@@ -47,21 +44,20 @@ export async function repositoryApi(
       typeof value.id !== "string" ||
       !REPO_ID.test(value.id)
     )
-      return Response.json({ error: "Invalid repository ID" }, { status: 400 });
+      return invalidId();
     const created = await env.REPOSITORIES.getByName(value.id).create();
     return created
       ? Response.json(describe(value.id), { status: 201 })
-      : Response.json({ error: "Repository exists" }, { status: 409 });
+      : jsonError(409, "repository_exists", "Repository already exists");
   }
   const id = pathname.slice("/api/v1/repos/".length);
-  if (!REPO_ID.test(id))
-    return Response.json({ error: "Invalid repository ID" }, { status: 400 });
-  if (request.method !== "GET")
-    return Response.json(
-      { error: "Method not allowed" },
-      { status: 405, headers: { Allow: "GET" } },
-    );
+  if (!REPO_ID.test(id)) return invalidId();
+  if (request.method !== "GET") return methodNotAllowed("GET");
   return (await env.REPOSITORIES.getByName(id).getRefs())
     ? Response.json(describe(id))
-    : Response.json({ error: "Not found" }, { status: 404 });
+    : jsonError(404, "not_found", "Repository not found");
+}
+
+function invalidId(): Response {
+  return jsonError(400, "invalid_repository_id", "Invalid repository ID");
 }

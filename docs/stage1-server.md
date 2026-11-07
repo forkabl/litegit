@@ -23,7 +23,6 @@ interface PackIngest {
 interface IngestedPack {
   packId: string | null;
   objects: ObjectRow[];
-  idx: Uint8Array;
   size: number;
 }
 interface PackSource {
@@ -32,37 +31,34 @@ interface PackSource {
     haves: readonly string[],
   ): Promise<ReadableStream<Uint8Array>>;
 }
-type ReadPackRange = (offset: number, length: number) => Promise<Uint8Array>;
-interface PackIndexer {
-  push(chunk: Uint8Array): void;
-  resolve(readRange: ReadPackRange): Promise<void>;
-  finish(): { objects: ObjectRow[]; idx: Uint8Array };
-  dispose(): void;
-}
 ```
 
-`S3PackIngest` takes a repo ID, S3 client, execution context, and optional indexer
-factory. Without the factory it accepts only an empty stream (delete-only push)
-and explicitly rejects any pack. Connect the Rust adapter at its construction
-in `git/service.ts`; no Rust code is implemented here.
+`S3PackIngest(repoId, env, ctx)` adapts `ingestPack` in `worker/src/pack-ingest.ts`,
+the single pack ingest path, which also backs the `/_diag/packs/` route. An empty
+stream is a delete-only push and stores nothing. Otherwise the Rust core indexes
+each chunk while it uploads, resolves deltas from S3 range reads, and writes idx v2
+bytes. A generated UUID names the immutable pair
+`repos/<repo-id>/packs/<pack-id>.pack` and `.idx`. Failed ingest schedules
+deletion of both files. Packs left by a rejected ref transaction remain
+unregistered and invisible, pending the planned garbage collector.
 
-With an adapter, each input chunk is indexed and uploaded under the same
-backpressure. A generated UUID names the immutable pair:
-`repos/<repo-id>/packs/<pack-id>.pack` and `.idx`. After upload, `resolve` drives
-the Rust second pass using S3 ranges of at most 5 MiB. `finish` returns verified
-objects and idx v2 bytes, which are uploaded before refs can move. Failed ingest
-schedules deletion of unregistered files. Packs left by a rejected ref transaction
-remain unregistered and invisible, pending the planned garbage collector.
+`ObjectRow` has `oid`, `offset` and `endOffset` (entry start and end, as byte
+offsets from the pack start), `type` (`commit`, `tree`, `blob`, or `tag`), and an
+optional `tagTarget`. The core exports only the idx and summary counts, so after
+indexing, `ingestPack` reads OIDs and offsets from the idx it produced. Each
+entry ends where the next begins, or at the pack size minus the 20-byte trailer.
+Types come from entry headers in the stored pack; a delta has its base's type.
+For a non-deltified annotated tag, the tag's `object` line gives `tagTarget`.
 
-`ObjectRow` has `oid`, `offset` (byte offset from the pack start), and `type`
-(`commit`, `tree`, `blob`, or `tag`). Annotated tag ref targets also need a verified
-`peeledOid` naming the final non-tag object so advertisements can include `^{}`.
-The core adapter must validate pack checksums, object hashes, and delta resolution;
-the DO checks that every new ref target is present in the new pack or its object
-table. Returned idx bytes must describe exactly those objects and offsets.
+`commitPush` fully peels annotated tags through new rows and stored objects and
+stores `peeled_oid` in the same transaction as the pack, objects, and refs, so
+advertisements can include `^{}`. A ref may not point to a tag whose chain cannot
+be peeled, which today includes deltified tags. The DO checks that every new ref
+target is present in the new pack or its object table, and that branch targets
+are commits.
 
 `PackSource` receives unique wants and known common commit OIDs. It must stream a
-self-contained pack. Pack generation is deliberately unimplemented. Opening an
+self-contained pack. Pack generation is not implemented yet. Opening an
 unavailable source returns a Git `ERR` before any pack data is sent.
 
 ## Protocol behavior

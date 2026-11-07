@@ -119,9 +119,9 @@ export async function packChecks({
     ]),
   );
   for (const [name, body, code] of [
-    ["truncated", incomplete, "Truncated"],
-    ["zlib-bomb", bomb, "ObjectTooLarge"],
-    ["missing-ref", missing, "MissingBase"],
+    ["truncated", incomplete, "truncated"],
+    ["zlib-bomb", bomb, "object_too_large"],
+    ["missing-ref", missing, "missing_base"],
   ]) {
     await check(`Packs: ${name} rejects and cleans up`, async () => {
       const failedPrefix = `${prefix}packs/hostile-${name}/`;
@@ -139,7 +139,7 @@ export async function packChecks({
         `expected 4xx, got ${response.status}`,
       );
       assert.match(response.headers.get("content-type"), /application\/json/);
-      assert.equal((await response.json()).code, code);
+      assert.equal((await response.json()).error, code);
       await waitFor(`Pack cleanup ${name}`, async () => {
         const objects = await s3Xml({ "list-type": "2", prefix: failedPrefix });
         const uploads = await s3Xml({ uploads: "", prefix: failedPrefix });
