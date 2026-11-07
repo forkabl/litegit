@@ -42,3 +42,8 @@ run = [
   "cargo build --manifest-path core/Cargo.toml --locked --release --bin index-pack",
   "node tests/e2e/core.mjs",
 ]
+
+[tasks."e2e:git"]
+description = "Run only the Git checks against a local or remote Worker"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Git:"]

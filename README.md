@@ -122,6 +122,25 @@ edge-limit check streams up to 101 MiB without Content-Length, using 1 MiB write
 with backpressure and a 120-second timeout. It stops writing and destroys the
 request as soon as a response arrives, and requires HTTP 413.
 
+### Git checks
+
+The suite ends with Stage 1 Git checks ([contract](docs/contract-stage1.md)),
+which drive the real `git` CLI. To run only these after the same startup:
+
+```sh
+mise run e2e:git -- --target local
+```
+
+Git runs with an isolated `HOME` and config, no system config or credential
+helpers, `GIT_TERMINAL_PROMPT=0`, and an askpass script that reads the admin
+token from its environment. The checks cover repository creation, Basic auth
+challenges, empty clones, push and clone of a synthetic repository (deltas,
+binary, executable, symlink, nested paths, branches, tags), incremental fetch,
+stale and concurrent pushes, force-push, deletion, and corpus pushes of this
+repository and the sibling `limitless` checkout. Set `E2E_GIT_CORPUS` to
+colon-separated paths to choose other corpus repositories; those whose packs
+exceed 95 MiB are skipped. Remote runs leave their uniquely named repositories.
+
 For R2, use `S3_REGION=auto` and
 `S3_ENDPOINT=https://<account_id>.r2.cloudflarestorage.com`.
 Verification credentials need ListObjectsV2, GetObject, DeleteObject,

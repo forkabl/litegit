@@ -13,9 +13,12 @@ import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { gitChecks } from "./git.mjs";
 import { packChecks, preparePacks } from "./worker-packs.mjs";
 
-const { values } = parseArgs({ options: { target: { type: "string" } } });
+const { values } = parseArgs({
+  options: { target: { type: "string" }, only: { type: "string" } },
+});
 assert.ok(
   ["local", "remote"].includes(values.target),
   "Use --target local or --target remote",
@@ -271,6 +274,8 @@ async function cleanupPrefix() {
 }
 
 async function check(name, run) {
+  // --only <prefix> selects checks by name; cleanup always runs.
+  if (values.only && !cleaningUp && !name.startsWith(values.only)) return;
   if (interrupted && !cleaningUp) throw new Error("Interrupted");
   const start = performance.now();
   try {
@@ -868,6 +873,16 @@ try {
       sha1: expectedSha1,
       bytes: bytes.length,
     });
+  });
+  await gitChecks({
+    baseUrl,
+    token: config.ADMIN_TOKEN,
+    runId,
+    scratch,
+    check,
+    request,
+    redact,
+    signal: interrupt.signal,
   });
 } catch (error) {
   failed = true;
