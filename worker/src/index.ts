@@ -1,6 +1,8 @@
 import { initSync, Sha1Hasher } from "../../core/pkg/litegit_core.js";
 import coreModule from "../../core/pkg/litegit_core_bg.wasm";
+import { repositoryApi } from "./api";
 import { authorized } from "./auth";
+import { gitRoute } from "./git/service";
 import { S3Client } from "./s3";
 
 export { Repository } from "./repository";
@@ -20,6 +22,9 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ): Promise<Response> {
+    if (/^\/[^/]+\.git(?:\/|$)/.test(new URL(request.url).pathname)) {
+      return gitRoute(request, env, ctx);
+    }
     if (!(await authorized(request, env.ADMIN_TOKEN))) {
       return Response.json(
         { error: "Unauthorized" },
@@ -34,6 +39,17 @@ export default {
       pathname = decodeURIComponent(new URL(request.url).pathname);
     } catch {
       return Response.json({ error: "Invalid path" }, { status: 400 });
+    }
+
+    if (pathname === "/api/v1/repos" || pathname.startsWith("/api/v1/repos/")) {
+      try {
+        return await repositoryApi(request, env, pathname);
+      } catch {
+        return Response.json(
+          { error: "Repository request failed" },
+          { status: 502 },
+        );
+      }
     }
 
     if (pathname.startsWith("/_diag/objects/")) {
