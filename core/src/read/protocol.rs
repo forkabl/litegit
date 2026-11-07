@@ -1,4 +1,4 @@
-use super::{Error, ErrorCode as C, Result, Summary};
+use super::{Error, ErrorCode as C, ReadObject, Result, Summary};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
@@ -62,6 +62,7 @@ struct Exchange {
     request: Option<Request>,
     answer: Option<Answer>,
     chunk: Option<Vec<u8>>,
+    object: Option<ReadObject>,
 }
 #[derive(Clone, Default)]
 pub(crate) struct Io(Rc<RefCell<Exchange>>);
@@ -88,38 +89,54 @@ impl Io {
         })
         .await
     }
+    pub async fn emit_object(&self, object: ReadObject) {
+        self.0.borrow_mut().object = Some(object);
+        poll_fn(|_| {
+            if self.0.borrow().object.is_none() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+pub(crate) enum DriverEvent<T> {
+    Request(Request),
+    Chunk(Vec<u8>),
+    Object(ReadObject),
+    Done(T),
 }
 
 /// A polled future is a local coroutine only: no executor, clock, thread or JS callback.
-pub struct Generator {
+pub(crate) struct Driver<T> {
     io: Io,
-    task: Pin<Box<dyn Future<Output = Result<Summary>>>>,
-    done: Option<Summary>,
+    task: Pin<Box<dyn Future<Output = Result<T>>>>,
+    done: Option<T>,
     failed: bool,
 }
-impl Generator {
-    pub fn new(wants: &[String], haves: &[String], limits: super::Limits) -> Result<Self> {
-        let io = Io::default();
-        let engine = super::Engine::new(wants, haves, limits, io.clone())?;
-        Ok(Self {
+impl<T: Clone> Driver<T> {
+    pub(crate) fn new(io: Io, task: impl Future<Output = Result<T>> + 'static) -> Self {
+        Self {
             io,
-            task: Box::pin(engine.run()),
+            task: Box::pin(task),
             done: None,
             failed: false,
-        })
+        }
     }
-    pub fn next_event(&mut self) -> Result<Event> {
+    pub(crate) fn next_event(&mut self) -> Result<DriverEvent<T>> {
         if self.failed {
             return Err(Error::new(C::InvalidState, "generator failed"));
         }
         if let Some(summary) = &self.done {
-            return Ok(Event::Done(summary.clone()));
+            return Ok(DriverEvent::Done(summary.clone()));
         }
         let mut context = Context::from_waker(Waker::noop());
         match self.task.as_mut().poll(&mut context) {
             Poll::Ready(Ok(summary)) => {
                 self.done = Some(summary.clone());
-                Ok(Event::Done(summary))
+                Ok(DriverEvent::Done(summary))
             }
             Poll::Ready(Err(error)) => {
                 self.failed = true;
@@ -128,9 +145,11 @@ impl Generator {
             Poll::Pending => {
                 let mut io = self.io.0.borrow_mut();
                 if let Some(chunk) = io.chunk.take() {
-                    Ok(Event::Chunk(chunk))
+                    Ok(DriverEvent::Chunk(chunk))
+                } else if let Some(object) = io.object.take() {
+                    Ok(DriverEvent::Object(object))
                 } else if let Some(request) = &io.request {
-                    Ok(Event::Request(request.clone()))
+                    Ok(DriverEvent::Request(request.clone()))
                 } else {
                     self.failed = true;
                     Err(Error::new(
@@ -218,5 +237,39 @@ impl Generator {
         io.request = None;
         io.answer = Some(Answer::Ranges(copied));
         Ok(())
+    }
+}
+
+/// Generate a self-contained pack using the shared host protocol.
+pub struct Generator {
+    driver: Driver<Summary>,
+}
+impl Generator {
+    pub fn new(wants: &[String], haves: &[String], limits: super::Limits) -> Result<Self> {
+        let io = Io::default();
+        let engine = super::Engine::new(wants, haves, limits, io.clone())?;
+        Ok(Self {
+            driver: Driver::new(io, engine.run()),
+        })
+    }
+    pub fn next_event(&mut self) -> Result<Event> {
+        match self.driver.next_event()? {
+            DriverEvent::Request(request) => Ok(Event::Request(request)),
+            DriverEvent::Chunk(bytes) => Ok(Event::Chunk(bytes)),
+            DriverEvent::Done(summary) => Ok(Event::Done(summary)),
+            DriverEvent::Object(_) => {
+                self.driver.fail();
+                Err(Error::new(C::InvalidState, "unexpected object event"))
+            }
+        }
+    }
+    pub fn provide_lookup(&mut self, rows: &[Option<Location>]) -> Result<()> {
+        self.driver.provide_lookup(rows)
+    }
+    pub fn provide_ranges(&mut self, bytes: &[u8]) -> Result<()> {
+        self.driver.provide_ranges(bytes)
+    }
+    pub(crate) fn fail(&mut self) {
+        self.driver.fail();
     }
 }

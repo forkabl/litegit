@@ -14,6 +14,8 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
+import { verifyObjectAccess } from "./read-objects.mjs";
+
 const root = fileURLToPath(new URL("../../", import.meta.url));
 process.chdir(root);
 const artifacts = join(root, "core/target/e2e-read/run");
@@ -575,12 +577,27 @@ for (const [name, fault, limits, expected] of [
   }
   console.log(`PASS ${name}: typed ${expected} in native + Wasm`);
 }
+const objectAccess = await verifyObjectAccess({
+  root,
+  artifacts,
+  command,
+  git,
+  text,
+  stored,
+  prepared,
+  author,
+});
+checks += objectAccess.checks;
 const sourceManifest = JSON.parse(
   await readFile(join(core, "run/results.json"), "utf8"),
 ).manifest;
 await writeFile(
   join(artifacts, "results.json"),
-  JSON.stringify({ checks, sourceManifest, manifest, rows }, null, 2),
+  JSON.stringify(
+    { checks, sourceManifest, manifest, rows, objectAccess },
+    null,
+    2,
+  ),
 );
 console.table(
   rows.map((r) => ({

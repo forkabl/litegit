@@ -181,3 +181,89 @@ mise run e2e:read -- --reuse-corpus core/target/e2e-read/before-run
 Normal runs still rebuild the corpora. The frozen-corpus mode never modifies the
 preserved inputs. Timings include process startup; native RSS and Wasm linear
 memory are different measurements, and neither includes remote S3 latency.
+
+## Standalone object access
+
+`ObjectReader` uses the same lookup/ranges exchange, range windows, delta decoder,
+base cache, typed errors, and limits without constructing a pack. It verifies
+materialized object hashes and types, including blobs. It yields every requested
+OID in input order, including duplicates. Unlike the pack graph walk, reading a
+blob's contents necessarily inflates it.
+
+```rust
+ObjectReader::new(oids: &[String], limits: Limits) -> Result<ObjectReader>;
+ObjectReader::next_event(&mut self) -> Result<ObjectEvent>;
+ObjectReader::provide_lookup(&mut self, rows: &[Option<Location>]) -> Result<()>;
+ObjectReader::provide_ranges(&mut self, bytes: &[u8]) -> Result<()>;
+
+enum ObjectEvent {
+    Request(Request),
+    Object(ReadObject), // { oid: String, kind: Kind, size: usize, bytes: Vec<u8> }
+    Done(Summary),
+}
+```
+
+```ts
+new ObjectReader(oidsJson: string, limitsJson?: string);
+next_event(): string;
+provide_lookup(rowsJson: string): void;
+provide_ranges(bytes: Uint8Array): void;
+take_object(): Uint8Array;
+free(): void;
+```
+
+A JS object event is `{"kind":"object","oid":"...","type":"tree","size":123}`.
+Call `take_object()` exactly once before advancing. Payload bytes never pass
+through JSON. Consume each payload before polling again and free the reader on
+success or error. Individual objects retain the configured object/result limits;
+aggregate emitted bytes are bounded by `max_expanded_bytes`. Summary `objects`
+counts returned objects and `output_bytes` counts uncompressed bytes; pack-only
+summary fields remain zero/empty.
+
+Metadata reservation is tightened to the maximum possible dependency count for
+the requested OIDs (or path), within the configured `max_objects` ceiling. Single
+file reads therefore do not reserve metadata for an entire repository.
+
+## Path lookup
+
+`PathLookup` resolves a relative UTF-8 path within a commit to a blob OID and
+its six-digit Git mode. It verifies the commit and trees, looks up the leaf's
+type/existence, and does not read the leaf blob's payload. Symlinks return mode
+`120000` without following them. Directories and gitlinks return `NotBlob`;
+missing paths return `PathNotFound`. Absolute paths, empty/dot/dot-dot components,
+NULs, and paths over 4096 bytes return `InvalidPath`. The root must be a commit;
+callers can first read/peel an annotated tag with `ObjectReader` if needed.
+
+```rust
+PathLookup::new(commit_oid: &str, path: &str, limits: Limits) -> Result<PathLookup>;
+PathLookup::next_event(&mut self) -> Result<PathEvent>;
+PathLookup::provide_lookup(&mut self, rows: &[Option<Location>]) -> Result<()>;
+PathLookup::provide_ranges(&mut self, bytes: &[u8]) -> Result<()>;
+// PathEvent::Request(Request), or Done(PathResult { oid, mode, summary })
+```
+
+```ts
+new PathLookup(commitOid: string, path: string, limitsJson?: string);
+next_event(): string; // lookup/ranges, then {kind:"done",oid,mode,summary}
+provide_lookup(rowsJson: string): void;
+provide_ranges(bytes: Uint8Array): void;
+free(): void;
+```
+
+To read a file, drive `PathLookup`, then drive an `ObjectReader` for the returned
+OID. To feed trees into a commit builder, request their OIDs with `ObjectReader`;
+returned tree bytes are the original binary Git serialization.
+
+The native test host also supports:
+
+```sh
+core/target/release/read-objects objects PACK_DIR OUTPUT_DIR '["<oid>"]' '{}'
+core/target/release/read-objects path PACK_DIR '<commit-oid>' 'dir/file.txt' '{}'
+```
+
+`e2e:read` compares object type, size, and raw bytes with `git cat-file` in both
+runtimes, including OFS/REF deltas, blobs, trees, commits, tags, duplicate requests,
+and empty lists. Path results are checked against `git ls-tree`, including
+executable, Unicode/space, and symlink paths. Negative checks cover missing paths,
+non-blob targets, invalid roots/paths, object limits, missing objects, and short
+ranges. Wasm object/path calls retain the 64 MiB linear-memory assertion.

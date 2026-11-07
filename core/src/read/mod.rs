@@ -1,5 +1,6 @@
 mod bindings;
 mod error;
+mod objects;
 mod protocol;
 mod reader;
 mod writer;
@@ -7,6 +8,7 @@ pub use crate::pack::Limits;
 use crate::pack::limits::Memory;
 use ErrorCode as C;
 pub use error::{Error, ErrorCode, Result};
+pub use objects::{ObjectEvent, ObjectReader, PathEvent, PathLookup, PathResult, ReadObject};
 use protocol::{Answer, Io};
 pub use protocol::{Event, Generator, Kind, Location, Range, Request};
 use serde::Serialize;

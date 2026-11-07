@@ -47,6 +47,6 @@ run = [
 description = "Verify native and Wasm upload-pack generation against Git"
 depends = ["e2e:core"]
 run = [
-  "cargo build --manifest-path core/Cargo.toml --locked --release --bin read-pack",
+  "cargo build --manifest-path core/Cargo.toml --locked --release --bin read-pack --bin read-objects",
   "node tests/e2e/read.mjs",
 ]
