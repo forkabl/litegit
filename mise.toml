@@ -20,7 +20,7 @@ depends = ["build:core"]
 run = ["npm ci --prefix worker", "npm run types --prefix worker", "npm run dev --prefix worker"]
 
 [tasks.check]
-description = "Check formatting, lint, types, and native and Worker tests"
+description = "Check formatting, lint, types, and native Rust tests"
 depends = ["build:core"]
 run = [
   "cargo fmt --manifest-path core/Cargo.toml --check",

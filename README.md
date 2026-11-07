@@ -25,7 +25,8 @@ mise run dev
 ```
 
 `check` builds the Wasm core, installs npm dependencies from the lockfile, and
-checks formatting, lint, types, native Rust tests, and Worker runtime tests.
+checks formatting, lint, types, and native Rust tests. Behaviour is verified by
+the end-to-end suite below.
 `dev` serves on `http://127.0.0.1:8787`. After Rust changes, run
 `mise run build:core` to regenerate the Wasm module. See [core](core/README.md).
 

@@ -6,17 +6,13 @@
   "scripts": {
     "dev": "wrangler dev --local --ip 127.0.0.1",
     "types": "wrangler types",
-    "typecheck": "npm run types && tsc --noEmit && tsc --project tsconfig.node.json --noEmit",
-    "check": "biome check .. && npm run typecheck && npm test",
-    "format": "biome format --write ..",
-    "test": "vitest run"
+    "typecheck": "npm run types && tsc --noEmit",
+    "check": "biome check .. && npm run typecheck",
+    "format": "biome format --write .."
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.6",
-    "@cloudflare/vitest-plugin": "1.6.0",
-    "@types/node": "24.19.2",
     "typescript": "7.0.2",
-    "vitest": "4.1.12",
     "wrangler": "4.158.0"
   },
   "allowScripts": {
