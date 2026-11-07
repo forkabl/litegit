@@ -209,3 +209,9 @@ paid-plan POC; remote CPU, latency and concurrent-isolate memory need measuremen
 Generated Wasm/JS/types are ignored in `core/pkg/`; build with `mise run build:core`.
 wasm-bindgen crate/CLI are pinned to 0.2.130. Deploy regenerated bindings and the
 updated host together because constructors now require the random seed.
+
+## Upload-pack read path
+
+The host-driven reader/generator, native CLI, and `mise run e2e:read` harness are
+covered in [the read API and memory notes](src/read/README.md).
+

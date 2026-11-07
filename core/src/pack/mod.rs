@@ -1,8 +1,8 @@
-mod delta;
+pub(crate) mod delta;
 mod error;
-mod limits;
+pub(crate) mod limits;
 mod resolve;
-mod scan;
+pub(crate) mod scan;
 mod write;
 pub use error::{Error, ErrorCode, Result};
 pub use limits::Limits;

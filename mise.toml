@@ -67,3 +67,10 @@ run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Git:"]
 description = "Run only the Stage 3 token, restore, and failure checks"
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Stage3:"]
+[tasks."e2e:read"]
+description = "Verify native and Wasm upload-pack generation against Git"
+depends = ["e2e:core"]
+run = [
+  "cargo build --manifest-path core/Cargo.toml --locked --release --bin read-pack",
+  "node tests/e2e/read.mjs",
+]

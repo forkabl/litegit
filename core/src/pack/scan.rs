@@ -327,7 +327,7 @@ impl Indexer {
 
 // Determine framing before calling gitoxide; reject overflowing fields, including
 // shifts whose high bits would be lost even though checked_shl accepts the shift.
-fn header_complete(bytes: &[u8]) -> Result<bool> {
+pub(crate) fn header_complete(bytes: &[u8]) -> Result<bool> {
     let kind = (bytes[0] >> 4) & 7;
     if !matches!(kind, 1..=4 | 6 | 7) {
         return Err(Error::new(C::InvalidHeader, "reserved pack type"));
