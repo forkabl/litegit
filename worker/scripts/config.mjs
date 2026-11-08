@@ -4,10 +4,32 @@ import { fileURLToPath } from "node:url";
 import { parse } from "jsonc-parser";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+
+// Deployment profiles pin both Worker names, which also name the private service
+// binding and the compactor's external DO script, and the bucket that every
+// uploaded secrets file must use. Production never exposes dev-only hooks.
+export const profiles = {
+  dev: {
+    mainName: "litegit-dev",
+    compactionName: "litegit-dev-compaction",
+    bucket: "litegit-dev",
+    environments: ["production", "dev"],
+    requireSecrets: false,
+  },
+  prod: {
+    mainName: "litegit",
+    compactionName: "litegit-compaction",
+    bucket: "litegit-prod",
+    environments: ["production"],
+    requireSecrets: true,
+  },
+};
+
 export async function configurations({
   directory = resolve(root, ".wrangler/config"),
   mainName,
   compactionName,
+  environment,
   vars,
 } = {}) {
   async function read(name) {
@@ -51,13 +73,10 @@ export async function configurations({
   ]) {
     config.main = resolve(root, config.main);
     config.$schema = resolve(root, "node_modules/wrangler/config-schema.json");
-    if (vars?.ENVIRONMENT)
-      config.vars = { ...config.vars, ENVIRONMENT: vars.ENVIRONMENT };
-    if (vars?.GITHUB_MIRROR_TEST_URL)
-      config.vars = {
-        ...config.vars,
-        GITHUB_MIRROR_TEST_URL: vars.GITHUB_MIRROR_TEST_URL,
-      };
+    const pinned = vars?.ENVIRONMENT ?? environment;
+    if (pinned) config.vars = { ...config.vars, ENVIRONMENT: pinned };
+    if (vars?.GITHUB_MIRROR_TEST_URL && pinned === "dev")
+      config.vars = { ...config.vars, GITHUB_MIRROR_TEST_URL: vars.GITHUB_MIRROR_TEST_URL };
     const path = resolve(directory, role, "wrangler.json");
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, `${JSON.stringify(config, null, 2)}\n`);
@@ -81,5 +100,9 @@ export async function configurations({
     main: paths[0],
     compaction: paths[1],
     names: { main: main.name, compaction: compaction.name },
+    secrets: {
+      main: main.secrets?.required ?? [],
+      compaction: [...new Set([...(compaction.secrets?.required ?? []), "GITHUB_MIRROR_TOKEN"])],
+    },
   };
 }
