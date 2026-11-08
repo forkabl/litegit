@@ -8,6 +8,8 @@ scale, without organizations, seats, or servers.
 - [What we are building](docs/plan.md)
 - [POC plan](docs/poc.md) and [results](docs/decisions/0002-poc-results.md)
 - [Two-Worker deployment and compaction budgets](docs/stage4-compaction.md#deploy-both-workers)
+- [Dogfooding](docs/dogfood.md): Litegit hosts its own repository, with a
+  read-only GitHub mirror for review and CI
 
 The POC supports Git push/clone/fetch, the agent API and SDK, repository tokens,
 and stored-pack compaction. See [server boundaries](docs/stage1-server.md),

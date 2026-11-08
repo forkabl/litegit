@@ -104,6 +104,14 @@ depends = ["build:core"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Stage4:"]
 
 [tasks.deploy]
-description = "Deploy the private compaction Worker, then the public Git Worker"
+description = "Deploy a profile (--profile dev|prod): the private compaction Worker, then the public Git Worker"
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "node worker/scripts/deploy.mjs"]
+
+[tasks.migrate]
+description = "Copy every branch and tag of a repository into an empty Litegit repository and verify it"
+run = "node worker/scripts/migrate.mjs"
+
+[tasks."e2e:smoke"]
+description = "Smoke-check a deployed Worker: health, auth rejection, and a read-only ls-remote"
+run = "node tests/e2e/smoke.mjs"
