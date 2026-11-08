@@ -92,6 +92,78 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+  /api/v1/repos/{id}/mirror:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    put:
+      operationId: configureMirror
+      tags: [admin]
+      summary: Configure an asynchronous GitHub mirror
+      description: |
+        Admin only. The URL must be https://github.com/<owner>/<repo>.git.
+        Credentials are a private background Worker secret, never request data.
+        Only heads and tags scopes are accepted. Unknown fields are rejected.
+        Delivery coalesces ref changes and retries failures with bounded backoff.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MirrorConfig"
+      responses:
+        "200":
+          description: Configuration saved. Delivery is asynchronous.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MirrorStatus"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/JsonTooLarge"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+    get:
+      operationId: getMirror
+      tags: [admin]
+      summary: Inspect mirror configuration and delivery status
+      responses:
+        "200":
+          description: Status, including disabled when no mirror is configured.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MirrorStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+    delete:
+      operationId: deleteMirror
+      tags: [admin]
+      summary: Disable future mirror deliveries
+      description: Does not delete target refs. A push already accepted by the target may still finish.
+      responses:
+        "204":
+          description: Mirror disabled.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
   /api/v1/repos/{id}/refs:
     parameters:
       - $ref: "#/components/parameters/RepositoryId"
@@ -610,6 +682,71 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
   schemas:
+    MirrorConfig:
+      type: object
+      additionalProperties: false
+      required: [url, refs]
+      properties:
+        url:
+          type: string
+          format: uri
+          maxLength: 2048
+          description: Exact HTTPS GitHub repository URL, ending in .git. Development permits one explicitly configured fixture URL.
+        refs:
+          type: array
+          minItems: 1
+          maxItems: 2
+          uniqueItems: true
+          items:
+            type: string
+            enum: ["refs/heads/*", "refs/tags/*"]
+    MirrorStatus:
+      type: object
+      required: [enabled, url, refs, desired_ref_version, last_mirrored_ref_version, lag, state, last_error, next_retry_at, last_attempt_at, ref_results]
+      properties:
+        enabled:
+          type: boolean
+        url:
+          type: [string, "null"]
+        refs:
+          type: array
+          items:
+            type: string
+        desired_ref_version:
+          type: integer
+          minimum: 0
+        last_mirrored_ref_version:
+          type: [integer, "null"]
+          minimum: 0
+        lag:
+          type: [integer, "null"]
+          minimum: 0
+          description: Version distance, not number of missed commits. Null before a confirmed delivery or after restore.
+        state:
+          type: string
+          enum: [disabled, pending, running, retrying, synced]
+        last_error:
+          type: [string, "null"]
+          enum: [null, mirror_credential_missing, mirror_auth_failed, mirror_unreachable, mirror_target_unavailable, mirror_protocol_error, mirror_ref_rejected, mirror_unpack_failed, mirror_limit, mirror_storage_error, mirror_timeout, mirror_dispatch_failed, mirror_stale]
+        next_retry_at:
+          type: [string, "null"]
+          format: date-time
+        last_attempt_at:
+          type: [string, "null"]
+          format: date-time
+        ref_results:
+          type: array
+          items:
+            type: object
+            required: [name, ok]
+            properties:
+              name:
+                type: string
+              ok:
+                type: boolean
+              message:
+                type: string
+                enum: [mirror_ref_rejected]
     RepositoryId:
       type: string
       pattern: "^[a-z0-9-]{1,64}$"

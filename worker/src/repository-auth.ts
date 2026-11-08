@@ -1,6 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
 import { devHooksEnabled } from "./dev";
 import {
+  MirrorAuthority,
+  type MirrorConfig,
+  validMirrorConfig,
+} from "./mirror-state";
+import {
   RestoreInProgress,
   type RestoreOperation,
   type RestoreSnapshot,
@@ -37,10 +42,12 @@ function describe(row: LegacyTokenRow): TokenDescription {
 
 /** Authorization and restore coordination deliberately live outside PITR. */
 export class RepositoryAuth extends DurableObject<Env> {
+  private readonly mirror: MirrorAuthority;
   private driving: Promise<RestoreOperation> | undefined;
   private drivingId: string | undefined;
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.mirror = new MirrorAuthority(ctx.storage.sql);
     ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), repository_id TEXT NOT NULL, imported INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, active TEXT);
       CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, hash TEXT NOT NULL, access TEXT NOT NULL, ref_prefixes TEXT, expires_at INTEGER, created_at INTEGER NOT NULL);
@@ -114,6 +121,26 @@ export class RepositoryAuth extends DurableObject<Env> {
   }
   async state() {
     return this.readState();
+  }
+  async mirrorAuthority() {
+    return this.mirror.read();
+  }
+  async configureMirror(config: MirrorConfig | null, generation: number) {
+    this.assertOpen(generation);
+    if (config && !validMirrorConfig(config, this.env))
+      throw new Error("Invalid mirror config");
+    return this.mirror.configure(config);
+  }
+  async claimMirror(id: string, epoch: string, generation: number) {
+    this.assertOpen(generation);
+    return this.mirror.claim(id, epoch, generation);
+  }
+  async checkMirrorLease(id: string, generation: number) {
+    this.assertOpen(generation);
+    return this.mirror.matches(id, generation);
+  }
+  async releaseMirrorLease(id: string) {
+    this.mirror.release(id);
   }
   private assertOpen(expectedGeneration?: number) {
     if (

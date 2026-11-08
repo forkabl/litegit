@@ -1,8 +1,20 @@
 import { spawn } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { parseEnv } from "node:util";
 import { configurations } from "./config.mjs";
 
 const [command, ...args] = process.argv.slice(2);
-const paths = await configurations();
+let vars;
+if (command === "dev") {
+  let file = "";
+  try {
+    file = await readFile(new URL("../.dev.vars", import.meta.url), "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  vars = { ENVIRONMENT: "dev", ...process.env, ...parseEnv(file) };
+}
+const paths = await configurations({ vars });
 const configArgs = ["-c", paths.main, "-c", paths.compaction];
 const operations =
   command === "types"

@@ -24,6 +24,8 @@ import { configurations } from "../../worker/scripts/config.mjs";
 import { apiChecks } from "./api.mjs";
 import { durabilityChecks } from "./durability.mjs";
 import { gitChecks } from "./git.mjs";
+import { mirrorChecks } from "./mirror.mjs";
+import { mirrorTarget } from "./mirror-target.mjs";
 import { securityChecks } from "./security.mjs";
 import { stage3 } from "./stage3.mjs";
 import { stage4Checks } from "./stage4.mjs";
@@ -84,6 +86,7 @@ const interrupt = new AbortController();
 let composeStarted = false;
 let baseUrl;
 let slowServer;
+let mirrorFixture;
 let failed = false;
 
 function redact(message) {
@@ -92,6 +95,7 @@ function redact(message) {
     "ADMIN_TOKEN",
     "S3_ACCESS_KEY_ID",
     "S3_SECRET_ACCESS_KEY",
+    "GITHUB_MIRROR_TOKEN",
   ]) {
     if (config[name]) result = result.replaceAll(config[name], "[redacted]");
   }
@@ -400,6 +404,12 @@ async function startWorker(overrides = {}) {
     ).includes("ADMIN_TOKEN="),
     "Compaction Worker received the admin secret",
   );
+  assert.ok(
+    !(
+      await readFile(new URL(".dev.vars", `file://${generated.main}`), "utf8")
+    ).includes("GITHUB_MIRROR_TOKEN="),
+    "Public Worker received the mirror secret",
+  );
   const port = await availablePort();
   baseUrl = `http://127.0.0.1:${port}`;
   worker = spawn(
@@ -486,6 +496,20 @@ try {
       await directS3("GET", "", `${scratch}/bucket.xml`);
       return true;
     });
+    if (
+      !values.journey &&
+      (!values.only ||
+        values.only.startsWith("Mirror:") ||
+        "Mirror:".startsWith(values.only))
+    ) {
+      config.GITHUB_MIRROR_TOKEN = randomBytes(32).toString("hex");
+      mirrorFixture = await mirrorTarget({
+        scratch,
+        token: config.GITHUB_MIRROR_TOKEN,
+        signal: interrupt.signal,
+      });
+      config.GITHUB_MIRROR_TEST_URL = mirrorFixture.url;
+    }
     await startWorker();
   } else {
     for (const name of [
@@ -501,6 +525,8 @@ try {
     }
     assert.ok(process.env.E2E_BASE_URL, "Missing E2E_BASE_URL");
     baseUrl = process.env.E2E_BASE_URL;
+    if (process.env.E2E_MIRROR_TOKEN)
+      extraSecrets.add(process.env.E2E_MIRROR_TOKEN);
   }
 
   if (values.journey) {
@@ -1087,6 +1113,25 @@ try {
         await startWorker();
       },
     });
+    await mirrorChecks({
+      baseUrl,
+      token: config.ADMIN_TOKEN,
+      runId,
+      scratch,
+      check,
+      request,
+      redact,
+      signal: interrupt.signal,
+      waitFor,
+      restartWorker: async () => {
+        await stopWorker();
+        await startWorker();
+        return baseUrl;
+      },
+      fixture: mirrorFixture,
+      mirrorUrl: mirrorFixture?.url ?? process.env.E2E_MIRROR_URL,
+      mirrorToken: config.GITHUB_MIRROR_TOKEN ?? process.env.E2E_MIRROR_TOKEN,
+    });
     await apiChecks({
       baseUrl,
       token: config.ADMIN_TOKEN,
@@ -1105,6 +1150,7 @@ try {
 } finally {
   cleaningUp = true;
   await stopWorker();
+  await mirrorFixture?.stop();
   if (slowServer) {
     slowServer.closeAllConnections();
     await new Promise((resolveClose) => slowServer.close(resolveClose));

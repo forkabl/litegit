@@ -112,3 +112,8 @@ run = ["npm ci --prefix worker", "node worker/scripts/deploy.mjs"]
 description = "Verify GC grace, snapshot recovery, and concurrent metadata changes"
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Durability:"]
+
+[tasks."e2e:mirror"]
+description = "Run GitHub mirror delivery checks against a local or remote target"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Mirror:"]

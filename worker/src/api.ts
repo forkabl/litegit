@@ -3,6 +3,7 @@ import { bearerCredential, principalFor } from "./auth";
 import { jsonError, methodNotAllowed } from "./errors";
 import { REPO_ID } from "./git/types";
 import { jsonBody } from "./json-body";
+import { validMirrorConfig } from "./mirror-state";
 import { indexStoredPack, PackIngestError } from "./pack-ingest";
 import {
   authFor,
@@ -92,6 +93,30 @@ export async function repositoryApi(
   }
   // Every remaining route manages the repository and needs the admin token.
   if (principal.kind !== "admin") return forbidden();
+  if (rest.length === 1 && rest[0] === "mirror") {
+    if (!["PUT", "GET", "DELETE"].includes(request.method))
+      return methodNotAllowed("PUT, GET, DELETE");
+    if (!(await repo.getRefs())) return notFound("Repository not found");
+    if (request.method === "GET")
+      return Response.json(await repo.mirrorStatus());
+    const config =
+      request.method === "DELETE"
+        ? null
+        : await jsonBody(request, { fields: ["url", "refs"] }, 4096);
+    if (config !== null && !validMirrorConfig(config, env))
+      return jsonError(
+        400,
+        "invalid_mirror",
+        "Expected a GitHub .git URL and refs/heads/* or refs/tags/* scopes",
+      );
+    const status = await repo.configureMirror(
+      config,
+      principal.generation ?? (await repo.requestGeneration()),
+    );
+    return request.method === "DELETE"
+      ? new Response(null, { status: 204 })
+      : Response.json(status);
+  }
   if (rest[0] === "tokens" && rest.length === 1) {
     if (request.method === "POST")
       return createToken(

@@ -1,15 +1,23 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { executeCompaction } from "./compaction";
 import { executeDurability } from "./durability/worker";
+import { executeMirror } from "./mirror";
+import type { MirrorEnvironment } from "./mirror-state";
 
 // Resource admission only: no request data or I/O handles live globally.
 let busy = false;
-export class CompactionWorker extends WorkerEntrypoint<CompactionEnv> {
+export class CompactionWorker extends WorkerEntrypoint<CompactionEnv & MirrorEnvironment> {
   async durability(repoId: string, jobId: string): Promise<string> {
     if (busy) return JSON.stringify({ busy: true });
     busy = true;
+    try { return JSON.stringify(await executeDurability(repoId, jobId, this.env)); }
+    finally { busy = false; }
+  }
+  async mirror(repoId: string): Promise<string> {
+    if (busy) return JSON.stringify({ busy: true });
+    busy = true;
     try {
-      return JSON.stringify(await executeDurability(repoId, jobId, this.env));
+      return JSON.stringify(await executeMirror(repoId, this.env));
     } finally {
       busy = false;
     }

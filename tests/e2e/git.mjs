@@ -33,11 +33,13 @@ export async function createGitHarness({
   redact,
   signal,
   workName = "git",
+  username = USERNAME,
 }) {
+  assert.match(username, /^[A-Za-z0-9_-]+$/);
   const work = join(scratch, workName);
   const home = join(work, "home");
   await mkdir(join(home, "hooks"), { recursive: true });
-  const basic = `Basic ${Buffer.from(`${USERNAME}:${token}`).toString("base64")}`;
+  const basic = `Basic ${Buffer.from(`${username}:${token}`).toString("base64")}`;
   const clean = (text) => redact(String(text).replaceAll(basic, "[redacted]"));
 
   // Git reads only this file; system, user, and XDG config are excluded.
@@ -75,7 +77,7 @@ export async function createGitHarness({
     [
       "#!/bin/sh",
       'case "$1" in',
-      `  Username*) echo ${USERNAME} ;;`,
+      `  Username*) echo ${username} ;;`,
       '  *) printf "%s\\n" "$LITEGIT_E2E_PASSWORD" ;;',
       "esac",
       "",
