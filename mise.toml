@@ -104,6 +104,34 @@ depends = ["build:core"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Stage4:"]
 
 [tasks.deploy]
-description = "Deploy the private compaction Worker, then the public Git Worker"
+description = "Deploy a profile (--profile dev|prod): the private compaction Worker, then the public Git Worker"
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "node worker/scripts/deploy.mjs"]
+
+[tasks."e2e:durability"]
+description = "Verify GC grace, snapshot recovery, and concurrent metadata changes"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Durability:"]
+
+[tasks."e2e:mirror"]
+description = "Run GitHub mirror delivery checks against a local or remote target"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Mirror:"]
+
+[tasks.migrate]
+description = "Copy every branch and tag of a repository into an empty Litegit repository and verify it"
+run = "node worker/scripts/migrate.mjs"
+
+[tasks."e2e:smoke"]
+description = "Smoke-check a deployed Worker: health, auth rejection, and a read-only ls-remote"
+run = "node tests/e2e/smoke.mjs"
+
+[tasks."e2e:smoke:local"]
+description = "Start an isolated production-mode local stack and run the smoke check"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --target local --smoke"]
+
+[tasks."e2e:dogfood"]
+description = "Verify listing pagination, alarm restarts and real remote PITR retention"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Dogfood:"]

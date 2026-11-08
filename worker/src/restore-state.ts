@@ -30,7 +30,7 @@ export interface RestoreOperation {
   at: number;
   generation: number;
   phase: RestorePhase;
-  action?: "restore" | "abort";
+  action?: "restore" | "abort" | "recover";
   scheduled?: "no" | "unknown" | "yes";
   completion?: "complete" | "failed" | "aborted";
   recovery_bookmark?: string;

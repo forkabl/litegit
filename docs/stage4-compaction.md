@@ -45,13 +45,13 @@
   relocates canonical source object rows, and retires the sources. Canonical
   rows in concurrent push packs remain intact. A missing/retired source abandons
   the swap. No refs move during compaction.
-- Source files remain in S3, including after retirement, so existing readers
-  retain valid offsets. Known abandoned/failed output is cleaned up. An uncertain
-  commit outcome retains output to avoid deleting a possibly registered pack.
-  Garbage collection and orphan recovery remain future work. Retired packs and
-  uncertain outputs are retained indefinitely today. Future GC must retain them
-  for at least the 30-day PITR horizon and account for every restore/undo bookmark;
-  age alone is insufficient because restore can make retired packs live again.
+- Source files remain in S3 after retirement for in-flight readers and PITR.
+  Completed abandoned outputs follow the same orphan grace as losing pushes;
+  incomplete upload cleanup is unchanged. Dogfood GC now retains registered
+  sources for at least 31 days after their last unregistration, rechecks live
+  registration before deletion, and pins retained recovery snapshots. See
+  [durability and recovery](dogfood-durability.md) for the outside-PITR clocks,
+  restore gate, retention and on-demand GC report.
 - The Worker caps a job at 64 sources, 120,000 input records, 100,000 unique
   output objects and output
   below 2 GiB; source-size sum is checked before scheduling. The core separately
@@ -153,32 +153,34 @@ and stable shallow duplicate selection.
 ## Deploy both Workers
 
 The committed configs are `worker/wrangler.jsonc` and
-`worker/wrangler.compaction.jsonc`. Generated ignored configs derive service and
-external DO names from their `name` fields; scripts never name `litegit-dev`.
-`--main-name` / `--compaction-name` override both ends together. Do not deploy the
-raw configs independently after renaming.
+`worker/wrangler.compaction.jsonc`. Deployments choose a profile (`dev` or
+`prod`, defined in `worker/scripts/config.mjs`) that sets both Worker names, and
+with them the private service binding and the compactor's external DO script
+name, plus the bucket. Generated ignored configs are written from the profile;
+do not deploy the raw configs independently.
 
-For the existing `litegit-dev` deployment:
-
-1. Prepare a protected JSON file (mode 0600, outside Git) with `ADMIN_TOKEN`,
-   `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`, and
-   `S3_SECRET_ACCESS_KEY`. Use the existing production values; do not print them.
-2. Run `mise run deploy -- --secrets-file /absolute/path/litegit-secrets.json`.
+1. Prepare a protected JSON file (mode 0600, outside the repository) with
+   `ADMIN_TOKEN`, `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY_ID`, and
+   `S3_SECRET_ACCESS_KEY`. `S3_BUCKET` may be omitted; any value other than the
+   profile's bucket fails. Do not print the values.
+2. Run `mise run deploy -- --profile dev --secrets-file /absolute/path/litegit-secrets.json`.
    This builds Wasm, deploys `litegit-dev-compaction` first with only the five S3
-   secrets, then deploys `litegit-dev` with the private RPC binding. The filtered
-   temporary secrets file is removed. Existing DO data and namespaces are reused.
+   secrets, then deploys `litegit-dev` with the private RPC binding and all six.
+   The filtered per-Worker secret files live in a private temporary directory
+   that is removed afterwards. Existing DO data and namespaces are reused.
    Add `--environment dev` only for a development deployment that should expose
-   the dev-only test hooks.
+   the dev-only test hooks; the `prod` profile refuses it.
 3. Run the remote E2E and journey commands with the existing remote environment.
    No token setup is needed on the private Worker and no public route is added.
 
-If secrets are already configured on both scripts, `mise run deploy` preserves
-those secrets. For a fresh deployment/name, add `--bootstrap`: the task first
-creates the main script/DO namespace without the compactor binding, then deploys
-the compactor and finally the fully bound main script. Example:
-`mise run deploy -- --bootstrap --main-name example-git --compaction-name example-git-compact --secrets-file /absolute/path/secrets.json`.
-This is ordered deployment, not a cross-script atomic rollout. `--plan` prints
-only the names and order without executing deployment commands.
+If secrets are already configured on both dev scripts, omitting `--secrets-file`
+preserves them. The `prod` profile always requires the file. For a fresh
+deployment, add `--bootstrap`: the task first creates the main script/DO
+namespace without the compactor binding, then deploys the compactor and finally
+the fully bound main script. This is ordered deployment, not a cross-script
+atomic rollout. `--plan` validates the inputs and prints the resolved names,
+bindings, bucket, secret key names, and steps without deploying. Production
+deployment and smoke checks are in [dogfooding](dogfood.md#production-deployment).
 
 The private RPC and multi-config type generation follow the
 [Cloudflare service-binding API](https://developers.cloudflare.com/workers/runtime-apis/bindings/service-bindings/rpc/).
@@ -311,8 +313,9 @@ then compacts and clones successfully. Auth/token/restore security checks remain
 green. Logs are `/tmp/litegit-final-merge-*.log`; the journey transcript is
 `worker/.wrangler/journeys/20b5c022-22cc-41e8-b43b-c6bda46ae53e.json`.
 
-For the existing deployment the final command remains
-`mise run deploy -- --secrets-file /absolute/path/litegit-secrets.json`.
+For the existing deployment the final command was
+`mise run deploy -- --secrets-file /absolute/path/litegit-secrets.json`; it now
+also takes `--profile dev`.
 The task deploys the private compactor before the public Worker, applying the v2
 auth migration on the latter. No deployment, push or remote run was performed.
 

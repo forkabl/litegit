@@ -27,11 +27,13 @@
   "durable_objects": {
     "bindings": [
       { "name": "REPOSITORIES", "class_name": "Repository" },
-      { "name": "REPOSITORY_AUTH", "class_name": "RepositoryAuth" }
+      { "name": "REPOSITORY_AUTH", "class_name": "RepositoryAuth" },
+      { "name": "REPOSITORY_DURABILITY", "class_name": "RepositoryDurability" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["Repository"] },
-    { "tag": "v2", "new_sqlite_classes": ["RepositoryAuth"] }
+    { "tag": "v2", "new_sqlite_classes": ["RepositoryAuth"] },
+    { "tag": "v3-durability", "new_sqlite_classes": ["RepositoryDurability"] }
   ]
 }

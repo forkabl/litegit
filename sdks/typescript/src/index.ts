@@ -19,6 +19,8 @@ export type RestoreOperation =
   | RestorePending
   | RestoreFailed
   | RestoreAborted;
+export type MirrorConfig = components["schemas"]["MirrorConfig"];
+export type MirrorStatus = components["schemas"]["MirrorStatus"];
 export type RebuildResult = components["schemas"]["RebuildResult"];
 
 export interface TokenInput {
@@ -130,6 +132,31 @@ export class Litegit {
       params: { path: { id } },
     });
     return ok(data, error, response, "getRepo");
+  }
+
+  async configureMirror(
+    id: string,
+    config: MirrorConfig,
+  ): Promise<MirrorStatus> {
+    const { data, error, response } = await this.raw.PUT(
+      "/api/v1/repos/{id}/mirror",
+      { params: { path: { id } }, body: config },
+    );
+    return ok(data, error, response, "configureMirror");
+  }
+  async mirror(id: string): Promise<MirrorStatus> {
+    const { data, error, response } = await this.raw.GET(
+      "/api/v1/repos/{id}/mirror",
+      { params: { path: { id } } },
+    );
+    return ok(data, error, response, "mirror");
+  }
+  async deleteMirror(id: string): Promise<void> {
+    const { error, response } = await this.raw.DELETE(
+      "/api/v1/repos/{id}/mirror",
+      { params: { path: { id } } },
+    );
+    if (!response.ok) ok(undefined, error, response, "deleteMirror");
   }
 
   async refs(id: string): Promise<Refs> {

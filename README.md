@@ -8,6 +8,8 @@ scale, without organizations, seats, or servers.
 - [What we are building](docs/plan.md)
 - [POC plan](docs/poc.md) and [results](docs/decisions/0002-poc-results.md)
 - [Two-Worker deployment and compaction budgets](docs/stage4-compaction.md#deploy-both-workers)
+- [Dogfooding](docs/dogfood.md): Litegit hosts its own repository, with a
+  read-only GitHub mirror for review and CI
 
 The POC supports Git push/clone/fetch, the agent API and SDK, repository tokens,
 and stored-pack compaction. See [server boundaries](docs/stage1-server.md),
@@ -189,6 +191,17 @@ The write token expires after one hour and is revoked on completion. Remote runs
 retain the unique repository and its packs, since there is no repository-delete
 API. The transcript contains token IDs, never token values.
 
+## Dogfood durability
+
+[GC and bucket recovery](docs/dogfood-durability.md) add daily, bounded pack-file
+collection with a 31-day grace and live-registration checks. Debounced ref/HEAD/
+pack-set snapshots in S3 retain the latest plus daily history for 31 days.
+Admin recovery rebuilds lost repository metadata from those snapshots and packs;
+tokens remain in the separate authorization object. Recovery normally loses at
+most the last few seconds of ref changes, with a longer gap during background
+admission delays or storage failure. `mise run e2e:durability -- --target local`
+exercises deletion races, retention and metadata-loss recovery.
+
 ## Agent API and SDK
 
 [`api/openapi.yaml`](api/openapi.yaml) is the OpenAPI 3.1 contract for the
@@ -231,3 +244,15 @@ remain 401. See [the recovery contract](docs/contract-stage3.md).
 JSON inputs have structural budgets before parsing. Commits allow 1,024 changes,
 a 1 MiB message, and 8 MiB decoded file content in total, within a 12 MiB wire
 limit. Insignificant whitespace is capped at 64 KiB. API responses always use `Cache-Control: no-store`.
+
+## GitHub mirror
+
+The admin mirror API asynchronously sends selected heads and tags to GitHub after
+Git pushes, API commits, and restores. Litegit remains authoritative. Delivery
+runs in the private background Worker using an optional `GITHUB_MIRROR_TOKEN`
+secret, durable retry state, and streamed Rust-generated packs.
+
+See [mirror configuration, status, limits, and E2E](docs/dogfood-mirror.md).
+`mise run e2e:mirror -- --target local` uses an authenticated local Git target.
+
+Dogfood integration and local/remote verification: [results](docs/dogfood-integration.md).

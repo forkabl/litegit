@@ -22,7 +22,12 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { configurations } from "../../worker/scripts/config.mjs";
 import { apiChecks } from "./api.mjs";
+import { deploymentChecks } from "./deploy.mjs";
+import { dogfoodChecks } from "./dogfood.mjs";
+import { durabilityChecks } from "./durability.mjs";
 import { gitChecks } from "./git.mjs";
+import { mirrorChecks } from "./mirror.mjs";
+import { mirrorTarget } from "./mirror-target.mjs";
 import { securityChecks } from "./security.mjs";
 import { stage3 } from "./stage3.mjs";
 import { stage4Checks } from "./stage4.mjs";
@@ -33,8 +38,14 @@ const { values } = parseArgs({
     target: { type: "string" },
     only: { type: "string" },
     journey: { type: "boolean", default: false },
+    smoke: { type: "boolean", default: false },
   },
 });
+assert.ok(
+  !values.smoke ||
+    (values.target === "local" && !values.journey && !values.only),
+  "--smoke requires --target local without --journey or --only",
+);
 assert.ok(
   !values.journey || !values.only,
   "Journey runs all nine steps; omit --only",
@@ -83,6 +94,7 @@ const interrupt = new AbortController();
 let composeStarted = false;
 let baseUrl;
 let slowServer;
+let mirrorFixture;
 let failed = false;
 
 function redact(message) {
@@ -91,6 +103,7 @@ function redact(message) {
     "ADMIN_TOKEN",
     "S3_ACCESS_KEY_ID",
     "S3_SECRET_ACCESS_KEY",
+    "GITHUB_MIRROR_TOKEN",
   ]) {
     if (config[name]) result = result.replaceAll(config[name], "[redacted]");
   }
@@ -177,6 +190,7 @@ async function directS3(
   output,
   query = {},
   timeoutSeconds = 30,
+  bodyFile,
 ) {
   const url = new URL(config.S3_ENDPOINT);
   url.pathname = `${url.pathname.replace(/\/$/, "")}/${encodeURIComponent(config.S3_BUCKET)}/${objectKey.split("/").map(encodeURIComponent).join("/")}`;
@@ -201,6 +215,7 @@ async function directS3(
       method,
       "--output",
       output,
+      ...(bodyFile ? ["--upload-file", bodyFile] : []),
     ],
     { input: options },
   );
@@ -397,6 +412,12 @@ async function startWorker(overrides = {}) {
     ).includes("ADMIN_TOKEN="),
     "Compaction Worker received the admin secret",
   );
+  assert.ok(
+    !(
+      await readFile(new URL(".dev.vars", `file://${generated.main}`), "utf8")
+    ).includes("GITHUB_MIRROR_TOKEN="),
+    "Public Worker received the mirror secret",
+  );
   const port = await availablePort();
   baseUrl = `http://127.0.0.1:${port}`;
   worker = spawn(
@@ -457,6 +478,7 @@ try {
   // Building the pack corpus is slow; skip it when --only excludes those checks.
   const corpus =
     !values.journey &&
+    !values.smoke &&
     (!values.only ||
       "Stage4: 92.7 MiB corpus compaction measurement".startsWith(
         values.only,
@@ -473,7 +495,7 @@ try {
       S3_ACCESS_KEY_ID: `litegit-${randomBytes(8).toString("hex")}`,
       S3_SECRET_ACCESS_KEY: randomBytes(32).toString("hex"),
       // Enables the development-only fault and object-table hooks locally.
-      ENVIRONMENT: "dev",
+      ENVIRONMENT: values.smoke ? "production" : "dev",
     });
     console.log("Starting local S3 and Wrangler...");
     composeStarted = true;
@@ -483,6 +505,21 @@ try {
       await directS3("GET", "", `${scratch}/bucket.xml`);
       return true;
     });
+    if (
+      !values.journey &&
+      !values.smoke &&
+      (!values.only ||
+        values.only.startsWith("Mirror:") ||
+        "Mirror:".startsWith(values.only))
+    ) {
+      config.GITHUB_MIRROR_TOKEN = randomBytes(32).toString("hex");
+      mirrorFixture = await mirrorTarget({
+        scratch,
+        token: config.GITHUB_MIRROR_TOKEN,
+        signal: interrupt.signal,
+      });
+      config.GITHUB_MIRROR_TEST_URL = mirrorFixture.url;
+    }
     await startWorker();
   } else {
     for (const name of [
@@ -498,9 +535,49 @@ try {
     }
     assert.ok(process.env.E2E_BASE_URL, "Missing E2E_BASE_URL");
     baseUrl = process.env.E2E_BASE_URL;
+    if (process.env.E2E_MIRROR_TOKEN)
+      extraSecrets.add(process.env.E2E_MIRROR_TOKEN);
   }
 
-  if (values.journey) {
+  if (values.smoke) {
+    console.log(
+      await command(
+        "mise",
+        ["run", "e2e:smoke", "--", "--target", baseUrl, "--create", "--clone"],
+        { env: { ...process.env, ADMIN_TOKEN: config.ADMIN_TOKEN } },
+      ),
+    );
+    await check(
+      "Smoke: production snapshot and GC execute without dev hooks",
+      async () => {
+        const id = `e2e-${runId}-prod`;
+        assert.equal(
+          (
+            await request("/api/v1/repos", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id }),
+            })
+          ).status,
+          201,
+        );
+        for (const kind of ["snapshot", "gc"]) {
+          const response = await request(`/api/v1/repos/${id}/admin/${kind}`, {
+            method: "POST",
+          });
+          assert.equal(response.status, 202);
+          const { job } = await response.json();
+          await waitFor(`Production ${kind}`, async () => {
+            const status = await (
+              await request(`/api/v1/repos/${id}/admin/${kind}?job=${job.id}`)
+            ).json();
+            if (status.job.error) throw new Error(status.job.error);
+            return status.job.state === "complete";
+          });
+        }
+      },
+    );
+  } else if (values.journey) {
     transcript.base_url = new URL(baseUrl).origin;
     await saveTranscript();
     const { journeyChecks } = await import("./journey.mjs");
@@ -524,6 +601,7 @@ try {
       },
     });
   } else {
+    await deploymentChecks(check);
     const bytes = randomBytes(12 * 1024 * 1024);
     const file = `${scratch}/random.bin`;
     await writeFile(file, bytes);
@@ -1054,6 +1132,34 @@ try {
       s3Xml,
       xmlValues,
     });
+    await durabilityChecks({
+      baseUrl,
+      token: config.ADMIN_TOKEN,
+      runId,
+      scratch,
+      check,
+      request,
+      redact,
+      signal: interrupt.signal,
+      target: values.target,
+      directS3,
+      s3Xml,
+      xmlValues,
+    });
+    await dogfoodChecks({
+      baseUrl,
+      token: config.ADMIN_TOKEN,
+      runId,
+      scratch,
+      check,
+      request,
+      redact,
+      signal: interrupt.signal,
+      target: values.target,
+      directS3,
+      s3Xml,
+      xmlValues,
+    });
     await securityChecks({
       baseUrl: () => baseUrl,
       adminToken: config.ADMIN_TOKEN,
@@ -1069,6 +1175,25 @@ try {
         await stopWorker();
         await startWorker();
       },
+    });
+    await mirrorChecks({
+      baseUrl,
+      token: config.ADMIN_TOKEN,
+      runId,
+      scratch,
+      check,
+      request,
+      redact,
+      signal: interrupt.signal,
+      waitFor,
+      restartWorker: async () => {
+        await stopWorker();
+        await startWorker();
+        return baseUrl;
+      },
+      fixture: mirrorFixture,
+      mirrorUrl: mirrorFixture?.url ?? process.env.E2E_MIRROR_URL,
+      mirrorToken: config.GITHUB_MIRROR_TOKEN ?? process.env.E2E_MIRROR_TOKEN,
     });
     await apiChecks({
       baseUrl,
@@ -1088,6 +1213,7 @@ try {
 } finally {
   cleaningUp = true;
   await stopWorker();
+  await mirrorFixture?.stop();
   if (slowServer) {
     slowServer.closeAllConnections();
     await new Promise((resolveClose) => slowServer.close(resolveClose));
