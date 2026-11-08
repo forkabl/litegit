@@ -1,5 +1,12 @@
 # Litegit
 
+> [!IMPORTANT]
+> **The GitHub copy of this repository is a read-only mirror.** The source of
+> truth is Litegit at `https://litegit.arhmjn.workers.dev/litegit.git`. Push
+> branches there. Pull requests and CI run on GitHub, and a pull request is
+> merged by pushing to Litegit `main`. Anything pushed or merged on GitHub is
+> overwritten by the mirror. See [dogfooding](docs/dogfood.md).
+
 Self-hosted Git on Cloudflare Workers and Durable Objects, with packs in any
 S3-compatible bucket (R2 by default). Deploy it into your own account with one
 command and use it with ordinary Git clients and an agent API. Built for agent
