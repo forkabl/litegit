@@ -75,8 +75,22 @@ export async function configurations({
     config.$schema = resolve(root, "node_modules/wrangler/config-schema.json");
     const pinned = vars?.ENVIRONMENT ?? environment;
     if (pinned) config.vars = { ...config.vars, ENVIRONMENT: pinned };
+    if (config.vars?.ENVIRONMENT === "production")
+      config.observability = {
+        ...config.observability,
+        enabled: true,
+        traces: {
+          ...config.observability?.traces,
+          enabled: true,
+          head_sampling_rate:
+            config.observability?.traces?.head_sampling_rate ?? 0.01,
+        },
+      };
     if (vars?.GITHUB_MIRROR_TEST_URL && pinned === "dev")
-      config.vars = { ...config.vars, GITHUB_MIRROR_TEST_URL: vars.GITHUB_MIRROR_TEST_URL };
+      config.vars = {
+        ...config.vars,
+        GITHUB_MIRROR_TEST_URL: vars.GITHUB_MIRROR_TEST_URL,
+      };
     const path = resolve(directory, role, "wrangler.json");
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, `${JSON.stringify(config, null, 2)}\n`);
@@ -102,7 +116,12 @@ export async function configurations({
     names: { main: main.name, compaction: compaction.name },
     secrets: {
       main: main.secrets?.required ?? [],
-      compaction: [...new Set([...(compaction.secrets?.required ?? []), "GITHUB_MIRROR_TOKEN"])],
+      compaction: [
+        ...new Set([
+          ...(compaction.secrets?.required ?? []),
+          "GITHUB_MIRROR_TOKEN",
+        ]),
+      ],
     },
   };
 }

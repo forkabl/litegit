@@ -1119,16 +1119,9 @@ export class Repository extends DurableObject<Env> {
     if (!(await this.mirrorLeaseValid(id, generation)))
       throw new Error("mirror_stale");
     const rows = await this.lookupObjectLocations(oids);
-    // On the durability branch these RPCs pin outside PITR. Without that
-    // module there is no GC, so immutable stored packs cannot be deleted.
-    const durable = this as Repository &
-      Partial<{
-        pinDurabilityPacks(owner: string, ids: string[]): Promise<unknown>;
-      }>;
-    if (durable.pinDurabilityPacks)
-      await durable.pinDurabilityPacks(`mirror:${id}`, [
-        ...new Set(rows.flatMap((row) => (row ? [row.packId] : []))),
-      ]);
+    await this.pinDurabilityPacks(`mirror:${id}`, [
+      ...new Set(rows.flatMap((row) => (row ? [row.packId] : []))),
+    ]);
     if (!(await this.auth().checkMirrorLease(id, generation))) {
       await this.releaseMirrorPins(id);
       throw new Error("mirror_stale");
@@ -1136,10 +1129,7 @@ export class Repository extends DurableObject<Env> {
     return rows;
   }
   private async releaseMirrorPins(id: string) {
-    const durable = this as Repository &
-      Partial<{ releaseDurabilityPins(owner: string): Promise<unknown> }>;
-    if (durable.releaseDurabilityPins)
-      await durable.releaseDurabilityPins(`mirror:${id}`);
+    await this.releaseDurabilityPins(`mirror:${id}`);
   }
   async finishMirror(id: string, result: MirrorResult) {
     await this.releaseMirrorPins(id);
@@ -1819,6 +1809,16 @@ export class Repository extends DurableObject<Env> {
   }
   async durabilityStatus(id?: string) {
     return this.durability().status(id);
+  }
+  async inspectDurabilityForTest(ids: string[]) {
+    this.requireDev();
+    await this.refreshFence();
+    return this.durability().inspectForTest(ids);
+  }
+  async restartDurabilityForTest() {
+    this.requireDev();
+    await this.refreshFence();
+    await this.durability().restartForTest();
   }
   async requestBucketRecovery(repository: string) {
     if (

@@ -79,11 +79,11 @@ S3 retries and control RPCs within the 10,000-subrequest budget. The overall
 five-minute timeout cancels and drains reads before releasing pack pins. A
 15-minute durable lease prevents overlap across retries or isolate loss.
 
-After the durability branch is integrated, every object lookup pins its source
+Every object lookup pins its source
 pack through `pinDurabilityPacks("mirror:<run-id>", ids)` before returning ranges.
 Completion releases pins only after all I/O is closed. Expired crash leases reap
-pins even if the mirror was disabled. The mirror-only branch has no GC; the same
-hooks activate automatically when the durability methods are present.
+pins even if the mirror was disabled. The integrated reader always calls the durability pin methods; there is no
+optional fallback around GC protection.
 
 Failures back off from two seconds to five minutes. The status contains
 `desired_ref_version`, `last_mirrored_ref_version`, `lag`, `state`, `last_error`,
@@ -115,15 +115,15 @@ Remote E2E uses the usual Worker/S3 variables plus `E2E_MIRROR_URL` and
 have the matching `GITHUB_MIRROR_TOKEN`. Use an empty, disposable target, never
 the real source or production mirror. GitHub URLs work directly; another host
 needs the explicit dev URL var on both Workers. Outage, credential, early
-response, ref-policy, barrier, and checkpoint cases are honestly skipped remotely. The suite disables
-its mirror at the end and leaves the throwaway target's refs for inspection.
+response, ref-policy, barrier, and checkpoint cases are honestly skipped remotely.
+The suite disables its mirror at the end and leaves the throwaway target's refs for inspection.
 
 ## Integration with durability
 
 Migration 8 is reserved for the mirror; durability uses 7. Missing schema versions
-are applied individually so these branches can merge in either order. When
-merging durability's `durableMutation` wrapper, run the mirror `changed` hook
-after its final monotonic `ref_version` stamp, inside the same transaction, for
-actual ref changes only. Compaction-only stamps must not enqueue a mirror run.
-Keep the restore/recovery hook after the restored state receives its new stamp.
-Keep the private Worker's durability binding when combining config generators.
+are applied individually so these branches can merge in either order. The integrated
+`durableMutation` wrapper records mirror changes after its final monotonic
+`ref_version` stamp, inside the same transaction, for actual ref changes only.
+Compaction-only stamps do not enqueue mirror work. Restore/recovery schedules
+reconciliation after the new stamp. Both deployment profiles include the private
+Worker's external durability binding.

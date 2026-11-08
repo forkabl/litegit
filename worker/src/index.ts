@@ -108,15 +108,25 @@ const handler = {
     }
 
     const durabilityHook =
-      /^\/_diag\/repos\/([a-z0-9-]{1,64})\/durability\/(wipe|reregister|forget-retirement)$/.exec(
+      /^\/_diag\/repos\/([a-z0-9-]{1,64})\/durability\/(wipe|reregister|forget-retirement|state|restart)$/.exec(
         pathname,
       );
     if (durabilityHook?.[1]) {
       if (!devHooksEnabled(env))
         return jsonError(404, "not_found", "Not found");
-      if (request.method !== "POST") return methodNotAllowed("POST");
       const repo = env.REPOSITORIES.getByName(durabilityHook[1]);
-      if (durabilityHook[2] === "wipe") await repo.wipeForBucketRecovery();
+      if (durabilityHook[2] === "state") {
+        if (request.method !== "GET") return methodNotAllowed("GET");
+        return Response.json(
+          await repo.inspectDurabilityForTest(
+            new URL(request.url).searchParams.getAll("pack"),
+          ),
+        );
+      }
+      if (request.method !== "POST") return methodNotAllowed("POST");
+      if (durabilityHook[2] === "restart")
+        await repo.restartDurabilityForTest();
+      else if (durabilityHook[2] === "wipe") await repo.wipeForBucketRecovery();
       else {
         const body = await jsonBody(request, { fields: ["pack"] });
         if (typeof body.pack !== "string")

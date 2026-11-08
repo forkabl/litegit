@@ -22,6 +22,8 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { configurations } from "../../worker/scripts/config.mjs";
 import { apiChecks } from "./api.mjs";
+import { deploymentChecks } from "./deploy.mjs";
+import { dogfoodChecks } from "./dogfood.mjs";
 import { durabilityChecks } from "./durability.mjs";
 import { gitChecks } from "./git.mjs";
 import { mirrorChecks } from "./mirror.mjs";
@@ -36,8 +38,14 @@ const { values } = parseArgs({
     target: { type: "string" },
     only: { type: "string" },
     journey: { type: "boolean", default: false },
+    smoke: { type: "boolean", default: false },
   },
 });
+assert.ok(
+  !values.smoke ||
+    (values.target === "local" && !values.journey && !values.only),
+  "--smoke requires --target local without --journey or --only",
+);
 assert.ok(
   !values.journey || !values.only,
   "Journey runs all nine steps; omit --only",
@@ -470,6 +478,7 @@ try {
   // Building the pack corpus is slow; skip it when --only excludes those checks.
   const corpus =
     !values.journey &&
+    !values.smoke &&
     (!values.only ||
       "Stage4: 92.7 MiB corpus compaction measurement".startsWith(
         values.only,
@@ -486,7 +495,7 @@ try {
       S3_ACCESS_KEY_ID: `litegit-${randomBytes(8).toString("hex")}`,
       S3_SECRET_ACCESS_KEY: randomBytes(32).toString("hex"),
       // Enables the development-only fault and object-table hooks locally.
-      ENVIRONMENT: "dev",
+      ENVIRONMENT: values.smoke ? "production" : "dev",
     });
     console.log("Starting local S3 and Wrangler...");
     composeStarted = true;
@@ -498,6 +507,7 @@ try {
     });
     if (
       !values.journey &&
+      !values.smoke &&
       (!values.only ||
         values.only.startsWith("Mirror:") ||
         "Mirror:".startsWith(values.only))
@@ -529,7 +539,45 @@ try {
       extraSecrets.add(process.env.E2E_MIRROR_TOKEN);
   }
 
-  if (values.journey) {
+  if (values.smoke) {
+    console.log(
+      await command(
+        "mise",
+        ["run", "e2e:smoke", "--", "--target", baseUrl, "--create", "--clone"],
+        { env: { ...process.env, ADMIN_TOKEN: config.ADMIN_TOKEN } },
+      ),
+    );
+    await check(
+      "Smoke: production snapshot and GC execute without dev hooks",
+      async () => {
+        const id = `e2e-${runId}-prod`;
+        assert.equal(
+          (
+            await request("/api/v1/repos", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id }),
+            })
+          ).status,
+          201,
+        );
+        for (const kind of ["snapshot", "gc"]) {
+          const response = await request(`/api/v1/repos/${id}/admin/${kind}`, {
+            method: "POST",
+          });
+          assert.equal(response.status, 202);
+          const { job } = await response.json();
+          await waitFor(`Production ${kind}`, async () => {
+            const status = await (
+              await request(`/api/v1/repos/${id}/admin/${kind}?job=${job.id}`)
+            ).json();
+            if (status.job.error) throw new Error(status.job.error);
+            return status.job.state === "complete";
+          });
+        }
+      },
+    );
+  } else if (values.journey) {
     transcript.base_url = new URL(baseUrl).origin;
     await saveTranscript();
     const { journeyChecks } = await import("./journey.mjs");
@@ -553,6 +601,7 @@ try {
       },
     });
   } else {
+    await deploymentChecks(check);
     const bytes = randomBytes(12 * 1024 * 1024);
     const file = `${scratch}/random.bin`;
     await writeFile(file, bytes);
@@ -1084,6 +1133,20 @@ try {
       xmlValues,
     });
     await durabilityChecks({
+      baseUrl,
+      token: config.ADMIN_TOKEN,
+      runId,
+      scratch,
+      check,
+      request,
+      redact,
+      signal: interrupt.signal,
+      target: values.target,
+      directS3,
+      s3Xml,
+      xmlValues,
+    });
+    await dogfoodChecks({
       baseUrl,
       token: config.ADMIN_TOKEN,
       runId,

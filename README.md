@@ -254,3 +254,5 @@ secret, durable retry state, and streamed Rust-generated packs.
 
 See [mirror configuration, status, limits, and E2E](docs/dogfood-mirror.md).
 `mise run e2e:mirror -- --target local` uses an authenticated local Git target.
+
+Dogfood integration and local/remote verification: [results](docs/dogfood-integration.md).

@@ -7,7 +7,12 @@ import { join } from "node:path";
 
 /** An actual Git receive-pack, behind a streaming CGI adapter and Basic auth.
  * Controls are in-process only, never an HTTP administration endpoint. */
-export async function mirrorTarget({ scratch, token, signal }) {
+export async function mirrorTarget({
+  scratch,
+  token,
+  signal,
+  hostileErrors = true,
+}) {
   const root = join(scratch, "mirror-target");
   await mkdir(join(root, "home", "hooks"), { recursive: true });
   const repo = join(root, "target.git");
@@ -71,7 +76,9 @@ export async function mirrorTarget({ scratch, token, signal }) {
       response.writeHead(401, {
         "WWW-Authenticate": 'Basic realm="mirror-fixture"',
       });
-      response.end(`Rejected credential: ${token}`);
+      response.end(
+        hostileErrors ? `Rejected credential: ${token}` : "Unauthorized",
+      );
       request.resume();
       return;
     }
@@ -92,7 +99,7 @@ export async function mirrorTarget({ scratch, token, signal }) {
     if (receiving && rejectNext) {
       rejectNext = false;
       response.writeHead(503);
-      response.end(token);
+      response.end(hostileErrors ? token : "Temporarily unavailable");
       request.resume();
       return;
     }

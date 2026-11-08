@@ -125,3 +125,13 @@ run = "node worker/scripts/migrate.mjs"
 [tasks."e2e:smoke"]
 description = "Smoke-check a deployed Worker: health, auth rejection, and a read-only ls-remote"
 run = "node tests/e2e/smoke.mjs"
+
+[tasks."e2e:smoke:local"]
+description = "Start an isolated production-mode local stack and run the smoke check"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --target local --smoke"]
+
+[tasks."e2e:dogfood"]
+description = "Verify listing pagination, alarm restarts and real remote PITR retention"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Dogfood:"]

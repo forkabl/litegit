@@ -26,6 +26,10 @@ binding, and the bucket:
 | `dev` | `litegit-dev`, `litegit-dev-compaction` | `litegit-dev` | `production`, or `dev` with `--environment dev` |
 | `prod` | `litegit`, `litegit-compaction` | `litegit-prod` | Always `production`; `--environment dev` is refused |
 
+Production-mode configurations enable Worker logs and sampled traces on both
+scripts. The deployment plan includes these settings, every binding, and every
+class migration.
+
 The secrets file is a JSON object with the keys the Worker configs declare
 (`ADMIN_TOKEN`, `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY_ID`,
 `S3_SECRET_ACCESS_KEY`). `S3_BUCKET` may be omitted: the profile sets it, and any
@@ -41,13 +45,17 @@ npm exec --prefix worker -- wrangler r2 bucket lifecycle add litegit-prod abort-
 # R2 API token: Object Read & Write, litegit-prod only.
 
 dir=$(mktemp -d) && chmod 700 "$dir"
-(umask 077 && jq -n \
-  --arg admin "$LITEGIT_PROD_ADMIN_TOKEN" \
-  --arg id "$LITEGIT_PROD_R2_ACCESS_KEY_ID" \
-  --arg secret "$LITEGIT_PROD_R2_SECRET_ACCESS_KEY" \
-  '{ADMIN_TOKEN: $admin, S3_ENDPOINT: "https://<account_id>.r2.cloudflarestorage.com",
-    S3_REGION: "auto", S3_ACCESS_KEY_ID: $id, S3_SECRET_ACCESS_KEY: $secret}' \
-  > "$dir/secrets.json")
+LITEGIT_SECRETS_FILE="$dir/secrets.json" node --input-type=module <<'NODE'
+import { writeFileSync } from "node:fs";
+writeFileSync(process.env.LITEGIT_SECRETS_FILE, JSON.stringify({
+  ADMIN_TOKEN: process.env.LITEGIT_PROD_ADMIN_TOKEN,
+  S3_ENDPOINT: "https://<account_id>.r2.cloudflarestorage.com",
+  S3_REGION: "auto",
+  S3_ACCESS_KEY_ID: process.env.LITEGIT_PROD_R2_ACCESS_KEY_ID,
+  S3_SECRET_ACCESS_KEY: process.env.LITEGIT_PROD_R2_SECRET_ACCESS_KEY,
+  ...(process.env.GITHUB_MIRROR_TOKEN ? { GITHUB_MIRROR_TOKEN: process.env.GITHUB_MIRROR_TOKEN } : {}),
+}), { mode: 0o600, flag: "wx" });
+NODE
 mise run deploy -- --profile prod --secrets-file "$dir/secrets.json" --plan   # names, bindings, bucket, key names
 mise run deploy -- --profile prod --secrets-file "$dir/secrets.json" --bootstrap   # first deploy only
 rm -rf "$dir"
@@ -93,7 +101,8 @@ LITEGIT_TOKEN=<any token of the repo> mise run e2e:smoke -- --target "$LITEGIT" 
      "$LITEGIT/api/v1/repos/litegit/tokens" | jq -r .token | pbcopy
    ```
 
-2. Copy the full history from GitHub and verify it (see [Migration](#migration)).
+2. Copy the full history from GitHub and verify it (see [Migration](#migration)),
+   then [configure the mirror](dogfood-mirror.md#configuration) for both heads and tags.
 3. Store the token in the macOS keychain through Git's credential helper:
 
    ```sh

@@ -221,6 +221,19 @@ try {
         ? "Dev hooks are not enabled"
         : "Dev hooks are enabled on this deployment",
     );
+    if (!values["dev-hooks"])
+      for (const [suffix, method] of [
+        ["state", "GET"],
+        ["restart", "POST"],
+      ]) {
+        const check = await call(
+          `/_diag/repos/${repo}/durability/${suffix}`,
+          adminToken,
+          { method },
+        );
+        await check.body?.cancel();
+        assert.equal(check.status, 404, "Durability dev hook exposed");
+      }
     if (values["dev-hooks"]) return "enabled, as expected with --dev-hooks";
   });
 

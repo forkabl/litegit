@@ -7,12 +7,40 @@ import {
   type DeleteCandidate,
   type DurabilityJob,
   type MutationStamp,
+  packId,
   RETENTION,
   SNAPSHOT_DELAY,
 } from "./types";
 
 /** Outside Repository PITR: losing metadata cannot rewind retirement clocks. */
 export class RepositoryDurability extends DurableObject<Env> {
+  private readonly session = crypto.randomUUID();
+  async inspectForTest(ids: string[]) {
+    if (!devHooksEnabled(this.env)) throw new Error("dev_hooks_disabled");
+    if (ids.length > 128 || ids.some((id) => !packId(id)))
+      throw new Error("Invalid pack IDs");
+    return {
+      session: this.session,
+      sequence: this.identity()?.sequence ?? 0,
+      packs: ids.flatMap((id) =>
+        this.ctx.storage.sql
+          .exec<{
+            id: string;
+            state: string;
+            unreferenced: number | null;
+            version: number;
+          }>(
+            "SELECT id,state,unreferenced,version FROM durability_packs WHERE id=?",
+            id,
+          )
+          .toArray(),
+      ),
+    };
+  }
+  async restartForTest() {
+    if (!devHooksEnabled(this.env)) throw new Error("dev_hooks_disabled");
+    this.ctx.abort("Test durability restart");
+  }
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS durability_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), repository TEXT NOT NULL, sequence INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0, latest INTEGER NOT NULL DEFAULT 0, dirty INTEGER NOT NULL DEFAULT 0, snapshot_due INTEGER NOT NULL DEFAULT 0, gc_due INTEGER NOT NULL DEFAULT 0, cursor TEXT NOT NULL DEFAULT '',gc_floor INTEGER NOT NULL DEFAULT 0);

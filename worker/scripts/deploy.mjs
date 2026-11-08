@@ -49,10 +49,18 @@ async function readSecrets(path, keys, bucket) {
       `S3_BUCKET must be ${bucket} for profile ${values.profile}, or omitted`,
     );
   const resolved = { ...secrets, S3_BUCKET: bucket };
-  const required = keys.filter(key => key !== "GITHUB_MIRROR_TOKEN");
-  const missing = required.filter(key => typeof resolved[key] !== "string" || !resolved[key]);
-  if (resolved.GITHUB_MIRROR_TOKEN !== undefined && (typeof resolved.GITHUB_MIRROR_TOKEN !== "string" || !/^[\x21-\x7e]{1,512}$/.test(resolved.GITHUB_MIRROR_TOKEN)))
-    throw new Error("GITHUB_MIRROR_TOKEN must be a nonempty printable ASCII string");
+  const required = keys.filter((key) => key !== "GITHUB_MIRROR_TOKEN");
+  const missing = required.filter(
+    (key) => typeof resolved[key] !== "string" || !resolved[key],
+  );
+  if (
+    resolved.GITHUB_MIRROR_TOKEN !== undefined &&
+    (typeof resolved.GITHUB_MIRROR_TOKEN !== "string" ||
+      !/^[\x21-\x7e]{1,512}$/.test(resolved.GITHUB_MIRROR_TOKEN))
+  )
+    throw new Error(
+      "GITHUB_MIRROR_TOKEN must be a nonempty printable ASCII string",
+    );
   if (missing.length) throw new Error(`Missing secrets: ${missing.join(", ")}`);
   if (
     keys.includes("ADMIN_TOKEN") &&
@@ -100,16 +108,38 @@ async function deploy() {
     );
   const mirrorTestUrl = values["mirror-test-url"];
   if (mirrorTestUrl) {
-    if (values.profile !== "dev" || environment !== "dev") throw new Error("--mirror-test-url requires --profile dev --environment dev");
+    if (values.profile !== "dev" || environment !== "dev")
+      throw new Error(
+        "--mirror-test-url requires --profile dev --environment dev",
+      );
     let url;
-    try { url = new URL(mirrorTestUrl); } catch {}
-    if (!url || url.protocol !== "https:" || url.username || url.password || url.search || url.hash || !url.pathname.endsWith(".git")) throw new Error("--mirror-test-url must be a credential-free HTTPS .git URL");
+    try {
+      url = new URL(mirrorTestUrl);
+    } catch {}
+    if (
+      url?.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      !url.pathname.endsWith(".git")
+    )
+      throw new Error(
+        "--mirror-test-url must be a credential-free HTTPS .git URL",
+      );
   }
   const config = await configurations({
     mainName: profile.mainName,
     compactionName: profile.compactionName,
     environment,
-    ...(mirrorTestUrl ? {vars: {ENVIRONMENT: environment, GITHUB_MIRROR_TEST_URL: mirrorTestUrl}} : {}),
+    ...(mirrorTestUrl
+      ? {
+          vars: {
+            ENVIRONMENT: environment,
+            GITHUB_MIRROR_TEST_URL: mirrorTestUrl,
+          },
+        }
+      : {}),
   });
   const main = JSON.parse(await readFile(config.main, "utf8"));
   const compaction = JSON.parse(await readFile(config.compaction, "utf8"));
@@ -120,8 +150,19 @@ async function deploy() {
   if (
     binding?.service !== profile.compactionName ||
     external?.script_name !== profile.mainName ||
-    compaction.durable_objects.bindings.some(b => b.script_name !== profile.mainName || !main.durable_objects.bindings.some(local => local.name === b.name && local.class_name === b.class_name)) ||
-    main.durable_objects.bindings.some(b => !main.migrations.some(m => m.new_sqlite_classes?.includes(b.class_name))) ||
+    compaction.durable_objects.bindings.some(
+      (b) =>
+        b.script_name !== profile.mainName ||
+        !main.durable_objects.bindings.some(
+          (local) => local.name === b.name && local.class_name === b.class_name,
+        ),
+    ) ||
+    main.durable_objects.bindings.some(
+      (b) =>
+        !main.migrations.some((m) =>
+          m.new_sqlite_classes?.includes(b.class_name),
+        ),
+    ) ||
     main.vars.ENVIRONMENT !== environment ||
     compaction.vars.ENVIRONMENT !== environment
   )
@@ -147,10 +188,24 @@ async function deploy() {
           workers: config.names,
           bindings: {
             [`${config.names.main} COMPACTION_WORKER`]: `${binding.service} (${binding.entrypoint})`,
-            ...Object.fromEntries(main.durable_objects.bindings.map(b => [`${config.names.main} ${b.name}`, b.class_name])),
-            ...Object.fromEntries(compaction.durable_objects.bindings.map(b => [`${config.names.compaction} ${b.name}`, `${b.class_name} in ${b.script_name}`])),
+            ...Object.fromEntries(
+              main.durable_objects.bindings.map((b) => [
+                `${config.names.main} ${b.name}`,
+                b.class_name,
+              ]),
+            ),
+            ...Object.fromEntries(
+              compaction.durable_objects.bindings.map((b) => [
+                `${config.names.compaction} ${b.name}`,
+                `${b.class_name} in ${b.script_name}`,
+              ]),
+            ),
           },
           migrations: main.migrations,
+          observability: {
+            [config.names.main]: main.observability,
+            [config.names.compaction]: compaction.observability,
+          },
           bucket: profile.bucket,
           secrets: secrets
             ? {
@@ -179,7 +234,9 @@ async function deploy() {
           files[role],
           JSON.stringify(
             Object.fromEntries(
-              config.secrets[role].filter(key => secrets[key] !== undefined).map((key) => [key, secrets[key]]),
+              config.secrets[role]
+                .filter((key) => secrets[key] !== undefined)
+                .map((key) => [key, secrets[key]]),
             ),
           ),
           { mode: 0o600 },
