@@ -340,9 +340,12 @@ export async function cliChecks({
         new RegExp(`Stored in Git's credential helper for ${origin.origin}`),
       );
       const line = (await readFile(store, "utf8")).trim();
+      // Local targets use http with an explicit port; deployed ones use https
+      // without one. git-credential-store percent-encodes the port separator.
+      const host = origin.hostname.replaceAll(".", "\\.");
+      const port = origin.port ? `(?:%3a|:)${origin.port}` : "";
       const match = new RegExp(
-        // git-credential-store percent-encodes the port separator.
-        `^http://litegit:(lgt_[0-9a-f]{16}_[A-Za-z0-9_-]{43})@${origin.hostname}(?:%3a|:)${origin.port}$`,
+        `^${origin.protocol}//litegit:(lgt_[0-9a-f]{16}_[A-Za-z0-9_-]{43})@${host}${port}$`,
       ).exec(line);
       assert.ok(match, "Credential helper did not receive the token");
       // Plain Git, with no askpass, now authenticates through the helper alone.
@@ -362,7 +365,7 @@ export async function cliChecks({
       );
       assert.equal(json.token, undefined);
       assert.deepEqual(json.credential, {
-        protocol: "http",
+        protocol: origin.protocol.replace(/:$/, ""),
         host: origin.host,
         username: "litegit",
       });
