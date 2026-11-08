@@ -15,6 +15,7 @@ import {
 import { S3Client } from "./s3";
 import { storageProbe } from "./s3-probe";
 
+export { RepositoryDurability } from "./durability/ledger";
 export { Repository } from "./repository";
 export { RepositoryAuth } from "./repository-auth";
 
@@ -106,6 +107,26 @@ const handler = {
       return Response.json(await repo.securityState());
     }
 
+    const durabilityHook =
+      /^\/_diag\/repos\/([a-z0-9-]{1,64})\/durability\/(wipe|reregister|forget-retirement)$/.exec(
+        pathname,
+      );
+    if (durabilityHook?.[1]) {
+      if (!devHooksEnabled(env))
+        return jsonError(404, "not_found", "Not found");
+      if (request.method !== "POST") return methodNotAllowed("POST");
+      const repo = env.REPOSITORIES.getByName(durabilityHook[1]);
+      if (durabilityHook[2] === "wipe") await repo.wipeForBucketRecovery();
+      else {
+        const body = await jsonBody(request, { fields: ["pack"] });
+        if (typeof body.pack !== "string")
+          return jsonError(400, "invalid_request", "Pack ID required");
+        if (durabilityHook[2] === "forget-retirement")
+          await repo.forgetRetirementForTest(body.pack);
+        else await repo.reregisterDurabilityPack(body.pack);
+      }
+      return Response.json({ ok: true });
+    }
     if (pathname.startsWith("/_diag/io/")) {
       if (!devHooksEnabled(env))
         return jsonError(404, "not_found", "Not found");

@@ -27,6 +27,11 @@
         "name": "REPOSITORIES",
         "class_name": "Repository",
         "script_name": "litegit-dev"
+      },
+      {
+        "name": "REPOSITORY_DURABILITY",
+        "class_name": "RepositoryDurability",
+        "script_name": "litegit-dev"
       }
     ]
   },

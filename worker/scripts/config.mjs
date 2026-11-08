@@ -34,6 +34,11 @@ export async function configurations({
   ];
   compaction.durable_objects.bindings = [
     { name: "REPOSITORIES", class_name: "Repository", script_name: main.name },
+    {
+      name: "REPOSITORY_DURABILITY",
+      class_name: "RepositoryDurability",
+      script_name: main.name,
+    },
   ];
   const paths = [];
   for (const [role, config] of [
