@@ -96,7 +96,4 @@ removed. No production deployment, production migration, or Git push of this
 branch was performed. GitHub-specific PAT permissions, rulesets, PR transitions,
 and Actions behavior remain production setup checks.
 
-Evidence logs are `/tmp/litegit-dogfood-final-*.log`. Local and remote journey
-transcripts are under ignored `worker/.wrangler/journeys/`, with run IDs
-`05b90a80-5a25-4060-83bc-5312dbd969d0` and
-`a4ae7e2d-49ec-4234-b205-35ed21a5c0b5`.
+Evidence logs and journey transcripts were temporary and are not kept.

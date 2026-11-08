@@ -246,9 +246,8 @@ Every run has zero failures and zero skips. The focused Stage 4 corpus measureme
 still produces the Git-identical index: 90,202 objects, four packs to one,
 70.44 MiB of slice input/output, 49 S3 calls, 74.29 MiB read, 28.13 MiB Wasm,
 693 ms merge, 738 ms DO swap, 1,505 ms combined wall, and 4,026 ms end-to-end.
-No remote run or deployment was performed. Validation logs are
-`/tmp/litegit-poc-final-*.log`; the journey transcript is under
-`worker/.wrangler/journeys/ffbf5787-81a5-4361-902a-c14a0f9eebcc.json`.
+No remote run or deployment was performed. Validation logs and the journey
+transcript were temporary and are not kept.
 
 ## Hardening validation (2026-11-08)
 
@@ -283,9 +282,8 @@ Wasm, 82.63 MiB combined reservation, 986 ms merge, 690 ms DO swap,
 The generated index remains byte-identical to Git. Header preflight accounts for
 the additional source pass; shallow selection prevents cumulative chain growth.
 
-Validation logs: `/tmp/litegit-stage4-hardening-*.log`. The final journey transcript
-is `worker/.wrangler/journeys/3af74e74-cb63-4536-96d3-a3a7756fe1ef.json`.
-No new unit tests, push, deployment, or remote test was performed. The fixture
+Validation logs and the final journey transcript were temporary and are not
+kept. No new unit tests, push, deployment, or remote test was performed. The fixture
 builder now disables detached Git maintenance after a reproduced temporary-file
 write failure during repeated corpus preparation.
 
@@ -310,8 +308,7 @@ passed 9/9, with zero failures or skips. The suite performs real compaction with
 development hooks disabled, then holds another compaction across a simulated
 restore and verifies that the old claim cannot swap its packs. A fresh generation
 then compacts and clones successfully. Auth/token/restore security checks remain
-green. Logs are `/tmp/litegit-final-merge-*.log`; the journey transcript is
-`worker/.wrangler/journeys/20b5c022-22cc-41e8-b43b-c6bda46ae53e.json`.
+green. Logs and the journey transcript were temporary and are not kept.
 
 For the existing deployment the final command was
 `mise run deploy -- --secrets-file /absolute/path/litegit-secrets.json`; it now
@@ -393,10 +390,7 @@ suites. The final compactor version's tail recorded 84 calls, all `ok`, with
 durations from 223 ms to 11,858 ms including the large corpus. No failed range,
 host-close fatal, or header timeout recurred in the two final runs.
 
-Evidence is under `/tmp/litegit-remote-debug.j5eWTu/`: `baseline-stage4.log`,
-`baseline-full.log`, `direct-r2.log`, sanitized `tail-main.log` and
-`tail-compaction.log`, `rpc-lifetimes.json`, `final-full-1.log`,
-`final-full-2.log`, and `final-journey.log`. The final journey transcript is
-`worker/.wrangler/journeys/64b9b2b3-f80a-4973-8554-65d683771ea2.json`.
+The evidence logs (baseline and final suites, direct R2 probes, sanitized
+Worker tails, and RPC lifetimes) were temporary and are not kept.
 Both tail sessions were closed after validation. The user's detailed range and
 side-band diagnostics, plus the dev-deployment option, were preserved.
