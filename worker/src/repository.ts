@@ -10,6 +10,12 @@ import {
   sourceFingerprint,
 } from "./compaction-policy";
 import { devHooksEnabled } from "./dev";
+import type {
+  BucketSnapshot,
+  DeleteCandidate,
+  MutationStamp,
+  RecoveryReceipt,
+} from "./durability/types";
 import {
   MAX_NEGOTIATION_IDS,
   MAX_REF_UPDATES,
@@ -70,6 +76,8 @@ const MIGRATIONS = [
    CREATE TABLE clone_pack (singleton INTEGER PRIMARY KEY CHECK(singleton=1), pack_id TEXT NOT NULL, ref_version INTEGER NOT NULL);`,
   `CREATE TABLE compaction_failures (source_set TEXT PRIMARY KEY, job_id TEXT NOT NULL, retry_at INTEGER NOT NULL, error TEXT NOT NULL);
    UPDATE compaction_jobs SET payload=json_remove(json_set(payload,'$.tipCount',json_array_length(payload,'$.tips')),'$.tips') WHERE json_type(payload,'$.tips')='array';`,
+  `CREATE TABLE durability_write_intents(id TEXT PRIMARY KEY,session TEXT NOT NULL,expires INTEGER NOT NULL);
+    CREATE TABLE durability_recovery_rows(job TEXT NOT NULL,pack_id TEXT NOT NULL,oid TEXT NOT NULL,offset INTEGER NOT NULL,end_offset INTEGER NOT NULL,type TEXT NOT NULL,tag_target TEXT,PRIMARY KEY(job,pack_id,oid));`,
 ];
 
 /** The 201 body of an API commit, stored for replays and operation lookups. */
@@ -96,6 +104,11 @@ const DEV_FAULTS = new Set([
   "api_release",
   "api_mark_before_body",
   "push_pause_before_commit",
+  "gc_pause_before_delete",
+  "gc_release",
+  "gc_fail_after_delete",
+  "recover_lost_install_reply",
+  "recover_after_release",
   "push_release",
   "compact_null_dispatch",
   "compact_unique_limit",
@@ -140,6 +153,8 @@ const RESTORE_TEST_TABLES = [
   "compaction_rows",
   "clone_pack",
   "compaction_failures",
+  "durability_write_intents",
+  "durability_recovery_rows",
 ] as const;
 
 export class Repository extends DurableObject<Env> {
@@ -193,6 +208,11 @@ export class Repository extends DurableObject<Env> {
           sql.exec("INSERT INTO schema_migrations (version) VALUES (?)", i + 1);
         }
       });
+      ctx.storage.sql.exec(
+        "DELETE FROM durability_write_intents WHERE session<>? OR expires<=?",
+        this.session,
+        Date.now(),
+      );
       const auth = this.auth();
       await auth.importLegacy(
         ctx.id.toString(),
@@ -236,24 +256,151 @@ export class Repository extends DurableObject<Env> {
   }
 
   async create(id?: string): Promise<boolean> {
-    await this.refreshFence();
-    this.assertOpen();
-    if (id && !/^[a-z0-9-]{1,64}$/.test(id))
+    if (!id || !/^[a-z0-9-]{1,64}$/.test(id))
       throw new Error("Invalid repository ID");
-    const created = this.ctx.storage.transactionSync(
-      () =>
-        this.ctx.storage.sql
-          .exec(
-            "INSERT OR IGNORE INTO repository (singleton, head) VALUES (1, 'refs/heads/main') RETURNING singleton",
-          )
-          .toArray().length === 1,
+    await this.refreshFence();
+    return this.durableMutation(
+      null,
+      this.generation,
+      () => {
+        const created =
+          this.ctx.storage.sql
+            .exec(
+              "INSERT OR IGNORE INTO repository(singleton,head,repo_id) VALUES(1,'refs/heads/main',?) RETURNING singleton",
+              id,
+            )
+            .toArray().length === 1;
+        return created;
+      },
+      (value) => value,
+      undefined,
+      id,
     );
-    if (id)
+  }
+
+  private durability() {
+    return this.env.REPOSITORY_DURABILITY.getByName(this.ctx.id.toString());
+  }
+  private stateVersion() {
+    return (
+      this.ctx.storage.sql
+        .exec<{ ref_version: number }>(
+          "SELECT ref_version FROM repository WHERE singleton=1",
+        )
+        .toArray()[0]?.ref_version ?? 0
+    );
+  }
+  private repositoryName() {
+    return (
+      this.ctx.storage.sql
+        .exec<{ repo_id: string | null }>(
+          "SELECT repo_id FROM repository WHERE singleton=1",
+        )
+        .toArray()[0]?.repo_id ??
+      this.livePacks()[0]?.key.split("/")[1] ??
+      null
+    );
+  }
+  /** Version reservation is outside PITR. The CAS prevents an older reserved
+   * write from committing after a newer snapshot/state version. */
+  private async durableMutation<T>(
+    pack: string | null,
+    generation: number,
+    action: () => T,
+    committed: (value: T) => boolean,
+    restoreId?: string,
+    repository?: string,
+  ): Promise<T> {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const previous = this.stateVersion();
+      const intent = crypto.randomUUID();
       this.ctx.storage.sql.exec(
-        "UPDATE repository SET repo_id = COALESCE(repo_id, ?) WHERE singleton = 1",
-        id,
+        "INSERT INTO durability_write_intents(id,session,expires) VALUES(?,?,?)",
+        intent,
+        this.session,
+        Date.now() + 30000,
       );
-    return created;
+      let stamp: MutationStamp | undefined;
+      try {
+        stamp = await this.durability().reserve(
+          repository ?? this.repositoryName(),
+          previous,
+          generation,
+          this.livePacks().map((p) => p.id),
+          pack,
+        );
+        const result = this.ctx.storage.transactionSync(() => {
+          if (restoreId) {
+            if (
+              this.restoreFence !== restoreId ||
+              this.generation !== generation
+            )
+              throw new RestoreInProgress();
+          } else this.assertOpen(generation);
+          const valid = this.ctx.storage.sql
+            .exec(
+              "SELECT 1 FROM durability_write_intents WHERE id=? AND session=? AND expires>?",
+              intent,
+              this.session,
+              Date.now(),
+            )
+            .toArray().length;
+          if (!valid) throw new Error("Durability write reservation expired");
+          if (this.stateVersion() !== previous) {
+            this.ctx.storage.sql.exec(
+              "DELETE FROM durability_write_intents WHERE id=?",
+              intent,
+            );
+            return { retry: true as const };
+          }
+          const value = action();
+          if (committed(value)) {
+            this.ctx.storage.sql.exec(
+              "UPDATE repository SET ref_version=? WHERE singleton=1",
+              stamp?.version ?? 0,
+            );
+            this.ctx.storage.sql.exec(
+              "UPDATE clone_pack SET ref_version=? WHERE ref_version=?",
+              stamp?.version ?? 0,
+              previous,
+            );
+            this.bucketSnapshot();
+          }
+          this.ctx.storage.sql.exec(
+            "DELETE FROM durability_write_intents WHERE id=?",
+            intent,
+          );
+          return { retry: false as const, value };
+        });
+        if (result.retry) continue;
+        if (
+          !committed(result.value) &&
+          stamp.fresh &&
+          pack &&
+          !this.ctx.storage.sql
+            .exec("SELECT 1 FROM packs WHERE id=?", pack)
+            .toArray().length
+        )
+          await this.durability().cancelled(stamp);
+        // The reservation already armed an outside-PITR alarm. Observation is
+        // retried there if the caller ends after this SQL commit.
+        if (committed(result.value))
+          await this.durability()
+            .observe(
+              this.stateVersion(),
+              generation,
+              this.livePacks().map((p) => p.id),
+            )
+            .catch(() => {});
+        return result.value;
+      } finally {
+        this.ctx.storage.sql.exec(
+          "DELETE FROM durability_write_intents WHERE id=?",
+          intent,
+        );
+      }
+    }
+    throw new Error("Repository state changed repeatedly");
   }
 
   private readRefs(): RepositoryRefs | null {
@@ -385,15 +532,20 @@ export class Repository extends DurableObject<Env> {
   ): Promise<RefResult[]> {
     await this.refreshFence();
     try {
-      const result = this.ctx.storage.transactionSync(() => {
-        this.assertOpen(generation);
-        return this.pushTransaction(
-          packMeta,
-          objectRows,
-          refUpdates,
-          refPrefixes,
-        );
-      });
+      const result = await this.durableMutation(
+        packMeta?.id ?? null,
+        generation,
+        () => {
+          this.assertOpen(generation);
+          return this.pushTransaction(
+            packMeta,
+            objectRows,
+            refUpdates,
+            refPrefixes,
+          );
+        },
+        (rows) => rows.every((r) => r.ok),
+      );
       if (result.every((row) => row.ok)) await this.scheduleAfterWrite();
       return result;
     } catch (error) {
@@ -644,53 +796,61 @@ export class Repository extends DurableObject<Env> {
   ): Promise<CommitOutcome> {
     await this.refreshFence();
     try {
-      const result = this.ctx.storage.transactionSync((): CommitOutcome => {
-        this.assertOpen(generation);
-        const sql = this.ctx.storage.sql;
-        const prior = sql
-          .exec<{ request_hash: string; result: string }>(
-            "SELECT request_hash, result FROM operations WHERE actor = ? AND key = ?",
+      const result = await this.durableMutation(
+        packMeta.id,
+        generation,
+        (): CommitOutcome => {
+          this.assertOpen(generation);
+          const sql = this.ctx.storage.sql;
+          const prior = sql
+            .exec<{ request_hash: string; result: string }>(
+              "SELECT request_hash, result FROM operations WHERE actor = ? AND key = ?",
+              operation.actor,
+              operation.key,
+            )
+            .toArray()[0];
+          if (prior)
+            return prior.request_hash === operation.requestHash
+              ? { status: "replayed", result: JSON.parse(prior.result) }
+              : { status: "key_reused" };
+          const [result] = this.pushTransaction(
+            packMeta,
+            objectRows,
+            [update],
+            refPrefixes,
+          );
+          if (!result?.ok) {
+            const current =
+              sql
+                .exec<{ oid: string }>(
+                  "SELECT oid FROM refs WHERE name = ?",
+                  update.name,
+                )
+                .toArray()[0]?.oid ?? null;
+            if (result?.message === "permission denied")
+              return { status: "forbidden" };
+            if (
+              result?.message === "stale old oid" ||
+              result?.message === "ref does not exist"
+            )
+              return { status: "conflict", currentHead: current };
+            return {
+              status: "rejected",
+              message: result?.message ?? "rejected",
+            };
+          }
+          sql.exec(
+            "INSERT INTO operations (actor, key, request_hash, result, created_at) VALUES (?, ?, ?, ?, ?)",
             operation.actor,
             operation.key,
-          )
-          .toArray()[0];
-        if (prior)
-          return prior.request_hash === operation.requestHash
-            ? { status: "replayed", result: JSON.parse(prior.result) }
-            : { status: "key_reused" };
-        const [result] = this.pushTransaction(
-          packMeta,
-          objectRows,
-          [update],
-          refPrefixes,
-        );
-        if (!result?.ok) {
-          const current =
-            sql
-              .exec<{ oid: string }>(
-                "SELECT oid FROM refs WHERE name = ?",
-                update.name,
-              )
-              .toArray()[0]?.oid ?? null;
-          if (result?.message === "permission denied")
-            return { status: "forbidden" };
-          if (
-            result?.message === "stale old oid" ||
-            result?.message === "ref does not exist"
-          )
-            return { status: "conflict", currentHead: current };
-          return { status: "rejected", message: result?.message ?? "rejected" };
-        }
-        sql.exec(
-          "INSERT INTO operations (actor, key, request_hash, result, created_at) VALUES (?, ?, ?, ?, ?)",
-          operation.actor,
-          operation.key,
-          operation.requestHash,
-          JSON.stringify(operation.result),
-          Date.now(),
-        );
-        return { status: "committed", result: operation.result };
-      });
+            operation.requestHash,
+            JSON.stringify(operation.result),
+            Date.now(),
+          );
+          return { status: "committed", result: operation.result };
+        },
+        (value) => value.status === "committed",
+      );
       if (result.status === "committed") await this.scheduleAfterWrite();
       return result;
     } catch (error) {
@@ -1064,125 +1224,132 @@ export class Repository extends DurableObject<Env> {
   ): Promise<CompactJob | null> {
     await this.refreshFence();
     const swapStarted = performance.now();
-    const result = this.ctx.storage.transactionSync(() => {
-      this.assertOpen(generation);
-      const sql = this.ctx.storage.sql;
-      const job = this.job(id);
-      if (job && job.generation !== this.generation)
-        throw new RestoreInProgress();
-      if (job?.state === "applied" && job.result?.packId === meta.id)
-        return job;
-      if (job?.state !== "running" || job.fence !== fence) return null;
-      const live = sql
-        .exec<{ id: string }>("SELECT id FROM packs WHERE state='live'")
-        .toArray();
-      const ids = new Set(live.map((p) => p.id));
-      if (job.sources.some((p) => !ids.has(p.id))) {
-        job.state = "abandoned";
-        job.phase = "source-conflict";
-        this.saveJob(job);
-        return job;
-      }
-      if (
-        !Number.isSafeInteger(meta.size) ||
-        meta.size < 32 ||
-        meta.size > MAX_MERGED_BYTES ||
-        rows.length !== meta.objectCount ||
-        meta.id === job.sources[0]?.id ||
-        meta.key !== `repos/${job.repoId}/packs/${meta.id}.pack` ||
-        meta.idxKey !== meta.key.replace(/\.pack$/, ".idx")
-      )
-        throw new Error("Invalid merged pack metadata");
-      sql.exec("DELETE FROM compaction_rows");
-      for (let i = 0; i < rows.length; i += 30) {
-        const batch = rows.slice(i, i + 30);
-        const bindings: (string | number)[] = [];
-        for (const row of batch) {
-          if (
-            !OID.test(row.oid) ||
-            !Number.isSafeInteger(row.offset) ||
-            !Number.isSafeInteger(row.endOffset) ||
-            row.offset < 12 ||
-            row.endOffset <= row.offset ||
-            row.endOffset > meta.size - 20
-          )
-            throw new Error("Invalid merged object row");
-          bindings.push(row.oid, row.offset, row.endOffset);
+    let changed = false;
+    const result = await this.durableMutation(
+      meta.id,
+      generation,
+      () => {
+        this.assertOpen(generation);
+        const sql = this.ctx.storage.sql;
+        const job = this.job(id);
+        if (job && job.generation !== this.generation)
+          throw new RestoreInProgress();
+        if (job?.state === "applied" && job.result?.packId === meta.id)
+          return job;
+        if (job?.state !== "running" || job.fence !== fence) return null;
+        const live = sql
+          .exec<{ id: string }>("SELECT id FROM packs WHERE state='live'")
+          .toArray();
+        const ids = new Set(live.map((p) => p.id));
+        if (job.sources.some((p) => !ids.has(p.id))) {
+          job.state = "abandoned";
+          job.phase = "source-conflict";
+          this.saveJob(job);
+          return job;
         }
+        if (
+          !Number.isSafeInteger(meta.size) ||
+          meta.size < 32 ||
+          meta.size > MAX_MERGED_BYTES ||
+          rows.length !== meta.objectCount ||
+          meta.id === job.sources[0]?.id ||
+          meta.key !== `repos/${job.repoId}/packs/${meta.id}.pack` ||
+          meta.idxKey !== meta.key.replace(/\.pack$/, ".idx")
+        )
+          throw new Error("Invalid merged pack metadata");
+        sql.exec("DELETE FROM compaction_rows");
+        for (let i = 0; i < rows.length; i += 30) {
+          const batch = rows.slice(i, i + 30);
+          const bindings: (string | number)[] = [];
+          for (const row of batch) {
+            if (
+              !OID.test(row.oid) ||
+              !Number.isSafeInteger(row.offset) ||
+              !Number.isSafeInteger(row.endOffset) ||
+              row.offset < 12 ||
+              row.endOffset <= row.offset ||
+              row.endOffset > meta.size - 20
+            )
+              throw new Error("Invalid merged object row");
+            bindings.push(row.oid, row.offset, row.endOffset);
+          }
+          sql.exec(
+            `INSERT INTO compaction_rows(oid,offset,end_offset) VALUES ${batch.map(() => "(?,?,?)").join(",")}`,
+            ...bindings,
+          );
+        }
+        const sourceIds = job.sources.map((p) => p.id);
+        const placeholders = sourceIds.map(() => "?").join(",");
+        const missing = sql
+          .exec<{ n: number }>(
+            `SELECT COUNT(*) AS n FROM objects WHERE pack_id IN (${placeholders}) AND oid NOT IN (SELECT oid FROM compaction_rows)`,
+            ...sourceIds,
+          )
+          .one().n;
+        const unknown = sql
+          .exec<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM compaction_rows LEFT JOIN objects USING(oid) WHERE objects.oid IS NULL",
+          )
+          .one().n;
+        if (missing || unknown)
+          throw new Error("Merged object set differs from registered sources");
         sql.exec(
-          `INSERT INTO compaction_rows(oid,offset,end_offset) VALUES ${batch.map(() => "(?,?,?)").join(",")}`,
-          ...bindings,
-        );
-      }
-      const sourceIds = job.sources.map((p) => p.id);
-      const placeholders = sourceIds.map(() => "?").join(",");
-      const missing = sql
-        .exec<{ n: number }>(
-          `SELECT COUNT(*) AS n FROM objects WHERE pack_id IN (${placeholders}) AND oid NOT IN (SELECT oid FROM compaction_rows)`,
-          ...sourceIds,
-        )
-        .one().n;
-      const unknown = sql
-        .exec<{ n: number }>(
-          "SELECT COUNT(*) AS n FROM compaction_rows LEFT JOIN objects USING(oid) WHERE objects.oid IS NULL",
-        )
-        .one().n;
-      if (missing || unknown)
-        throw new Error("Merged object set differs from registered sources");
-      sql.exec(
-        "INSERT INTO packs(id,key,idx_key,object_count,size,state) VALUES(?,?,?,?,?,'live')",
-        meta.id,
-        meta.key,
-        meta.idxKey,
-        meta.objectCount,
-        meta.size,
-      );
-      sql.exec(
-        `UPDATE objects SET pack_id=?,offset=staged.offset,end_offset=staged.end_offset FROM compaction_rows AS staged WHERE staged.oid=objects.oid AND objects.pack_id IN (${placeholders})`,
-        meta.id,
-        ...sourceIds,
-      );
-      sql.exec(
-        `UPDATE packs SET state='retired' WHERE id IN (${placeholders})`,
-        ...sourceIds,
-      );
-      sql.exec("DELETE FROM compaction_rows");
-      sql.exec("DELETE FROM clone_pack");
-      const version = sql
-        .exec<{ ref_version: number }>(
-          "SELECT ref_version FROM repository WHERE singleton=1",
-        )
-        .one().ref_version;
-      const objects = sql
-        .exec<{ n: number }>("SELECT COUNT(*) AS n FROM objects")
-        .one().n;
-      if (
-        cloneSafe &&
-        version === job.refVersion &&
-        live.length === job.sources.length &&
-        objects === meta.objectCount
-      )
-        sql.exec(
-          "INSERT INTO clone_pack(singleton,pack_id,ref_version) VALUES(1,?,?)",
+          "INSERT INTO packs(id,key,idx_key,object_count,size,state) VALUES(?,?,?,?,?,'live')",
           meta.id,
-          version,
+          meta.key,
+          meta.idxKey,
+          meta.objectCount,
+          meta.size,
         );
-      job.state = "applied";
-      job.phase = "complete";
-      job.result = {
-        ...metrics,
-        swapMs: performance.now() - swapStarted,
-        wallMs: Number(metrics.wallMs) + performance.now() - swapStarted,
-        packId: meta.id,
-        cloneReady:
+        sql.exec(
+          `UPDATE objects SET pack_id=?,offset=staged.offset,end_offset=staged.end_offset FROM compaction_rows AS staged WHERE staged.oid=objects.oid AND objects.pack_id IN (${placeholders})`,
+          meta.id,
+          ...sourceIds,
+        );
+        sql.exec(
+          `UPDATE packs SET state='retired' WHERE id IN (${placeholders})`,
+          ...sourceIds,
+        );
+        sql.exec("DELETE FROM compaction_rows");
+        sql.exec("DELETE FROM clone_pack");
+        const version = sql
+          .exec<{ ref_version: number }>(
+            "SELECT ref_version FROM repository WHERE singleton=1",
+          )
+          .one().ref_version;
+        const objects = sql
+          .exec<{ n: number }>("SELECT COUNT(*) AS n FROM objects")
+          .one().n;
+        if (
           cloneSafe &&
           version === job.refVersion &&
           live.length === job.sources.length &&
-          objects === meta.objectCount,
-      };
-      this.saveJob(job);
-      return job;
-    });
+          objects === meta.objectCount
+        )
+          sql.exec(
+            "INSERT INTO clone_pack(singleton,pack_id,ref_version) VALUES(1,?,?)",
+            meta.id,
+            version,
+          );
+        changed = true;
+        job.state = "applied";
+        job.phase = "complete";
+        job.result = {
+          ...metrics,
+          swapMs: performance.now() - swapStarted,
+          wallMs: Number(metrics.wallMs) + performance.now() - swapStarted,
+          packId: meta.id,
+          cloneReady:
+            cloneSafe &&
+            version === job.refVersion &&
+            live.length === job.sources.length &&
+            objects === meta.objectCount,
+        };
+        this.saveJob(job);
+        return job;
+      },
+      (value) => changed && value?.state === "applied",
+    );
     if (result?.state === "applied" && result.mode === "geometric")
       await this.scheduleAutomatic(true);
     return result;
@@ -1323,6 +1490,406 @@ export class Repository extends DurableObject<Env> {
     }
   }
 
+  async exportBucketSnapshot(): Promise<BucketSnapshot | null> {
+    await this.refreshFence();
+    this.assertOpen();
+    this.ctx.storage.sql.exec(
+      "DELETE FROM durability_write_intents WHERE expires<=? OR session<>?",
+      Date.now(),
+      this.session,
+    );
+    if (
+      this.ctx.storage.sql
+        .exec("SELECT 1 FROM durability_write_intents LIMIT 1")
+        .toArray().length
+    )
+      throw new Error("Snapshot waits for metadata commit");
+    return this.bucketSnapshot();
+  }
+  private bucketSnapshot(): BucketSnapshot | null {
+    const refs = this.readRefs();
+    const repository = this.repositoryName();
+    if (!refs || !repository) return null;
+    const packs = this.livePacks();
+    if (packs.length > 1024 || refs.refs.length > 16000)
+      throw new Error("Snapshot metadata limit exceeded");
+    const snapshot: BucketSnapshot = {
+      format: 1,
+      repository,
+      ref_version: this.stateVersion(),
+      generation: this.generation,
+      created_at: new Date().toISOString(),
+      head: refs.head,
+      refs: refs.refs,
+      packs,
+    };
+    if (
+      new TextEncoder().encode(JSON.stringify(snapshot)).byteLength >
+      4 * 1024 * 1024
+    )
+      throw new Error("Snapshot byte budget exceeded");
+    return snapshot;
+  }
+  async pinDurabilityPacks(owner: string, ids: string[]) {
+    await this.refreshFence();
+    this.assertOpen();
+    await this.durability().pin(owner, ids);
+  }
+  async releaseDurabilityPins(owner: string) {
+    await this.durability().unpin(owner);
+  }
+  async durabilityStatus(id?: string) {
+    return this.durability().status(id);
+  }
+  async requestBucketRecovery(repository: string) {
+    if (
+      this.env.REPOSITORIES.idFromName(repository).toString() !==
+      this.ctx.id.toString()
+    )
+      throw new Error("Recovery identity mismatch");
+    const ledger = this.durability();
+    if (!(await ledger.sequence()))
+      await ledger.reserve(
+        repository,
+        this.stateVersion(),
+        this.generation,
+        this.livePacks().map((p) => p.id),
+        null,
+      );
+    const job = await ledger.request("recover");
+    if (job.kind !== "recover") throw new Error("Maintenance job busy");
+    return job;
+  }
+  async requestDurability(kind: "gc" | "snapshot", now?: number) {
+    await this.refreshFence();
+    this.assertOpen();
+    if (now !== undefined) this.requireDev();
+    if (!(await this.durability().sequence()))
+      await this.durability().reserve(
+        this.repositoryName(),
+        this.stateVersion(),
+        this.generation,
+        this.livePacks().map((p) => p.id),
+        null,
+      );
+    const job = await this.durability().request(kind, now ?? Date.now());
+    if (job.kind !== kind) throw new Error("Maintenance job busy");
+    return job;
+  }
+  async authorizeGarbageBatch(
+    job: string,
+    owner: string,
+    candidates: DeleteCandidate[],
+    now: number,
+    generation: number,
+  ) {
+    await this.refreshFence();
+    this.assertOpen(generation);
+    if (!this.exists()) throw new Error("GC requires repository metadata");
+    const active = (await this.durability().status(job)).job;
+    if (
+      active?.owner !== owner ||
+      active.state !== "running" ||
+      active.kind !== "gc"
+    )
+      throw new Error("Stale GC job");
+    if (!(await this.auth().acquireGarbageCollection(job, generation)))
+      throw new Error("Maintenance gate busy");
+    let ids: string[] = [];
+    const resuming = (await this.durability().pendingDeletes(job)).length > 0;
+    try {
+      const version = this.stateVersion();
+      const live = this.livePacks().map((p) => p.id);
+      await this.durability().observe(version, generation, live, now);
+      const legacy = candidates
+        .filter(
+          (c) =>
+            this.ctx.storage.sql
+              .exec("SELECT 1 FROM packs WHERE id=? AND state='retired'", c.id)
+              .toArray().length,
+        )
+        .map((c) => c.id);
+      // Pre-GC deployments had no retirement timestamp. First observation is
+      // conservative; LastModified cannot stand in for unregistration time.
+      await this.durability().retireLegacy(legacy, version, generation, now);
+      ids = await this.durability().claimDeletes(job, owner, candidates, now);
+      this.ctx.storage.transactionSync(() => {
+        this.assertOpen(generation);
+        if (this.stateVersion() !== version)
+          throw new Error("GC registration changed");
+        for (const id of ids)
+          if (
+            this.ctx.storage.sql
+              .exec(
+                "SELECT 1 FROM packs WHERE id=? AND state='live' UNION ALL SELECT 1 FROM clone_pack WHERE pack_id=?",
+                id,
+                id,
+              )
+              .toArray().length
+          )
+            throw new Error("GC candidate is live");
+      });
+      return ids;
+    } catch (error) {
+      if (!resuming) await this.durability().releaseDeletes(job, owner);
+      throw error;
+    }
+  }
+  async resumeGarbageBatch(job: string, owner: string) {
+    await this.refreshFence();
+    this.assertOpen();
+    const state = (await this.durability().status(job)).job;
+    if (
+      state?.owner !== owner ||
+      state.state !== "running" ||
+      state.kind !== "gc"
+    )
+      throw new Error("Stale GC job");
+    const ids = await this.durability().pendingDeletes(job);
+    if (!ids.length) return [];
+    if ((await this.auth().garbageOwner()) !== job)
+      throw new Error("GC gate missing");
+    for (const id of ids)
+      if (
+        this.ctx.storage.sql
+          .exec(
+            "SELECT 1 FROM packs WHERE id=? AND state='live' UNION ALL SELECT 1 FROM clone_pack WHERE pack_id=?",
+            id,
+            id,
+          )
+          .toArray().length
+      )
+        throw new Error("GC candidate is live");
+    return ids;
+  }
+  async finishGarbageBatch(job: string, ids: string[]) {
+    await this.durability().deleted(job, ids);
+    for (const id of ids)
+      this.ctx.storage.sql.exec(
+        "DELETE FROM packs WHERE id=? AND state='retired' AND id NOT IN (SELECT pack_id FROM objects)",
+        id,
+      );
+  }
+  async releaseFinishedGarbageCollection() {
+    const owner = await this.auth().garbageOwner();
+    if (!owner) return;
+    const job = (await this.durability().status(owner)).job;
+    if (
+      (!job || job.state === "complete") &&
+      !(await this.durability().pendingDeletes(owner)).length
+    )
+      await this.auth().releaseGarbageCollection(owner);
+  }
+  async wipeForBucketRecovery() {
+    this.requireDev();
+    await this.refreshFence();
+    this.assertOpen();
+    this.ctx.storage.transactionSync(() => {
+      for (const table of [...RESTORE_TEST_TABLES].reverse())
+        this.ctx.storage.sql.exec(`DELETE FROM ${table}`);
+    });
+  }
+  async beginBucketRecovery(job: string) {
+    return this.auth().beginBucketRecovery(`bucket:${job}`);
+  }
+  async finishBucketRecovery(job: string, success: boolean) {
+    return this.auth().finishBucketRecovery(`bucket:${job}`, success);
+  }
+  async forgetRetirementForTest(id: string) {
+    this.requireDev();
+    await this.refreshFence();
+    this.assertOpen();
+    if (
+      !this.ctx.storage.sql
+        .exec("SELECT 1 FROM packs WHERE id=? AND state='retired'", id)
+        .toArray().length
+    )
+      throw new Error("Retired pack required");
+    await this.durability().forgetRetirementForTest(id);
+  }
+  async reregisterDurabilityPack(id: string) {
+    this.requireDev();
+    await this.refreshFence();
+    this.assertOpen();
+    const row = this.ctx.storage.sql
+      .exec("SELECT 1 FROM packs WHERE id=?", id)
+      .toArray()[0];
+    if (!row) throw new Error("Pack missing");
+    await this.durableMutation(
+      id,
+      this.generation,
+      () => {
+        this.ctx.storage.sql.exec(
+          "UPDATE packs SET state='live' WHERE id=?",
+          id,
+        );
+        this.ctx.storage.sql.exec("DELETE FROM clone_pack");
+        return true;
+      },
+      () => true,
+    );
+  }
+  async stageBucketRecovery(
+    id: string,
+    pack: { id: string; size: number } | null,
+    rows: ObjectRow[],
+  ) {
+    const state = await this.auth().state();
+    if (
+      state.operation?.operation_id !== id ||
+      state.operation.action !== "recover" ||
+      this.restoreFence !== id
+    )
+      throw new RestoreInProgress();
+    if (rows.length > 500) throw new Error("Recovery batch too large");
+    this.ctx.storage.transactionSync(() => {
+      if (!pack) {
+        this.ctx.storage.sql.exec("DELETE FROM durability_recovery_rows");
+        return;
+      }
+      for (const row of rows) {
+        if (invalidRow(row, pack.size))
+          throw new Error("Invalid recovery object");
+        this.ctx.storage.sql.exec(
+          "INSERT OR IGNORE INTO durability_recovery_rows(job,pack_id,oid,offset,end_offset,type,tag_target) VALUES(?,?,?,?,?,?,?)",
+          id,
+          pack.id,
+          row.oid,
+          row.offset,
+          row.endOffset,
+          row.type,
+          row.tagTarget ?? null,
+        );
+      }
+    });
+  }
+  async bucketRecoveryReceipt(id: string): Promise<RecoveryReceipt | null> {
+    const raw = this.ctx.storage.sql
+      .exec<{ value: string }>(
+        "SELECT value FROM kv WHERE key='durability:recovery'",
+      )
+      .toArray()[0]?.value;
+    if (!raw) return null;
+    const receipt = JSON.parse(raw) as RecoveryReceipt & { operation: string };
+    if (receipt.operation !== id) return null;
+    const { snapshotVersion, packs, objects } = receipt;
+    return { snapshotVersion, packs, objects };
+  }
+  async installBucketRecovery(
+    snapshot: BucketSnapshot,
+    id: string,
+    generation: number,
+  ) {
+    const state = await this.auth().state();
+    if (
+      state.operation?.operation_id !== id ||
+      state.operation.action !== "recover"
+    )
+      throw new RestoreInProgress();
+    await this.durability().available(snapshot.packs.map((p) => p.id));
+    await this.durability().adoptVersion(snapshot.ref_version);
+    await this.durableMutation(
+      null,
+      generation,
+      () => {
+        if (
+          snapshot.repository !== this.repositoryName() &&
+          this.repositoryName() !== null
+        )
+          throw new Error("Snapshot repository mismatch");
+        for (const table of [
+          "refs",
+          "objects",
+          "packs",
+          "operations",
+          "clone_pack",
+          "compaction_rows",
+          "compaction_jobs",
+          "compaction_failures",
+        ])
+          this.ctx.storage.sql.exec(`DELETE FROM ${table}`);
+        this.ctx.storage.sql.exec(
+          "INSERT INTO repository(singleton,head,repo_id,ref_version) VALUES(1,?,?,?) ON CONFLICT(singleton) DO UPDATE SET head=excluded.head,repo_id=excluded.repo_id",
+          snapshot.head,
+          snapshot.repository,
+          snapshot.ref_version,
+        );
+        for (const pack of snapshot.packs) {
+          const count = this.ctx.storage.sql
+            .exec<{ n: number }>(
+              "SELECT COUNT(*) AS n FROM durability_recovery_rows WHERE job=? AND pack_id=?",
+              id,
+              pack.id,
+            )
+            .one().n;
+          if (count !== pack.objectCount)
+            throw new Error("Recovery object count mismatch");
+          this.ctx.storage.sql.exec(
+            "INSERT INTO packs(id,key,idx_key,object_count,size,state) VALUES(?,?,?,?,?,'live')",
+            pack.id,
+            pack.key,
+            pack.idxKey,
+            pack.objectCount,
+            pack.size,
+          );
+          this.ctx.storage.sql.exec(
+            "INSERT OR IGNORE INTO objects(oid,pack_id,offset,end_offset,type,tag_target) SELECT oid,pack_id,offset,end_offset,type,tag_target FROM durability_recovery_rows WHERE job=? AND pack_id=?",
+            id,
+            pack.id,
+          );
+        }
+        for (const ref of snapshot.refs) {
+          const target = this.object(ref.oid);
+          if (
+            !validRefName(ref.name) ||
+            !OID.test(ref.oid) ||
+            !target ||
+            (ref.name.startsWith("refs/heads/") && target.type !== "commit")
+          )
+            throw new Error("Snapshot ref target missing");
+          this.ctx.storage.sql.exec(
+            "INSERT INTO refs(name,oid) VALUES(?,?)",
+            ref.name,
+            ref.oid,
+          );
+        }
+        for (const row of this.ctx.storage.sql
+          .exec<{ oid: string }>("SELECT oid FROM objects WHERE type='tag'")
+          .toArray()) {
+          const peeled = this.peelStored(row.oid);
+          if (!peeled) throw new Error("Recovery tag target missing");
+          this.ctx.storage.sql.exec(
+            "UPDATE objects SET peeled_oid=? WHERE oid=?",
+            peeled,
+            row.oid,
+          );
+        }
+        this.ctx.storage.sql.exec(
+          "INSERT OR REPLACE INTO kv(key,value) VALUES('durability:recovery',?)",
+          JSON.stringify({
+            operation: id,
+            snapshotVersion: snapshot.ref_version,
+            packs: snapshot.packs.length,
+            objects: snapshot.packs.reduce((n, p) => n + p.objectCount, 0),
+          }),
+        );
+        this.ctx.storage.sql.exec(
+          "DELETE FROM durability_recovery_rows WHERE job=?",
+          id,
+        );
+        return true;
+      },
+      () => true,
+      id,
+      snapshot.repository,
+    );
+    if (
+      devHooksEnabled(this.env) &&
+      (await this.takeFault("recover_lost_install_reply"))
+    )
+      throw new Error("Injected lost recovery install reply");
+  }
+
   // Development-only hooks. The Worker exposes them only when ENVIRONMENT=dev.
   async wipeObjects(): Promise<number> {
     this.requireDev();
@@ -1394,6 +1961,12 @@ export class Repository extends DurableObject<Env> {
     this.restoreFence = id;
     this.generation = generation;
     this.abandonCompactions();
+    await this.durability().beforeRestore(
+      this.repositoryName(),
+      this.stateVersion(),
+      generation,
+      this.livePacks().map((p) => p.id),
+    );
     return this.restoreSession();
   }
   async restoreSession() {
@@ -1493,6 +2066,7 @@ export class Repository extends DurableObject<Env> {
       this.generation !== generation
     )
       return { ok: false as const };
+    await this.durability().available(this.livePacks().map((p) => p.id));
     const refs = this.readRefs();
     if (!refs)
       return allowAbsent
@@ -1523,6 +2097,13 @@ export class Repository extends DurableObject<Env> {
       this.generation !== generation
     )
       throw new Error("Restore release not verified");
+    await this.durableMutation(
+      null,
+      generation,
+      () => true,
+      () => true,
+      id,
+    );
     this.restoreFence = null;
   }
   async markBodyStarted() {
@@ -1534,10 +2115,15 @@ export class Repository extends DurableObject<Env> {
     this.assertOpen();
     return { ...(await this.restoreSession()), barriers: [...this.barriers] };
   }
-  async pauseForTest(kind: "api" | "push") {
+  async pauseForTest(kind: "api" | "push" | "gc") {
+    if (kind === "gc" && !devHooksEnabled(this.env)) return;
     this.requireDev();
     const flag =
-      kind === "api" ? "api_pause_after_preflight" : "push_pause_before_commit";
+      kind === "api"
+        ? "api_pause_after_preflight"
+        : kind === "gc"
+          ? "gc_pause_before_delete"
+          : "push_pause_before_commit";
     if (!(await this.takeFault(flag))) return;
     this.barriers.add(kind);
     const until = Date.now() + 30000;

@@ -91,6 +91,9 @@ export async function executeCompaction(
     if (peak > WASM_CEILING) throw new Error("Compaction Wasm budget exceeded");
   };
   const cleanup = async () => {
+    // Completed outputs use the same 31-day orphan grace as losing pushes.
+    // Only incomplete/invalid uploads can be removed immediately.
+    if (uploaded) return;
     const results = await Promise.allSettled(
       [keys.key, keys.idxKey].map(async (key) => {
         const r = await s3.request("DELETE", key, {}, {}, "total");

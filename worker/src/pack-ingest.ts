@@ -2,7 +2,7 @@ import { initSync, PackIndexer } from "../../core/pkg/litegit_core.js";
 import coreModule from "../../core/pkg/litegit_core_bg.wasm";
 import { jsonError, methodNotAllowed, snakeCase } from "./errors";
 import type { ObjectType } from "./git/types";
-import { S3Client, StorageCancelled } from "./s3";
+import { S3Client, StorageCancelled, type StorageEnv } from "./s3";
 
 const wasm = initSync({ module: coreModule });
 const CHUNK_BYTES = 64 * 1024;
@@ -455,7 +455,7 @@ async function resolveRanges(
 export async function indexStoredPack(
   packKey: string,
   idxKey: string,
-  env: Env,
+  env: StorageEnv,
 ): Promise<PackEntry[]> {
   const s3 = new IngestS3(env);
   const indexer = new PackIndexer(

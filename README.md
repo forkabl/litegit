@@ -189,6 +189,17 @@ The write token expires after one hour and is revoked on completion. Remote runs
 retain the unique repository and its packs, since there is no repository-delete
 API. The transcript contains token IDs, never token values.
 
+## Dogfood durability
+
+[GC and bucket recovery](docs/dogfood-durability.md) add daily, bounded pack-file
+collection with a 31-day grace and live-registration checks. Debounced ref/HEAD/
+pack-set snapshots in S3 retain the latest plus daily history for 31 days.
+Admin recovery rebuilds lost repository metadata from those snapshots and packs;
+tokens remain in the separate authorization object. Recovery normally loses at
+most the last few seconds of ref changes, with a longer gap during background
+admission delays or storage failure. `mise run e2e:durability -- --target local`
+exercises deletion races, retention and metadata-loss recovery.
+
 ## Agent API and SDK
 
 [`api/openapi.yaml`](api/openapi.yaml) is the OpenAPI 3.1 contract for the

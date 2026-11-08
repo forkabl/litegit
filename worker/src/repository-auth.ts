@@ -46,6 +46,7 @@ export class RepositoryAuth extends DurableObject<Env> {
       CREATE TABLE IF NOT EXISTS tokens (id TEXT PRIMARY KEY, hash TEXT NOT NULL, access TEXT NOT NULL, ref_prefixes TEXT, expires_at INTEGER, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS restores (key TEXT PRIMARY KEY, payload TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS restore_test_images (bookmark TEXT PRIMARY KEY, payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS durability_gc_gate(singleton INTEGER PRIMARY KEY CHECK(singleton=1),owner TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS dev_checkpoint (singleton INTEGER PRIMARY KEY CHECK(singleton=1), at INTEGER NOT NULL, payload TEXT NOT NULL);
     `);
   }
@@ -209,6 +210,89 @@ export class RepositoryAuth extends DurableObject<Env> {
       .one();
     return this.env.REPOSITORIES.get(this.env.REPOSITORIES.idFromString(id));
   }
+  /** A GC gate never expires: retry finishes its idempotent S3 deletes
+   * before releasing this job gate. Otherwise a slow DELETE could race PITR. */
+  async acquireGarbageCollection(owner: string, generation: number) {
+    this.assertOpen(generation);
+    const old = this.ctx.storage.sql
+      .exec<{ owner: string }>(
+        "SELECT owner FROM durability_gc_gate WHERE singleton=1",
+      )
+      .toArray()[0];
+    if (old && old.owner !== owner) return false;
+    this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO durability_gc_gate VALUES(1,?)",
+      owner,
+    );
+    return true;
+  }
+  async releaseGarbageCollection(owner: string) {
+    this.ctx.storage.sql.exec(
+      "DELETE FROM durability_gc_gate WHERE owner=?",
+      owner,
+    );
+  }
+  async garbageOwner() {
+    return (
+      this.ctx.storage.sql
+        .exec<{ owner: string }>(
+          "SELECT owner FROM durability_gc_gate WHERE singleton=1",
+        )
+        .toArray()[0]?.owner ?? null
+    );
+  }
+  private garbageBusy() {
+    return (
+      this.ctx.storage.sql.exec("SELECT 1 FROM durability_gc_gate").toArray()
+        .length > 0
+    );
+  }
+  async beginBucketRecovery(key: string): Promise<RestoreOperation> {
+    await this.repository().releaseFinishedGarbageCollection();
+    const old = this.operation(key);
+    if (old?.action === "recover") {
+      if (old.phase === "complete" || old.phase === "failed") return old;
+      await this.repository().fenceForRestore(old.operation_id, old.generation);
+      return old;
+    }
+    const state = this.readState();
+    if (state.operation || this.garbageBusy()) throw new RestoreInProgress();
+    const op: RestoreOperation = {
+      operation_id: crypto.randomUUID(),
+      key,
+      at: Date.now(),
+      generation: state.generation + 1,
+      phase: "fencing",
+      action: "recover",
+      scheduled: "no",
+    };
+    this.ctx.storage.transactionSync(() => {
+      this.save(op);
+      this.ctx.storage.sql.exec(
+        "UPDATE identity SET active=?,generation=? WHERE singleton=1",
+        key,
+        op.generation,
+      );
+    });
+    await this.repository().fenceForRestore(op.operation_id, op.generation);
+    return op;
+  }
+  async finishBucketRecovery(key: string, success: boolean) {
+    const op = this.operation(key);
+    if (op?.action !== "recover") throw new Error("Recovery operation missing");
+    if (["complete", "failed"].includes(op.phase)) return op;
+    if (this.readState().operation?.operation_id !== op.operation_id)
+      throw new RestoreInProgress();
+    if (!success) op.error = "verification_failed";
+    const finished = await this.finishRelease(
+      op,
+      success ? "complete" : "failed",
+    );
+    this.ctx.storage.sql.exec(
+      "DELETE FROM restores WHERE json_extract(payload,'$.action')='recover' AND json_extract(payload,'$.phase') IN ('complete','failed') AND key NOT IN (SELECT key FROM restores WHERE json_extract(payload,'$.action')='recover' ORDER BY rowid DESC LIMIT 32) AND key NOT IN (SELECT active FROM identity WHERE active IS NOT NULL)",
+    );
+    return finished;
+  }
   async restoreStatus(key: string) {
     return this.operation(key);
   }
@@ -218,8 +302,9 @@ export class RepositoryAuth extends DurableObject<Env> {
   ): Promise<
     RestoreOperation | "key_reused" | "busy" | "invalid_time" | "aborted"
   > {
+    await this.repository().releaseFinishedGarbageCollection();
     let op = this.operation(key);
-    if (op && op.at !== at) return "key_reused";
+    if (op && (op.at !== at || op.action === "recover")) return "key_reused";
     if (op?.phase === "complete") return op;
     if (op?.phase === "aborted") return "aborted";
     if (this.driving)
@@ -228,7 +313,7 @@ export class RepositoryAuth extends DurableObject<Env> {
       if (at > Date.now() || at < Date.now() - 30 * 86400000)
         return "invalid_time";
       const state = this.readState();
-      if (state.operation) return "busy";
+      if (state.operation || this.garbageBusy()) return "busy";
       const created: RestoreOperation = {
         operation_id: crypto.randomUUID(),
         key,
@@ -255,6 +340,7 @@ export class RepositoryAuth extends DurableObject<Env> {
   ): Promise<RestoreOperation | "not_found" | "not_pending" | "busy"> {
     let op = this.operation(key);
     if (!op) return "not_found";
+    if (op.action === "recover") return "busy";
     if (op.phase === "aborted") return op;
     if (op.phase === "complete" || op.phase === "failed") return "not_pending";
     if (this.driving) return "busy";

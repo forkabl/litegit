@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { configurations } from "../../worker/scripts/config.mjs";
 import { apiChecks } from "./api.mjs";
+import { durabilityChecks } from "./durability.mjs";
 import { gitChecks } from "./git.mjs";
 import { securityChecks } from "./security.mjs";
 import { stage3 } from "./stage3.mjs";
@@ -177,6 +178,7 @@ async function directS3(
   output,
   query = {},
   timeoutSeconds = 30,
+  bodyFile,
 ) {
   const url = new URL(config.S3_ENDPOINT);
   url.pathname = `${url.pathname.replace(/\/$/, "")}/${encodeURIComponent(config.S3_BUCKET)}/${objectKey.split("/").map(encodeURIComponent).join("/")}`;
@@ -201,6 +203,7 @@ async function directS3(
       method,
       "--output",
       output,
+      ...(bodyFile ? ["--upload-file", bodyFile] : []),
     ],
     { input: options },
   );
@@ -1041,6 +1044,20 @@ try {
     });
     await stage3Checks.cloneChecks();
     await stage4Checks({
+      baseUrl,
+      token: config.ADMIN_TOKEN,
+      runId,
+      scratch,
+      check,
+      request,
+      redact,
+      signal: interrupt.signal,
+      target: values.target,
+      directS3,
+      s3Xml,
+      xmlValues,
+    });
+    await durabilityChecks({
       baseUrl,
       token: config.ADMIN_TOKEN,
       runId,

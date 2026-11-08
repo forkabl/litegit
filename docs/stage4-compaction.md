@@ -45,13 +45,13 @@
   relocates canonical source object rows, and retires the sources. Canonical
   rows in concurrent push packs remain intact. A missing/retired source abandons
   the swap. No refs move during compaction.
-- Source files remain in S3, including after retirement, so existing readers
-  retain valid offsets. Known abandoned/failed output is cleaned up. An uncertain
-  commit outcome retains output to avoid deleting a possibly registered pack.
-  Garbage collection and orphan recovery remain future work. Retired packs and
-  uncertain outputs are retained indefinitely today. Future GC must retain them
-  for at least the 30-day PITR horizon and account for every restore/undo bookmark;
-  age alone is insufficient because restore can make retired packs live again.
+- Source files remain in S3 after retirement for in-flight readers and PITR.
+  Completed abandoned outputs follow the same orphan grace as losing pushes;
+  incomplete upload cleanup is unchanged. Dogfood GC now retains registered
+  sources for at least 31 days after their last unregistration, rechecks live
+  registration before deletion, and pins retained recovery snapshots. See
+  [durability and recovery](dogfood-durability.md) for the outside-PITR clocks,
+  restore gate, retention and on-demand GC report.
 - The Worker caps a job at 64 sources, 120,000 input records, 100,000 unique
   output objects and output
   below 2 GiB; source-size sum is checked before scheduling. The core separately

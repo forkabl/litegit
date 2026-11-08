@@ -107,3 +107,8 @@ run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Stage4:"]
 description = "Deploy the private compaction Worker, then the public Git Worker"
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "node worker/scripts/deploy.mjs"]
+
+[tasks."e2e:durability"]
+description = "Verify GC grace, snapshot recovery, and concurrent metadata changes"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Durability:"]

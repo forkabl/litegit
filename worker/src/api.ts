@@ -51,7 +51,9 @@ export async function repositoryApi(
     bearerCredential(request),
     env,
     id ?? null,
-    rest.length === 2 && rest[0] === "admin" && rest[1] === "restore",
+    rest.length === 2 &&
+      rest[0] === "admin" &&
+      (rest[1] === "restore" || rest[1] === "recover"),
   );
   if (!principal) return unauthorized();
   if (id === undefined) {
@@ -120,6 +122,42 @@ export async function repositoryApi(
       : notFound("Token not found");
   }
   if (rest[0] === "admin" && rest.length === 2) {
+    if (["gc", "snapshot", "recover"].includes(rest[1] ?? "")) {
+      if (request.method === "GET")
+        return Response.json(
+          await repo.durabilityStatus(
+            new URL(request.url).searchParams.get("job") ?? undefined,
+          ),
+        );
+      if (request.method !== "POST") return methodNotAllowed("POST, GET");
+      const body = await jsonBody(request, {
+        fields: rest[1] === "gc" ? ["now"] : [],
+        allowEmpty: true,
+      });
+      const now = body.now;
+      if (
+        now !== undefined &&
+        (typeof now !== "number" || !Number.isSafeInteger(now) || now < 0)
+      )
+        return jsonError(400, "invalid_request", "Invalid GC clock");
+      try {
+        const job =
+          rest[1] === "recover"
+            ? await repo.requestBucketRecovery(id)
+            : await repo.requestDurability(
+                rest[1] as "gc" | "snapshot",
+                now as number | undefined,
+              );
+        return Response.json({ job }, { status: 202 });
+      } catch (error) {
+        if (isRestoreInProgress(error)) throw error;
+        return jsonError(
+          409,
+          "maintenance_unavailable",
+          "Maintenance cannot be scheduled",
+        );
+      }
+    }
     if (rest[1] === "compact") {
       if (!(await repo.getRefs())) return notFound("Repository not found");
       if (request.method === "GET")
