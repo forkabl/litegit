@@ -27,6 +27,7 @@ import { deploymentChecks } from "./deploy.mjs";
 import { dogfoodChecks } from "./dogfood.mjs";
 import { durabilityChecks } from "./durability.mjs";
 import { gitChecks } from "./git.mjs";
+import { healthChecks } from "./health.mjs";
 import { mirrorChecks } from "./mirror.mjs";
 import { mirrorTarget } from "./mirror-target.mjs";
 import { securityChecks } from "./security.mjs";
@@ -491,6 +492,7 @@ try {
   if (values.target === "local") {
     Object.assign(config, {
       ADMIN_TOKEN: randomBytes(32).toString("hex"),
+      MONITOR_TOKEN: randomBytes(32).toString("hex"),
       S3_REGION: "us-east-1",
       S3_BUCKET: "litegit-dev",
       S3_ACCESS_KEY_ID: `litegit-${randomBytes(8).toString("hex")}`,
@@ -538,6 +540,8 @@ try {
     }
     assert.ok(process.env.E2E_BASE_URL, "Missing E2E_BASE_URL");
     baseUrl = process.env.E2E_BASE_URL;
+    if (process.env.MONITOR_TOKEN)
+      config.MONITOR_TOKEN = process.env.MONITOR_TOKEN;
     if (process.env.E2E_MIRROR_TOKEN)
       extraSecrets.add(process.env.E2E_MIRROR_TOKEN);
   }
@@ -612,6 +616,21 @@ try {
     const expected = sha256(bytes);
     const objectPath = `/_diag/objects/${key}`;
 
+    await healthChecks({
+      request,
+      baseUrl: () => baseUrl,
+      monitorToken: config.MONITOR_TOKEN,
+      adminToken: config.ADMIN_TOKEN,
+      runId,
+      check,
+      target: values.target,
+      signal: interrupt.signal,
+      restartWorker: async (overrides = {}) => {
+        await stopWorker();
+        await startWorker(overrides);
+      },
+      secrets: Object.values(config),
+    });
     await check("Auth: missing and wrong tokens", async () => {
       for (const [path, method] of [
         ["/_diag/sha1", "POST"],

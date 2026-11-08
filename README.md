@@ -45,6 +45,8 @@ the end-to-end suite below.
 `mise run build:core` to regenerate the Wasm module. See [core](core/README.md).
 
 Admin API and diagnostic routes require `Authorization: Bearer <ADMIN_TOKEN>`.
+`GET /api/v1/health` uses a separate optional monitor token; see
+[alerting and setup](docs/dogfood.md#alerting).
 Git routes use HTTP Basic with any username and the token as password.
 Configured tokens shorter than 32 UTF-8 bytes fail closed. Local configuration
 is in ignored `worker/.dev.vars`; the example contains local-only values.

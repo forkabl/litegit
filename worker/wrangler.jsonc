@@ -6,7 +6,14 @@
   // Pack indexing is CPU-heavy. Paid-plan POC ceiling; wall/S3 time is separate.
   "limits": { "cpu_ms": 300000 },
   // Development hooks need ENVIRONMENT=dev, set only in local env files.
-  "vars": { "ENVIRONMENT": "production" },
+  "vars": {
+    "ENVIRONMENT": "production",
+    "HEALTH_MIRROR_LAG_SECONDS": "900",
+    "HEALTH_SNAPSHOT_LAG_SECONDS": "900",
+    "HEALTH_WARN_LAG_SECONDS": "120",
+    "HEALTH_JOB_WINDOW_SECONDS": "86400",
+    "HEALTH_MAX_REPOS": "100"
+  },
   "secrets": {
     "required": [
       "ADMIN_TOKEN",

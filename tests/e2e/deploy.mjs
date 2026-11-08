@@ -15,6 +15,7 @@ export async function deploymentChecks(check) {
       const file = join(directory, "secrets.json");
       const values = {
         ADMIN_TOKEN: randomBytes(32).toString("hex"),
+        MONITOR_TOKEN: randomBytes(32).toString("hex"),
         S3_ENDPOINT: "https://s3.invalid",
         S3_REGION: "auto",
         S3_ACCESS_KEY_ID: "test-only-id",
@@ -67,7 +68,38 @@ export async function deploymentChecks(check) {
           assert.ok(plan.secrets[privateName].includes("GITHUB_MIRROR_TOKEN"));
           assert.ok(!plan.secrets[main].includes("GITHUB_MIRROR_TOKEN"));
           assert.ok(!plan.secrets[privateName].includes("ADMIN_TOKEN"));
+          assert.ok(plan.secrets[main].includes("MONITOR_TOKEN"));
+          assert.ok(!plan.secrets[privateName].includes("MONITOR_TOKEN"));
         }
+        for (const invalid of ["", "short", 123, values.ADMIN_TOKEN]) {
+          await writeFile(
+            file,
+            JSON.stringify({ ...values, MONITOR_TOKEN: invalid }),
+            { mode: 0o600 },
+          );
+          await assert.rejects(
+            exec(process.execPath, [
+              "worker/scripts/deploy.mjs",
+              "--profile",
+              "prod",
+              "--secrets-file",
+              file,
+              "--plan",
+            ]),
+          );
+        }
+        const optional = { ...values };
+        delete optional.MONITOR_TOKEN;
+        await writeFile(file, JSON.stringify(optional), { mode: 0o600 });
+        await exec(process.execPath, [
+          "worker/scripts/deploy.mjs",
+          "--profile",
+          "prod",
+          "--secrets-file",
+          file,
+          "--plan",
+        ]);
+        await writeFile(file, JSON.stringify(values), { mode: 0o600 });
         await assert.rejects(
           exec(process.execPath, [
             "worker/scripts/deploy.mjs",

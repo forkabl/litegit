@@ -44,6 +44,7 @@ export async function configurations({
   const compaction = await read("wrangler.compaction.jsonc");
   // Wrangler ignores undeclared .dev.vars secrets when `secrets.required`
   // exists. Declare the optional PAT only when this local run supplied it.
+  if (vars?.MONITOR_TOKEN) main.secrets.required.push("MONITOR_TOKEN");
   if (vars?.GITHUB_MIRROR_TOKEN)
     compaction.secrets.required.push("GITHUB_MIRROR_TOKEN");
   main.name = mainName ?? main.name;
@@ -115,7 +116,7 @@ export async function configurations({
     compaction: paths[1],
     names: { main: main.name, compaction: compaction.name },
     secrets: {
-      main: main.secrets?.required ?? [],
+      main: [...new Set([...(main.secrets?.required ?? []), "MONITOR_TOKEN"])],
       compaction: [
         ...new Set([
           ...(compaction.secrets?.required ?? []),

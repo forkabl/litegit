@@ -49,7 +49,9 @@ async function readSecrets(path, keys, bucket) {
       `S3_BUCKET must be ${bucket} for profile ${values.profile}, or omitted`,
     );
   const resolved = { ...secrets, S3_BUCKET: bucket };
-  const required = keys.filter((key) => key !== "GITHUB_MIRROR_TOKEN");
+  const required = keys.filter(
+    (key) => !["GITHUB_MIRROR_TOKEN", "MONITOR_TOKEN"].includes(key),
+  );
   const missing = required.filter(
     (key) => typeof resolved[key] !== "string" || !resolved[key],
   );
@@ -67,6 +69,17 @@ async function readSecrets(path, keys, bucket) {
     new TextEncoder().encode(resolved.ADMIN_TOKEN).length < 32
   )
     throw new Error("ADMIN_TOKEN must be at least 32 bytes");
+  if (
+    resolved.MONITOR_TOKEN !== undefined &&
+    (typeof resolved.MONITOR_TOKEN !== "string" ||
+      new TextEncoder().encode(resolved.MONITOR_TOKEN).length < 32)
+  )
+    throw new Error("MONITOR_TOKEN must be at least 32 bytes");
+  if (
+    resolved.MONITOR_TOKEN !== undefined &&
+    resolved.MONITOR_TOKEN === resolved.ADMIN_TOKEN
+  )
+    throw new Error("MONITOR_TOKEN must differ from ADMIN_TOKEN");
   let endpoint;
   try {
     endpoint = new URL(resolved.S3_ENDPOINT);

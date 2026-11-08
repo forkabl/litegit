@@ -30,6 +30,7 @@ import {
   validRefName,
   ZERO_OID,
 } from "./git/types";
+import type { RepositoryHealth } from "./health/types";
 import {
   MIRROR_DELAY,
   MIRROR_SCHEMA,
@@ -948,6 +949,8 @@ export class Repository extends DurableObject<Env> {
     if (authority.lease) await this.scheduleAlarmAt(authority.lease.until);
   }
   async configureMirror(config: MirrorConfig | null, generation: number) {
+    const name = this.repositoryName();
+    if (name) await this.durability().enrollHealth(name);
     await this.refreshFence();
     this.assertOpen(generation);
     if (!this.exists()) return null;
@@ -961,6 +964,8 @@ export class Repository extends DurableObject<Env> {
     return this.mirrorState().status(authority.config);
   }
   async mirrorStatus() {
+    const name = this.repositoryName();
+    if (name) await this.durability().enrollHealth(name, true);
     await this.refreshFence();
     if (!this.exists()) return null;
     const authority = await this.auth().mirrorAuthority();
@@ -1104,6 +1109,7 @@ export class Repository extends DurableObject<Env> {
       until: run.until,
     };
     latest.desired = run.version;
+    latest.pendingSince ??= latest.lastAttempt ?? Date.now();
     latest.lastAttempt = Date.now();
     latest.next = run.until;
     this.mirrorState().save(latest);
@@ -1807,7 +1813,51 @@ export class Repository extends DurableObject<Env> {
   async releaseDurabilityPins(owner: string) {
     await this.durability().unpin(owner);
   }
+  async healthState(delayed = false): Promise<RepositoryHealth> {
+    if (delayed) {
+      this.requireDev();
+      await scheduler.wait(4500);
+    }
+    const [auth, authority, durability] = await Promise.all([
+      this.auth().state(),
+      this.auth().mirrorAuthority(),
+      this.durability().healthState(),
+    ]);
+    const m = this.mirrorState().read();
+    const valid =
+      m?.epoch === authority.epoch && m.generation === auth.generation;
+    return {
+      exists: this.exists(),
+      restoring: !!auth.operation,
+      version: this.stateVersion(),
+      mirror: {
+        enabled: !!authority.config,
+        desired: valid ? m.desired : this.stateVersion(),
+        mirrored: valid ? m.mirrored : null,
+        pendingSince: valid ? (m.pendingSince ?? m.lastAttempt) : null,
+        error: valid ? m.error : null,
+        state: !authority.config
+          ? "disabled"
+          : !valid
+            ? "pending"
+            : this.mirrorState().status(authority.config).state,
+      },
+      compaction: this.ctx.storage.sql
+        .exec<{
+          state: string;
+          created: number;
+          until: number | null;
+          error: number;
+        }>(
+          "SELECT state,json_extract(payload,'$.createdAt') AS created,json_extract(payload,'$.until') AS until,CASE WHEN json_extract(payload,'$.error') IS NULL THEN 0 ELSE 1 END AS error FROM compaction_jobs ORDER BY rowid DESC LIMIT 32",
+        )
+        .toArray(),
+      durability,
+    };
+  }
   async durabilityStatus(id?: string) {
+    const name = this.repositoryName();
+    if (name) await this.durability().enrollHealth(name);
     return this.durability().status(id);
   }
   async durabilityJobs() {

@@ -71,7 +71,7 @@ export async function authorized(
   return credential !== undefined && tokenMatches(credential, token);
 }
 
-async function tokenMatches(
+export async function tokenMatches(
   suppliedToken: string,
   token: string,
 ): Promise<boolean> {

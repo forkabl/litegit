@@ -2,6 +2,32 @@
 // Regenerate with: mise run sdk:generate
 
 export type paths = {
+    "/api/v1/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read protected operational health
+         * @description Only the optional MONITOR_TOKEN is accepted, using bearer authentication.
+         *     Admin and repository tokens are rejected. The monitor credential is
+         *     rejected on every other route and method. No checks run before auth.
+         *     Reports bounded R2 reads, the durable repository registry, mirror lag,
+         *     snapshot currency and recent background job failures. Raw job errors,
+         *     credentials and mirror URLs are excluded. Quiet, current snapshots do
+         *     not become unhealthy just because their publication date is old.
+         */
+        get: operations["getHealth"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/repos": {
         parameters: {
             query?: never;
@@ -493,6 +519,24 @@ export type components = {
         };
         /** @enum {string} */
         FileMode: "100644" | "100755" | "120000";
+        HealthCheck: {
+            /** @enum {string} */
+            code: "r2_reachable" | "r2_unreachable" | "registry_empty" | "registry_limit_exceeded" | "registry_reachable" | "health_collection_failed" | "repository_missing" | "repository_restoring" | "durable_objects_reachable" | "durable_objects_unreachable" | "mirror_disabled" | "mirror_error" | "mirror_lag_exceeded" | "mirror_pending" | "mirror_synced" | "snapshot_stale" | "snapshot_pending" | "snapshot_current" | "compaction_job_stalled" | "compaction_job_failed" | "compaction_jobs_ok" | "gc_job_stalled" | "gc_job_failed" | "gc_jobs_ok" | "snapshot_job_stalled" | "snapshot_job_failed" | "snapshot_jobs_ok";
+            /** @description Bounded scalar metrics; no credentials, raw errors or mirror URL. */
+            metrics: {
+                [key: string]: string | number | boolean | null;
+            };
+            repository?: components["schemas"]["RepositoryId"];
+            /** @enum {string} */
+            status: "ok" | "degraded" | "failing";
+        };
+        HealthReport: {
+            /** Format: date-time */
+            checked_at: string;
+            checks: components["schemas"]["HealthCheck"][];
+            /** @enum {string} */
+            status: "ok" | "degraded" | "failing";
+        };
         IdempotencyKey: string;
         IdempotencyKeyReusedError: components["schemas"]["Error"] & {
             /** @constant */
@@ -850,6 +894,8 @@ export type SchemaDurabilityJobResponse = components['schemas']['DurabilityJobRe
 export type SchemaDurabilityStatus = components['schemas']['DurabilityStatus'];
 export type SchemaError = components['schemas']['Error'];
 export type SchemaFileMode = components['schemas']['FileMode'];
+export type SchemaHealthCheck = components['schemas']['HealthCheck'];
+export type SchemaHealthReport = components['schemas']['HealthReport'];
 export type SchemaIdempotencyKey = components['schemas']['IdempotencyKey'];
 export type SchemaIdempotencyKeyReusedError = components['schemas']['IdempotencyKeyReusedError'];
 export type SchemaJobResult = components['schemas']['JobResult'];
@@ -892,6 +938,37 @@ export type ParameterJobId = components['parameters']['JobId'];
 export type ParameterRepositoryId = components['parameters']['RepositoryId'];
 export type $defs = Record<string, never>;
 export interface operations {
+    getHealth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description All checks are ok. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HealthReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            /** @description One or more checks are degraded or failing. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HealthReport"];
+                };
+            };
+        };
+    };
     createRepository: {
         parameters: {
             query?: never;

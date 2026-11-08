@@ -45,7 +45,7 @@ The secrets file is a JSON object with the keys the Worker configs declare
 (`ADMIN_TOKEN`, `S3_ENDPOINT`, `S3_REGION`, `S3_ACCESS_KEY_ID`,
 `S3_SECRET_ACCESS_KEY`). `S3_BUCKET` may be omitted: the profile sets it, and any
 other value fails. The deploy also fails on a missing, empty, or unknown key, an
-admin token under 32 bytes, a non-https endpoint, a relative path, a file inside
+admin or monitor token under 32 bytes, equal admin/monitor tokens, a non-https endpoint, a relative path, a file inside
 the repository, a symlink, or a mode other than 0600. Prod always needs the file,
 so each deploy sets every secret. Each Worker receives only its own keys.
 
@@ -64,6 +64,7 @@ writeFileSync(process.env.LITEGIT_SECRETS_FILE, JSON.stringify({
   S3_REGION: "auto",
   S3_ACCESS_KEY_ID: process.env.LITEGIT_PROD_R2_ACCESS_KEY_ID,
   S3_SECRET_ACCESS_KEY: process.env.LITEGIT_PROD_R2_SECRET_ACCESS_KEY,
+  ...(process.env.MONITOR_TOKEN ? { MONITOR_TOKEN: process.env.MONITOR_TOKEN } : {}),
   ...(process.env.GITHUB_MIRROR_TOKEN ? { GITHUB_MIRROR_TOKEN: process.env.GITHUB_MIRROR_TOKEN } : {}),
 }), { mode: 0o600, flag: "wx" });
 NODE
@@ -195,6 +196,107 @@ await litegit.commit("litegit", {
 Then open the PR on GitHub with `gh pr create --head agent/fix-typo` once the
 branch appears there. Humans merge.
 
+## Alerting
+
+`GET /api/v1/health` accepts only a separate `MONITOR_TOKEN` bearer secret
+(at least 32 UTF-8 bytes, different from ADMIN_TOKEN). Admin and repository
+credentials get 401 here. The monitor credential gets 401 on every other route,
+including Git, and on non-GET methods. An unset or short secret fails closed.
+Unauthorized callers receive only the generic 401, before any storage/DO probes.
+The response is no-store JSON: overall `ok`, `degraded` or `failing`, timestamp,
+and checks with stable codes and scalar metrics. HTTP 200 means ok; HTTP 503
+means degraded/failing. No tokens, mirror URLs, raw job errors or remote bodies
+appear in reports. The SDK's `health()` method returns degraded/failing reports
+as data when constructed with the monitor credential.
+
+Checks are bounded: one S3 ListObjectsV2 read under `health/` (one key, 16 KiB,
+three-second deadline, no writes), registry reachability, and up to four
+concurrent per-repository RPCs within a 15-second collection budget. The RPC
+checks Repository, RepositoryAuth and RepositoryDurability reachability, restore
+fences, mirror delivery, snapshots, and the latest 32 retained compaction/GC/
+snapshot jobs. A private Worker outage becomes visible through failed/stalled
+jobs and lag; the endpoint does not run compaction or a GitHub write as a probe.
+
+| Condition | Default status/threshold |
+| --- | --- |
+| R2/DO unreachable, missing repository or restore fence | Failing |
+| Any enabled mirror's last error | Failing immediately, stable `mirror_*` error only |
+| Mirror versions pending | Ok for 120 s, degraded above 120 s, failing above 900 s |
+| Snapshot behind repository state | Same 120/900 s thresholds; an old but current snapshot stays ok |
+| Latest job failed or retrying with error in last 24 h | Degraded; stalled queued/running/pending work above 900 s fails |
+| A later successful job after a recent failure | Ok, with recent-failure count still reported |
+| Empty registry | Degraded, so an unenrolled deployment cannot look green |
+| Registry above the scan cap | Failing coverage check, never silent truncation; default cap 100 |
+
+Thresholds are main Worker vars in `worker/wrangler.jsonc`:
+`HEALTH_WARN_LAG_SECONDS=120`, `HEALTH_MIRROR_LAG_SECONDS=900`,
+`HEALTH_SNAPSHOT_LAG_SECONDS=900`, `HEALTH_JOB_WINDOW_SECONDS=86400`,
+`HEALTH_MAX_REPOS=100` (hard maximum 500). Change the source config and deploy
+the desired profile. Mirror lag seconds track the oldest still-unmirrored change,
+not the last retry time. Ref-version lag is a distance, not a commit count, and
+is null until a confirmed delivery.
+
+A small registry in the existing durability namespace records repo IDs on first
+metadata/job activity or mirror configuration. It is outside Repository PITR
+and has no public listing. Health does not list the bucket or Cloudflare account
+to discover repositories. For existing idle repositories, enroll each once by
+running `litegit status <repo>` with the configured admin CLI (or reading its
+mirror status API). This also repairs enrollment if the registry was lost. Each
+repo with snapshots/jobs is checked even if its mirror is disabled. Dev-only scoped health queries and two-minute fault fixtures
+exist for E2E; production rejects scoped queries and has no fault endpoint.
+
+One-time production setup, **after the orchestrator deploys this code**:
+
+```sh
+umask 077
+LITEGIT_MONITOR_SETUP_DIR=$(mktemp -d)
+# Keep this same value in your secret manager for future rotations/deploys.
+openssl rand -hex 32 | tr -d '\n' > "$LITEGIT_MONITOR_SETUP_DIR/token"
+# Only the public Worker gets this optional secret. This command deploys a version.
+npm exec --prefix worker -- wrangler secret put MONITOR_TOKEN \
+  --config worker/wrangler.jsonc --name litegit < "$LITEGIT_MONITOR_SETUP_DIR/token"
+gh secret set LITEGIT_MONITOR_TOKEN --repo forkabl/litegit < "$LITEGIT_MONITOR_SETUP_DIR/token"
+# Enroll the existing source repository; repeat for any other existing idle repo.
+litegit status litegit > /dev/null
+MONITOR_TOKEN="$(cat "$LITEGIT_MONITOR_SETUP_DIR/token")" node scripts/health-check.mjs
+rm -rf "$LITEGIT_MONITOR_SETUP_DIR"
+# Run these as the owner so scheduled failure notifications go to that account.
+gh workflow disable health.yml --repo forkabl/litegit
+gh workflow enable health.yml --repo forkabl/litegit
+gh workflow run health.yml --repo forkabl/litegit
+```
+
+Prefer a protected header file or a secret-manager wrapper when invoking curl;
+never paste a real token into command text, commit it, or enable shell tracing.
+The deploy profiles accept optional MONITOR_TOKEN in the mode-0600 secrets JSON,
+validate its length/distinctness, and send it to main only. Omission preserves
+an existing deployed monitor secret. Do not replace required credentials with it.
+See Cloudflare's [secret upload/preservation semantics](https://developers.cloudflare.com/workers/configuration/secrets/#upload-secrets-alongside-code).
+
+`.github/workflows/health.yml` runs at minutes 17 and 47 and on manual dispatch,
+never on pushes or PRs. It prints a short safe summary and fails for any non-ok
+report, invalid response or transport failure. Ensure your GitHub notification
+settings enable failed Actions emails; [scheduled notifications](https://docs.github.com/en/actions/concepts/workflows-and-actions/notifications-for-workflow-runs)
+go to the account that created/last edited the cron schedule, or re-enabled the
+workflow. The owner should disable/re-enable it once as shown above. These are GitHub's workflow notifications,
+not a separate mail integration. [Scheduled Actions can be delayed](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule), so this is an
+operational check rather than a strict 30-minute paging guarantee.
+
+To rotate, generate a new value, set main's MONITOR_TOKEN and GitHub's
+LITEGIT_MONITOR_TOKEN to that same value, update the secret manager/protected
+future-deploy JSON, then run the workflow manually. No private Worker update is
+needed. A check during the short rotation window can get 401.
+To silence during planned maintenance, disable Production health under GitHub
+Actions (or `gh workflow disable health.yml --repo forkabl/litegit`), then enable
+it again with `gh workflow enable health.yml --repo forkabl/litegit` and dispatch
+one run. Do not weaken auth or remove production repos to silence an alert.
+Debug a repository with `litegit status <repo>` using admin credentials; it
+combines refs, packs, snapshot freshness, mirror lag and maintenance jobs on one
+screen. Use `litegit mirror status <repo>` for delivery details, and
+`scripts/health-check.mjs` with MONITOR_TOKEN for the protected deployment report.
+The monitor token cannot call the CLI's admin status endpoint. Inspect the admin
+job APIs and Worker logs for further detail; no raw error text belongs in an alert.
+
 ## When the mirror lags or fails
 
 Litegit keeps accepting pushes; only GitHub (PRs and CI) falls behind. Check:
@@ -260,3 +362,18 @@ target only verifies. Verification requires identical refs from `ls-remote`,
 - At most 1,024 ref updates per push. `HEAD` is always `refs/heads/main`.
 - No shallow or partial clone, LFS, SHA-256 repositories, or thin pushes.
   Protocol v2 requests fall back to v0.
+
+## Health verification
+
+| Gate | Result |
+| --- | --- |
+| `mise run check` | Pass, including OpenAPI/SDK generation drift, Worker types and the CLI build |
+| `mise run e2e:health -- --target local` | 6/6, including absent/weak secrets and RPC deadline |
+| `mise run e2e -- --target local` | 129 pass, 1 skip (real PITR needs the remote history service) |
+| `mise run e2e:journey -- --target local` | 9/9 |
+| Health group on `litegit-dev` with `ENVIRONMENT=dev` | 5/5 on real Workers and R2 |
+
+The dev run used a fresh temporary monitor credential; production secrets and
+GitHub Actions secrets were not changed. The scheduled workflow itself can run
+only after its file reaches the GitHub default branch and the owner completes
+the one-time setup above. No unit tests were added.

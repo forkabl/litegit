@@ -26,6 +26,8 @@ servers:
 security:
   - bearerAuth: []
 tags:
+  - name: health
+    description: Protected operational health. Monitor token only.
   - name: repositories
     description: Create and look up repositories.
   - name: content
@@ -37,6 +39,38 @@ tags:
   - name: admin
     description: Status, mirror, maintenance, restore, and rebuild. Admin token only.
 paths:
+  /api/v1/health:
+    get:
+      operationId: getHealth
+      tags: [health]
+      summary: Read protected operational health
+      description: |
+        Only the optional MONITOR_TOKEN is accepted, using bearer authentication.
+        Admin and repository tokens are rejected. The monitor credential is
+        rejected on every other route and method. No checks run before auth.
+        Reports bounded R2 reads, the durable repository registry, mirror lag,
+        snapshot currency and recent background job failures. Raw job errors,
+        credentials and mirror URLs are excluded. Quiet, current snapshots do
+        not become unhealthy just because their publication date is old.
+      security:
+        - monitorAuth: []
+      responses:
+        "200":
+          description: All checks are ok.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthReport"
+        "503":
+          description: One or more checks are degraded or failing.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthReport"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
   /api/v1/repos:
     post:
       operationId: createRepository
@@ -852,6 +886,10 @@ paths:
           $ref: "#/components/responses/RestoreInProgress"
 components:
   securitySchemes:
+    monitorAuth:
+      type: http
+      scheme: bearer
+      description: Separate MONITOR_TOKEN, at least 32 UTF-8 bytes. Valid only for GET /api/v1/health.
     bearerAuth:
       type: http
       scheme: bearer
@@ -926,6 +964,40 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
   schemas:
+    HealthReport:
+      type: object
+      additionalProperties: false
+      required: [status, checked_at, checks]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded, failing]
+        checked_at:
+          type: string
+          format: date-time
+        checks:
+          type: array
+          maxItems: 3003
+          items:
+            $ref: "#/components/schemas/HealthCheck"
+    HealthCheck:
+      type: object
+      additionalProperties: false
+      required: [code, status, metrics]
+      properties:
+        code:
+          type: string
+          enum: [r2_reachable, r2_unreachable, registry_empty, registry_limit_exceeded, registry_reachable, health_collection_failed, repository_missing, repository_restoring, durable_objects_reachable, durable_objects_unreachable, mirror_disabled, mirror_error, mirror_lag_exceeded, mirror_pending, mirror_synced, snapshot_stale, snapshot_pending, snapshot_current, compaction_job_stalled, compaction_job_failed, compaction_jobs_ok, gc_job_stalled, gc_job_failed, gc_jobs_ok, snapshot_job_stalled, snapshot_job_failed, snapshot_jobs_ok]
+        status:
+          type: string
+          enum: [ok, degraded, failing]
+        repository:
+          $ref: "#/components/schemas/RepositoryId"
+        metrics:
+          type: object
+          description: Bounded scalar metrics; no credentials, raw errors or mirror URL.
+          additionalProperties:
+            type: [string, number, boolean, "null"]
     MirrorConfig:
       type: object
       additionalProperties: false

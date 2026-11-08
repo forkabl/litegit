@@ -4,6 +4,7 @@
   "files": {
     "includes": [
       "worker/**",
+      "scripts/**",
       "tests/e2e/**",
       "sdks/typescript/**",
       "cli/**",

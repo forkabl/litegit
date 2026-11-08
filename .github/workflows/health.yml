@@ -1,0 +1,27 @@
+name: Production health
+
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-health
+  cancel-in-progress: false
+
+jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check Litegit production
+        env:
+          MONITOR_TOKEN: ${{ secrets.LITEGIT_MONITOR_TOKEN }}
+          LITEGIT_HEALTH_URL: https://litegit.arhmjn.workers.dev/api/v1/health
+        run: node scripts/health-check.mjs

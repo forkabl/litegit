@@ -166,3 +166,8 @@ run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --target local --smoke"
 description = "Verify listing pagination, alarm restarts and real remote PITR retention"
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Dogfood:"]
+
+[tasks."e2e:health"]
+description = "Verify protected operational health reporting and alert states"
+depends = ["build:core", "sdk:build"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Health:"]

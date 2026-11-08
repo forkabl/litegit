@@ -2,6 +2,7 @@ import createClient, { type Client } from "openapi-fetch";
 import type { components, paths } from "./generated/schema.js";
 
 export type { components, paths };
+export type HealthReport = components["schemas"]["HealthReport"];
 export type Repository = components["schemas"]["Repository"];
 export type Refs = components["schemas"]["Refs"];
 export type Person = components["schemas"]["Person"];
@@ -124,6 +125,21 @@ export class Litegit {
       headers: { Authorization: `Bearer ${token}` },
       ...(fetch ? { fetch } : {}),
     });
+  }
+
+  /** Construct this client with MONITOR_TOKEN. Degraded reports are data. */
+  async health(): Promise<HealthReport> {
+    const { data, error, response } = await this.raw.GET("/api/v1/health");
+    if (
+      response.status === 503 &&
+      isRecord(error) &&
+      "status" in error &&
+      "checks" in error &&
+      ["ok", "degraded", "failing"].includes(String(error.status)) &&
+      Array.isArray(error.checks)
+    )
+      return error as HealthReport;
+    return ok(data, error, response, "health");
   }
 
   async createRepo(id: string): Promise<Repository> {

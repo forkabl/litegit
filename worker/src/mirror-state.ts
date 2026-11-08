@@ -167,14 +167,16 @@ type DeliveryState = {
   generation: number;
   desired: number;
   mirrored: number | null;
-  run: Pick<
-    MirrorRun,
-    "id" | "generation" | "version" | "until" | "epoch"
-  > | null;
+  run:
+    | (Pick<MirrorRun, "id" | "generation" | "version" | "until" | "epoch"> & {
+        pendingAfter?: number | null;
+      })
+    | null;
   attempts: number;
   next: number | null;
   lastAttempt: number | null;
   error: MirrorErrorCode | null;
+  pendingSince?: number | null;
   results: RefResult[];
 };
 export class MirrorState {
@@ -209,6 +211,7 @@ export class MirrorState {
         attempts: 0,
         next: authority.config ? Date.now() + MIRROR_DELAY : null,
         lastAttempt: null,
+        pendingSince: authority.config ? Date.now() : null,
         error: null,
         results: [],
       };
@@ -220,6 +223,10 @@ export class MirrorState {
   changed(version: number) {
     const state = this.read();
     if (!state) return;
+    if (state.desired === state.mirrored || state.pendingSince == null)
+      state.pendingSince = Date.now();
+    if (state.run && version > state.run.version && !state.run.pendingAfter)
+      state.run.pendingAfter = Date.now();
     state.desired = version;
     // Preserve failure backoff; ordinary bursts debounce behind one alarm.
     if (state.next === null) state.next = Date.now() + MIRROR_DELAY;
@@ -230,6 +237,10 @@ export class MirrorState {
     if (state?.run?.id !== id) return;
     if (result.ok) {
       state.mirrored = state.run.version;
+      state.pendingSince =
+        state.desired === state.mirrored
+          ? null
+          : (state.run.pendingAfter ?? state.pendingSince ?? Date.now());
       state.attempts = 0;
       state.error = null;
       state.next =

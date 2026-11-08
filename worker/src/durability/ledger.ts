@@ -1,5 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 import { devHooksEnabled } from "../dev";
+import {
+  HEALTH_FAULTS,
+  HEALTH_REGISTRY,
+  type HealthFault,
+} from "../health/types";
 import { RestoreInProgress } from "../restore-state";
 import {
   type BucketSnapshot,
@@ -49,7 +54,110 @@ export class RepositoryDurability extends DurableObject<Env> {
       CREATE INDEX IF NOT EXISTS durability_pins_pack ON durability_pins(pack);
       CREATE TABLE IF NOT EXISTS durability_snapshots(version INTEGER PRIMARY KEY,created INTEGER NOT NULL,state TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS durability_jobs(id TEXT PRIMARY KEY,kind TEXT NOT NULL,state TEXT NOT NULL,payload TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS health_registry(id TEXT PRIMARY KEY,created INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS health_enrollment(singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+      CREATE TABLE IF NOT EXISTS health_fault(singleton INTEGER PRIMARY KEY CHECK(singleton=1),repository TEXT NOT NULL,scenario TEXT NOT NULL,until INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS durability_deletes(job TEXT NOT NULL,pack TEXT NOT NULL,PRIMARY KEY(job,pack));`);
+  }
+  async registerHealthRepo(id: string) {
+    if (!/^[a-z0-9-]{1,64}$/.test(id))
+      throw new Error("Invalid health repository");
+    this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO health_registry VALUES(?,?)",
+      id,
+      Date.now(),
+    );
+  }
+  async enrollHealth(id: string, force = false) {
+    if (
+      !force &&
+      this.ctx.storage.sql.exec("SELECT 1 FROM health_enrollment").toArray()
+        .length
+    )
+      return;
+    await this.env.REPOSITORY_DURABILITY.getByName(
+      HEALTH_REGISTRY,
+    ).registerHealthRepo(id);
+    this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO health_enrollment VALUES(1)",
+    );
+  }
+  async healthList(limit: number, repository?: string) {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500)
+      throw new Error("Invalid health limit");
+    return {
+      total: this.ctx.storage.sql
+        .exec<{ n: number }>("SELECT COUNT(*) AS n FROM health_registry")
+        .one().n,
+      repositories: repository
+        ? this.ctx.storage.sql
+            .exec<{ id: string; created: number }>(
+              "SELECT id,created FROM health_registry WHERE id=?",
+              repository,
+            )
+            .toArray()
+        : this.ctx.storage.sql
+            .exec<{ id: string; created: number }>(
+              "SELECT id,created FROM health_registry ORDER BY id LIMIT ?",
+              limit,
+            )
+            .toArray(),
+    };
+  }
+  async setHealthFault(repository: string, scenario: HealthFault) {
+    if (
+      !devHooksEnabled(this.env) ||
+      !HEALTH_FAULTS.includes(scenario) ||
+      !/^[a-z0-9-]{1,64}$/.test(repository)
+    )
+      throw new Error("Invalid health fixture");
+    if (scenario === "clear")
+      this.ctx.storage.sql.exec("DELETE FROM health_fault");
+    else
+      this.ctx.storage.sql.exec(
+        "INSERT INTO health_fault VALUES(1,?,?,?) ON CONFLICT(singleton) DO UPDATE SET repository=excluded.repository,scenario=excluded.scenario,until=excluded.until",
+        repository,
+        scenario,
+        Date.now() + 120000,
+      );
+  }
+  async healthFault() {
+    if (!devHooksEnabled(this.env)) return null;
+    return (
+      this.ctx.storage.sql
+        .exec<{ repository: string; scenario: HealthFault }>(
+          "SELECT repository,scenario FROM health_fault WHERE until>?",
+          Date.now(),
+        )
+        .toArray()[0] ?? null
+    );
+  }
+  async healthState() {
+    const s = this.identity();
+    const snapshot = this.ctx.storage.sql
+      .exec<{ created: number }>(
+        "SELECT created FROM durability_snapshots WHERE version=? AND state='ready'",
+        s?.latest ?? 0,
+      )
+      .toArray()[0];
+    return {
+      latest: s?.latest ?? 0,
+      created: snapshot?.created ?? null,
+      pendingSince: s?.dirty
+        ? Math.max(0, s.snapshot_due - SNAPSHOT_DELAY)
+        : null,
+      jobs: this.ctx.storage.sql
+        .exec<{
+          kind: string;
+          state: string;
+          created: number;
+          until: number | null;
+          error: number;
+        }>(
+          "SELECT kind,state,json_extract(payload,'$.created') AS created,json_extract(payload,'$.until') AS until,CASE WHEN json_extract(payload,'$.error') IS NULL THEN 0 ELSE 1 END AS error FROM durability_jobs ORDER BY rowid DESC LIMIT 32",
+        )
+        .toArray(),
+    };
   }
   private identity() {
     return this.ctx.storage.sql
@@ -112,6 +220,8 @@ export class RepositoryDurability extends DurableObject<Env> {
       return { version, previous, fresh, pack };
     });
     await this.wake(Date.now() + SNAPSHOT_DELAY);
+    const id = this.identity()?.repository;
+    if (id) await this.enrollHealth(id).catch(() => {});
     return result;
   }
   private protect(id: string, version: number, registered = false) {
@@ -602,6 +712,7 @@ export class RepositoryDurability extends DurableObject<Env> {
   async alarm() {
     const state = this.identity();
     if (!state) return;
+    await this.enrollHealth(state.repository).catch(() => {});
     let job = (await this.status()).job;
     if (!job || ["complete", "failed"].includes(job.state)) {
       const due = state.dirty ? state.snapshot_due : state.gc_due;

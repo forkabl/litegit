@@ -1,10 +1,22 @@
 import { initSync, Sha1Hasher } from "../../core/pkg/litegit_core.js";
 import coreModule from "../../core/pkg/litegit_core_bg.wasm";
 import { repositoryApi } from "./api";
-import { authorized } from "./auth";
+import {
+  authorized,
+  basicCredential,
+  bearerCredential,
+  tokenMatches,
+} from "./auth";
 import { devHooksEnabled } from "./dev";
 import { jsonError, methodNotAllowed } from "./errors";
 import { gitRoute } from "./git/service";
+import { healthReport } from "./health/report";
+import {
+  HEALTH_FAULTS,
+  type HealthEnvironment,
+  type HealthFault,
+  registry,
+} from "./health/types";
 import { JsonBodyError, jsonBody } from "./json-body";
 import { diagnosticPack } from "./pack-ingest";
 import {
@@ -28,6 +40,25 @@ const handler = {
     ctx: ExecutionContext,
   ): Promise<Response> {
     const rawPath = new URL(request.url).pathname;
+    const supplied = bearerCredential(request) ?? basicCredential(request);
+    const monitor =
+      supplied !== undefined &&
+      (await tokenMatches(
+        supplied,
+        (env as Env & HealthEnvironment).MONITOR_TOKEN ?? "",
+      ));
+    if (rawPath === "/api/v1/health") {
+      if (!monitor || request.method !== "GET")
+        return jsonError(401, "unauthorized", "Missing or invalid token", {
+          "WWW-Authenticate": "Bearer",
+        });
+      // Health accepts bearer credentials only, even when Git uses Basic.
+      if (bearerCredential(request) === undefined)
+        return jsonError(401, "unauthorized", "Missing or invalid token");
+      return healthReport(request, env, ctx);
+    }
+    if (monitor)
+      return jsonError(401, "unauthorized", "Missing or invalid token");
     if (/^\/[^/]+\.git(?:\/|$)/.test(rawPath)) {
       return gitRoute(request, env, ctx);
     }
@@ -64,6 +95,26 @@ const handler = {
       return jsonError(400, "invalid_path", "Invalid path encoding");
     }
 
+    if (pathname === "/_diag/health") {
+      if (!devHooksEnabled(env))
+        return jsonError(404, "not_found", "Not found");
+      if (request.method !== "POST") return methodNotAllowed("POST");
+      const body = await jsonBody(request, {
+        fields: ["repository", "scenario"],
+      });
+      if (
+        typeof body.repository !== "string" ||
+        !/^[a-z0-9-]{1,64}$/.test(body.repository) ||
+        typeof body.scenario !== "string" ||
+        !HEALTH_FAULTS.includes(body.scenario as HealthFault)
+      )
+        return jsonError(400, "invalid_request", "Invalid health fixture");
+      await registry(env).setHealthFault(
+        body.repository,
+        body.scenario as HealthFault,
+      );
+      return Response.json({ ok: true });
+    }
     let repositoryGeneration: number | undefined;
     const repoPath = /^\/_diag\/repos\/([a-z0-9-]{1,64})(?:\/|$)/.exec(
       pathname,
