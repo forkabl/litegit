@@ -35,7 +35,7 @@ tags:
   - name: tokens
     description: Manage repository tokens. Admin token only.
   - name: admin
-    description: Restore and rebuild repositories. Admin token only.
+    description: Status, mirror, maintenance, restore, and rebuild. Admin token only.
 paths:
   /api/v1/repos:
     post:
@@ -620,6 +620,232 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+  /api/v1/repos/{id}/admin/status:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    get:
+      operationId: getRepositoryStatus
+      tags: [admin]
+      summary: Summarize refs, packs, mirror delivery, and the latest jobs
+      description: |
+        Read-only. Combines the refs, compaction, mirror, and maintenance status
+        with the latest compaction, GC, snapshot, and recovery job.
+      responses:
+        "200":
+          description: Repository status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RepositoryStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+  /api/v1/repos/{id}/admin/compact:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    post:
+      operationId: compact
+      tags: [admin]
+      summary: Schedule compaction of the live packs
+      description: |
+        Returns the queued or running job; a repeated request returns the same
+        job. `all` merges every live pack into one clone pack; `geometric` merges
+        the smallest adjacent packs that violate the size progression.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompactRequest"
+      responses:
+        "202":
+          description: Compaction scheduled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompactionJobResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/MaintenanceUnavailable"
+        "413":
+          $ref: "#/components/responses/JsonTooLarge"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+    get:
+      operationId: getCompaction
+      tags: [admin]
+      summary: Inspect compaction and the live pack set
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "200":
+          description: The requested or latest compaction job and the live packs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompactionStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+  /api/v1/repos/{id}/admin/gc:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    post:
+      operationId: collectGarbage
+      tags: [admin]
+      summary: Schedule garbage collection of retired and orphaned pack files
+      description: |
+        Deletes pack pairs that are past the 31-day grace period, unpinned, and
+        not live. Repeat to resume a pending job. See docs/dogfood-durability.md.
+      responses:
+        "202":
+          description: GC scheduled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DurabilityJobResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/MaintenanceUnavailable"
+        "413":
+          $ref: "#/components/responses/JsonTooLarge"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+    get:
+      operationId: getGarbageCollection
+      tags: [admin]
+      summary: Inspect maintenance jobs
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "200":
+          description: The requested or latest maintenance job of any kind.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DurabilityStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+  /api/v1/repos/{id}/admin/snapshot:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    post:
+      operationId: snapshot
+      tags: [admin]
+      summary: Export a ref and pack-set snapshot to the bucket now
+      responses:
+        "202":
+          description: Snapshot scheduled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DurabilityJobResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/MaintenanceUnavailable"
+        "413":
+          $ref: "#/components/responses/JsonTooLarge"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+    get:
+      operationId: getSnapshot
+      tags: [admin]
+      summary: Inspect maintenance jobs and the latest snapshot
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "200":
+          description: The requested or latest maintenance job of any kind.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DurabilityStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+  /api/v1/repos/{id}/admin/recover:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    post:
+      operationId: recover
+      tags: [admin]
+      summary: Recover repository metadata from the latest bucket snapshot
+      description: |
+        Works even when the repository metadata is absent. Verifies and
+        re-indexes every snapshot pack, then replaces the metadata atomically
+        under the restore fence. Tokens and revocations are preserved.
+      responses:
+        "202":
+          description: Recovery scheduled.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DurabilityJobResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/MaintenanceUnavailable"
+        "413":
+          $ref: "#/components/responses/JsonTooLarge"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
+    get:
+      operationId: getRecovery
+      tags: [admin]
+      summary: Inspect maintenance jobs, including recovery
+      parameters:
+        - $ref: "#/components/parameters/JobId"
+      responses:
+        "200":
+          description: The requested or latest maintenance job of any kind.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DurabilityStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "503":
+          $ref: "#/components/responses/RestoreInProgress"
 components:
   securitySchemes:
     bearerAuth:
@@ -644,7 +870,21 @@ components:
       description: Scoped to the actor and repository. Commit keys bind the raw body; restore keys bind the parsed target timestamp.
       schema:
         $ref: "#/components/schemas/IdempotencyKey"
+    JobId:
+      name: job
+      in: query
+      required: false
+      description: A job ID; the latest job when omitted.
+      schema:
+        type: string
+        maxLength: 128
   responses:
+    MaintenanceUnavailable:
+      description: The job cannot be scheduled, for example while another maintenance kind is busy or for an unknown repository.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     RestoreInProgress:
       description: A restore is pending. Authenticated repository access is fenced; the admin may retry, inspect, or abort through the restore endpoint.
       content:
@@ -1137,6 +1377,212 @@ components:
         refs:
           type: integer
           minimum: 0
+    JobResult:
+      type: object
+      description: Job-specific counters, for example deleted packs or the snapshot version.
+      additionalProperties:
+        type: [string, number, boolean, "null"]
+    CompactRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        mode:
+          type: string
+          enum: [all, geometric]
+          default: all
+    CompactionJob:
+      type: object
+      required: [id, mode, state, phase, createdAt]
+      properties:
+        id:
+          type: string
+        mode:
+          type: string
+          enum: [all, geometric]
+        state:
+          type: string
+          enum: [queued, running, applied, abandoned, failed, noop]
+        phase:
+          type: string
+        createdAt:
+          type: integer
+          description: Milliseconds since the Unix epoch.
+        result:
+          $ref: "#/components/schemas/JobResult"
+        error:
+          type: string
+    CompactionJobResponse:
+      type: object
+      required: [job]
+      properties:
+        job:
+          $ref: "#/components/schemas/CompactionJob"
+    Pack:
+      type: object
+      required: [id, key, idxKey, objectCount, size]
+      properties:
+        id:
+          type: string
+        key:
+          type: string
+        idxKey:
+          type: string
+        objectCount:
+          type: integer
+          minimum: 0
+        size:
+          type: integer
+          minimum: 0
+    CompactionStatus:
+      type: object
+      required: [job, packs, alarmAt, jobs, cloneReady, retired]
+      properties:
+        job:
+          oneOf:
+            - $ref: "#/components/schemas/CompactionJob"
+            - type: "null"
+        packs:
+          type: array
+          items:
+            $ref: "#/components/schemas/Pack"
+        alarmAt:
+          type: [integer, "null"]
+        jobs:
+          type: integer
+          minimum: 0
+        cloneReady:
+          type: boolean
+        retired:
+          type: integer
+          minimum: 0
+    DurabilityJob:
+      type: object
+      required: [id, kind, state, created]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [gc, snapshot, recover]
+        state:
+          type: string
+          enum: [queued, running, pending, complete, failed]
+        created:
+          type: integer
+          description: Milliseconds since the Unix epoch.
+        result:
+          $ref: "#/components/schemas/JobResult"
+        error:
+          type: string
+    DurabilityJobResponse:
+      type: object
+      required: [job]
+      properties:
+        job:
+          $ref: "#/components/schemas/DurabilityJob"
+    DurabilityStatus:
+      type: object
+      required: [job, latestSnapshot, retainedJobs]
+      properties:
+        job:
+          oneOf:
+            - $ref: "#/components/schemas/DurabilityJob"
+            - type: "null"
+        latestSnapshot:
+          type: integer
+          minimum: 0
+          description: Version of the latest published snapshot; 0 if none.
+        retainedJobs:
+          type: integer
+          minimum: 0
+    JobSummary:
+      type: object
+      required: [id, kind, state, created_at, error, result]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [compact, gc, snapshot, recover]
+        state:
+          type: string
+        created_at:
+          type: [string, "null"]
+          format: date-time
+        error:
+          type: [string, "null"]
+        result:
+          oneOf:
+            - $ref: "#/components/schemas/JobResult"
+            - type: "null"
+    RepositoryStatus:
+      type: object
+      required: [id, remote_url, head, head_oid, refs, packs, mirror, latest_snapshot, jobs]
+      properties:
+        id:
+          $ref: "#/components/schemas/RepositoryId"
+        remote_url:
+          type: string
+          format: uri
+        head:
+          type: string
+        head_oid:
+          oneOf:
+            - $ref: "#/components/schemas/ObjectId"
+            - type: "null"
+        refs:
+          type: object
+          required: [total, branches, tags]
+          properties:
+            total:
+              type: integer
+              minimum: 0
+            branches:
+              type: integer
+              minimum: 0
+            tags:
+              type: integer
+              minimum: 0
+        packs:
+          type: object
+          required: [live, retired, objects, bytes, clone_ready]
+          properties:
+            live:
+              type: integer
+              minimum: 0
+            retired:
+              type: integer
+              minimum: 0
+            objects:
+              type: integer
+              minimum: 0
+            bytes:
+              type: integer
+              minimum: 0
+            clone_ready:
+              type: boolean
+              description: A stored clone pack matches the current refs.
+        mirror:
+          $ref: "#/components/schemas/MirrorStatus"
+        latest_snapshot:
+          type: [integer, "null"]
+          minimum: 1
+        jobs:
+          type: object
+          required: [compact, gc, snapshot, recover]
+          properties:
+            compact:
+              $ref: "#/components/schemas/NullableJobSummary"
+            gc:
+              $ref: "#/components/schemas/NullableJobSummary"
+            snapshot:
+              $ref: "#/components/schemas/NullableJobSummary"
+            recover:
+              $ref: "#/components/schemas/NullableJobSummary"
+    NullableJobSummary:
+      oneOf:
+        - $ref: "#/components/schemas/JobSummary"
+        - type: "null"
     Error:
       type: object
       required: [error]

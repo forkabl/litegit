@@ -22,6 +22,12 @@ export type RestoreOperation =
 export type MirrorConfig = components["schemas"]["MirrorConfig"];
 export type MirrorStatus = components["schemas"]["MirrorStatus"];
 export type RebuildResult = components["schemas"]["RebuildResult"];
+export type RepositoryStatus = components["schemas"]["RepositoryStatus"];
+export type JobSummary = components["schemas"]["JobSummary"];
+export type CompactionJob = components["schemas"]["CompactionJob"];
+export type CompactionStatus = components["schemas"]["CompactionStatus"];
+export type DurabilityJob = components["schemas"]["DurabilityJob"];
+export type DurabilityStatus = components["schemas"]["DurabilityStatus"];
 
 export interface TokenInput {
   access: "read" | "write";
@@ -313,6 +319,57 @@ export class Litegit {
       { params: { path: { id } } },
     );
     return ok(data, error, response, "rebuildObjects");
+  }
+
+  /** Admin only. Refs, packs, mirror delivery, and the latest job of each kind. */
+  async status(id: string): Promise<RepositoryStatus> {
+    const { data, error, response } = await this.raw.GET(
+      "/api/v1/repos/{id}/admin/status",
+      { params: { path: { id } } },
+    );
+    return ok(data, error, response, "status");
+  }
+
+  /** Admin only. Returns the queued or already running compaction job. */
+  async compact(
+    id: string,
+    mode: "all" | "geometric" = "all",
+  ): Promise<CompactionJob> {
+    const { data, error, response } = await this.raw.POST(
+      "/api/v1/repos/{id}/admin/compact",
+      { params: { path: { id } }, body: { mode } },
+    );
+    return ok(data, error, response, "compact").job;
+  }
+
+  /** The given or latest compaction job and the live packs. */
+  async compaction(id: string, jobId?: string): Promise<CompactionStatus> {
+    const { data, error, response } = await this.raw.GET(
+      "/api/v1/repos/{id}/admin/compact",
+      { params: { path: { id }, query: jobId ? { job: jobId } : {} } },
+    );
+    return ok(data, error, response, "compaction");
+  }
+
+  /** Admin only. Schedules GC, a snapshot export, or bucket recovery. */
+  async maintain(
+    id: string,
+    kind: "gc" | "snapshot" | "recover",
+  ): Promise<DurabilityJob> {
+    const { data, error, response } = await this.raw.POST(
+      `/api/v1/repos/{id}/admin/${kind}`,
+      { params: { path: { id } } },
+    );
+    return ok(data, error, response, kind).job;
+  }
+
+  /** The given or latest maintenance job of any kind, and the latest snapshot. */
+  async maintenance(id: string, jobId?: string): Promise<DurabilityStatus> {
+    const { data, error, response } = await this.raw.GET(
+      "/api/v1/repos/{id}/admin/gc",
+      { params: { path: { id }, query: jobId ? { job: jobId } : {} } },
+    );
+    return ok(data, error, response, "maintenance");
   }
 
   async operation(id: string, idempotencyKey: string): Promise<Operation> {

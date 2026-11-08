@@ -22,6 +22,30 @@ run = ["npm ci --prefix sdks/typescript", "npm run generate --prefix sdks/typesc
 description = "Install and build the TypeScript SDK"
 run = ["npm ci --prefix sdks/typescript", "npm run build --prefix sdks/typescript"]
 
+[tasks."cli:build"]
+description = "Build the TypeScript SDK and the litegit admin CLI when their sources change"
+sources = [
+  "sdks/typescript/src/**/*.ts",
+  "sdks/typescript/package*.json",
+  "sdks/typescript/tsconfig.json",
+  "cli/src/**/*.ts",
+  "cli/package*.json",
+  "cli/tsconfig.json",
+]
+outputs = ["sdks/typescript/dist/index.js", "cli/dist/main.js"]
+run = [
+  "npm ci --prefix sdks/typescript",
+  "npm run build --prefix sdks/typescript",
+  "npm ci --prefix cli",
+  "npm run build --prefix cli",
+]
+
+[tasks.litegit]
+description = "Run the litegit admin CLI, for example: mise run litegit -- status litegit"
+depends = ["cli:build"]
+quiet = true
+run = "node cli/dist/main.js"
+
 [tasks."e2e:api"]
 description = "Run only the agent API checks against a local or remote Worker"
 depends = ["build:core", "sdk:build"]
@@ -33,7 +57,7 @@ depends = ["build:core"]
 run = ["npm ci --prefix worker", "npm run types --prefix worker", "npm run dev --prefix worker"]
 
 [tasks.check]
-description = "Check formatting, lint, types, native Rust tests, the API spec, and SDK drift"
+description = "Check formatting, lint, types, native Rust tests, the API spec, SDK drift, and the CLI build"
 depends = ["build:core"]
 run = [
   "cargo fmt --manifest-path core/Cargo.toml --check",
@@ -43,11 +67,13 @@ run = [
   "npm run check --prefix worker",
   "npm ci --prefix sdks/typescript",
   "npm run check --prefix sdks/typescript",
+  "npm ci --prefix cli",
+  "npm run build --prefix cli",
 ]
 
 [tasks.e2e]
 description = "Run the local or remote acceptance suite"
-depends = ["build:core", "sdk:build"]
+depends = ["build:core", "cli:build"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs"]
 
 [tasks."e2e:core"]
@@ -112,6 +138,11 @@ run = ["npm ci --prefix worker", "node worker/scripts/deploy.mjs"]
 description = "Verify GC grace, snapshot recovery, and concurrent metadata changes"
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Durability:"]
+
+[tasks."e2e:cli"]
+description = "Run every litegit CLI command against a local or remote Worker"
+depends = ["build:core", "cli:build"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only CLI:"]
 
 [tasks."e2e:mirror"]
 description = "Run GitHub mirror delivery checks against a local or remote target"

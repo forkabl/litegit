@@ -1810,6 +1810,9 @@ export class Repository extends DurableObject<Env> {
   async durabilityStatus(id?: string) {
     return this.durability().status(id);
   }
+  async durabilityJobs() {
+    return this.durability().latestJobs();
+  }
   async inspectDurabilityForTest(ids: string[]) {
     this.requireDev();
     await this.refreshFence();

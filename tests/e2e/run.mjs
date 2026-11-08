@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { configurations } from "../../worker/scripts/config.mjs";
 import { apiChecks } from "./api.mjs";
+import { cliChecks } from "./cli.mjs";
 import { deploymentChecks } from "./deploy.mjs";
 import { dogfoodChecks } from "./dogfood.mjs";
 import { durabilityChecks } from "./durability.mjs";
@@ -509,8 +510,10 @@ try {
       !values.journey &&
       !values.smoke &&
       (!values.only ||
-        values.only.startsWith("Mirror:") ||
-        "Mirror:".startsWith(values.only))
+        ["Mirror:", "CLI:"].some(
+          (group) =>
+            values.only.startsWith(group) || group.startsWith(values.only),
+        ))
     ) {
       config.GITHUB_MIRROR_TOKEN = randomBytes(32).toString("hex");
       mirrorFixture = await mirrorTarget({
@@ -1204,6 +1207,17 @@ try {
       request,
       redact,
       signal: interrupt.signal,
+    });
+    await cliChecks({
+      baseUrl,
+      token: config.ADMIN_TOKEN,
+      runId,
+      scratch,
+      check,
+      redact,
+      signal: interrupt.signal,
+      fixture: mirrorFixture,
+      mirrorToken: config.GITHUB_MIRROR_TOKEN,
     });
   }
 } catch (error) {

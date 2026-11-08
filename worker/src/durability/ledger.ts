@@ -511,6 +511,19 @@ export class RepositoryDurability extends DurableObject<Env> {
         .one().n,
     };
   }
+  /** The latest job of each kind, for the read-only admin status. */
+  async latestJobs() {
+    const jobs: Partial<Record<DurabilityJob["kind"], DurabilityJob>> = {};
+    for (const { payload } of this.ctx.storage.sql
+      .exec<{ payload: string }>(
+        "SELECT payload FROM durability_jobs WHERE rowid IN (SELECT MAX(rowid) FROM durability_jobs GROUP BY kind)",
+      )
+      .toArray()) {
+      const job = JSON.parse(payload) as DurabilityJob;
+      jobs[job.kind] = job;
+    }
+    return { jobs, latestSnapshot: this.identity()?.latest ?? 0 };
+  }
   async request(kind: DurabilityJob["kind"], now = Date.now()) {
     if (!devHooksEnabled(this.env) && Math.abs(now - Date.now()) > 10000)
       throw new Error("Clock override disabled");

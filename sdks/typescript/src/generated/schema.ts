@@ -38,6 +38,55 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/repos/{id}/admin/compact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        /** Inspect compaction and the live pack set */
+        get: operations["getCompaction"];
+        put?: never;
+        /**
+         * Schedule compaction of the live packs
+         * @description Returns the queued or running job; a repeated request returns the same
+         *     job. `all` merges every live pack into one clone pack; `geometric` merges
+         *     the smallest adjacent packs that violate the size progression.
+         */
+        post: operations["compact"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{id}/admin/gc": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        /** Inspect maintenance jobs */
+        get: operations["getGarbageCollection"];
+        put?: never;
+        /**
+         * Schedule garbage collection of retired and orphaned pack files
+         * @description Deletes pack pairs that are past the 31-day grace period, unpinned, and
+         *     not live. Repeat to resume a pending job. See docs/dogfood-durability.md.
+         */
+        post: operations["collectGarbage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/repos/{id}/admin/rebuild-objects": {
         parameters: {
             query?: never;
@@ -56,6 +105,31 @@ export type paths = {
          *     transaction.
          */
         post: operations["rebuildObjects"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{id}/admin/recover": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        /** Inspect maintenance jobs, including recovery */
+        get: operations["getRecovery"];
+        put?: never;
+        /**
+         * Recover repository metadata from the latest bucket snapshot
+         * @description Works even when the repository metadata is absent. Verifies and
+         *     re-indexes every snapshot pack, then replaces the metadata atomically
+         *     under the restore fence. Tokens and revocations are preserved.
+         */
+        post: operations["recover"];
         delete?: never;
         options?: never;
         head?: never;
@@ -97,6 +171,49 @@ export type paths = {
          *     tokens. A previously failed unscheduled operation is already unfenced.
          */
         delete: operations["abortRestore"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{id}/admin/snapshot": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        /** Inspect maintenance jobs and the latest snapshot */
+        get: operations["getSnapshot"];
+        put?: never;
+        /** Export a ref and pack-set snapshot to the bucket now */
+        post: operations["snapshot"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{id}/admin/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Summarize refs, packs, mirror delivery, and the latest jobs
+         * @description Read-only. Combines the refs, compaction, mirror, and maintenance status
+         *     with the latest compaction, GC, snapshot, and recovery job.
+         */
+        get: operations["getRepositoryStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -287,6 +404,36 @@ export type components = {
             parents: components["schemas"]["ObjectId"][];
             tree: components["schemas"]["ObjectId"];
         };
+        CompactionJob: {
+            /** @description Milliseconds since the Unix epoch. */
+            createdAt: number;
+            error?: string;
+            id: string;
+            /** @enum {string} */
+            mode: "all" | "geometric";
+            phase: string;
+            result?: components["schemas"]["JobResult"];
+            /** @enum {string} */
+            state: "queued" | "running" | "applied" | "abandoned" | "failed" | "noop";
+        };
+        CompactionJobResponse: {
+            job: components["schemas"]["CompactionJob"];
+        };
+        CompactionStatus: {
+            alarmAt: number | null;
+            cloneReady: boolean;
+            job: components["schemas"]["CompactionJob"] | null;
+            jobs: number;
+            packs: components["schemas"]["Pack"][];
+            retired: number;
+        };
+        CompactRequest: {
+            /**
+             * @default all
+             * @enum {string}
+             */
+            mode?: "all" | "geometric";
+        };
         ConflictError: components["schemas"]["Error"] & {
             /** @description Current branch commit, or null if the branch does not exist. */
             current_head: components["schemas"]["ObjectId"] | null;
@@ -313,6 +460,26 @@ export type components = {
             op: "delete";
             path: components["schemas"]["Path"];
         };
+        DurabilityJob: {
+            /** @description Milliseconds since the Unix epoch. */
+            created: number;
+            error?: string;
+            id: string;
+            /** @enum {string} */
+            kind: "gc" | "snapshot" | "recover";
+            result?: components["schemas"]["JobResult"];
+            /** @enum {string} */
+            state: "queued" | "running" | "pending" | "complete" | "failed";
+        };
+        DurabilityJobResponse: {
+            job: components["schemas"]["DurabilityJob"];
+        };
+        DurabilityStatus: {
+            job: components["schemas"]["DurabilityJob"] | null;
+            /** @description Version of the latest published snapshot; 0 if none. */
+            latestSnapshot: number;
+            retainedJobs: number;
+        };
         Error: {
             /** @description Machine-readable error code. */
             error: string;
@@ -325,6 +492,20 @@ export type components = {
         IdempotencyKeyReusedError: components["schemas"]["Error"] & {
             /** @constant */
             error?: "idempotency_key_reused";
+        };
+        /** @description Job-specific counters, for example deleted packs or the snapshot version. */
+        JobResult: {
+            [key: string]: string | number | boolean | null;
+        };
+        JobSummary: {
+            /** Format: date-time */
+            created_at: string | null;
+            error: string | null;
+            id: string;
+            /** @enum {string} */
+            kind: "compact" | "gc" | "snapshot" | "recover";
+            result: components["schemas"]["JobResult"] | null;
+            state: string;
         };
         MirrorConfig: {
             refs: ("refs/heads/*" | "refs/tags/*")[];
@@ -361,11 +542,19 @@ export type components = {
             /** @constant */
             error?: "not_found";
         };
+        NullableJobSummary: components["schemas"]["JobSummary"] | null;
         ObjectId: string;
         Operation: {
             result: components["schemas"]["CommitResult"];
             /** @constant */
             status: "committed";
+        };
+        Pack: {
+            id: string;
+            idxKey: string;
+            key: string;
+            objectCount: number;
+            size: number;
         };
         /**
          * @description Repository-relative path. Rejected with 400: empty segments, `.`, `..`,
@@ -418,6 +607,34 @@ export type components = {
             remote_url: string;
         };
         RepositoryId: string;
+        RepositoryStatus: {
+            head: string;
+            head_oid: components["schemas"]["ObjectId"] | null;
+            id: components["schemas"]["RepositoryId"];
+            jobs: {
+                compact: components["schemas"]["NullableJobSummary"];
+                gc: components["schemas"]["NullableJobSummary"];
+                recover: components["schemas"]["NullableJobSummary"];
+                snapshot: components["schemas"]["NullableJobSummary"];
+            };
+            latest_snapshot: number | null;
+            mirror: components["schemas"]["MirrorStatus"];
+            packs: {
+                bytes: number;
+                /** @description A stored clone pack matches the current refs. */
+                clone_ready: boolean;
+                live: number;
+                objects: number;
+                retired: number;
+            };
+            refs: {
+                branches: number;
+                tags: number;
+                total: number;
+            };
+            /** Format: uri */
+            remote_url: string;
+        };
         RestoreAborted: {
             /** @enum {string} */
             action: "abort";
@@ -563,6 +780,15 @@ export type components = {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description The job cannot be scheduled, for example while another maintenance kind is busy or for an unknown repository. */
+        MaintenanceUnavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         /** @description The repository does not exist. */
         NotFound: {
             headers: {
@@ -594,6 +820,8 @@ export type components = {
     parameters: {
         /** @description Scoped to the actor and repository. Commit keys bind the raw body; restore keys bind the parsed target timestamp. */
         IdempotencyKey: components["schemas"]["IdempotencyKey"];
+        /** @description A job ID; the latest job when omitted. */
+        JobId: string;
         RepositoryId: components["schemas"]["RepositoryId"];
     };
     requestBodies: never;
@@ -603,20 +831,31 @@ export type components = {
 export type SchemaChange = components['schemas']['Change'];
 export type SchemaCommitRequest = components['schemas']['CommitRequest'];
 export type SchemaCommitResult = components['schemas']['CommitResult'];
+export type SchemaCompactionJob = components['schemas']['CompactionJob'];
+export type SchemaCompactionJobResponse = components['schemas']['CompactionJobResponse'];
+export type SchemaCompactionStatus = components['schemas']['CompactionStatus'];
+export type SchemaCompactRequest = components['schemas']['CompactRequest'];
 export type SchemaConflictError = components['schemas']['ConflictError'];
 export type SchemaCreatedToken = components['schemas']['CreatedToken'];
 export type SchemaCreateRepositoryRequest = components['schemas']['CreateRepositoryRequest'];
 export type SchemaCreateTokenRequest = components['schemas']['CreateTokenRequest'];
 export type SchemaDeleteChange = components['schemas']['DeleteChange'];
+export type SchemaDurabilityJob = components['schemas']['DurabilityJob'];
+export type SchemaDurabilityJobResponse = components['schemas']['DurabilityJobResponse'];
+export type SchemaDurabilityStatus = components['schemas']['DurabilityStatus'];
 export type SchemaError = components['schemas']['Error'];
 export type SchemaFileMode = components['schemas']['FileMode'];
 export type SchemaIdempotencyKey = components['schemas']['IdempotencyKey'];
 export type SchemaIdempotencyKeyReusedError = components['schemas']['IdempotencyKeyReusedError'];
+export type SchemaJobResult = components['schemas']['JobResult'];
+export type SchemaJobSummary = components['schemas']['JobSummary'];
 export type SchemaMirrorConfig = components['schemas']['MirrorConfig'];
 export type SchemaMirrorStatus = components['schemas']['MirrorStatus'];
 export type SchemaNotFoundError = components['schemas']['NotFoundError'];
+export type SchemaNullableJobSummary = components['schemas']['NullableJobSummary'];
 export type SchemaObjectId = components['schemas']['ObjectId'];
 export type SchemaOperation = components['schemas']['Operation'];
+export type SchemaPack = components['schemas']['Pack'];
 export type SchemaPath = components['schemas']['Path'];
 export type SchemaPerson = components['schemas']['Person'];
 export type SchemaPutChange = components['schemas']['PutChange'];
@@ -626,6 +865,7 @@ export type SchemaRefPrefixes = components['schemas']['RefPrefixes'];
 export type SchemaRefs = components['schemas']['Refs'];
 export type SchemaRepository = components['schemas']['Repository'];
 export type SchemaRepositoryId = components['schemas']['RepositoryId'];
+export type SchemaRepositoryStatus = components['schemas']['RepositoryStatus'];
 export type SchemaRestoreAborted = components['schemas']['RestoreAborted'];
 export type SchemaRestoreFailed = components['schemas']['RestoreFailed'];
 export type SchemaRestorePending = components['schemas']['RestorePending'];
@@ -638,10 +878,12 @@ export type SchemaTokenList = components['schemas']['TokenList'];
 export type ResponseBadRequest = components['responses']['BadRequest'];
 export type ResponseForbidden = components['responses']['Forbidden'];
 export type ResponseJsonTooLarge = components['responses']['JsonTooLarge'];
+export type ResponseMaintenanceUnavailable = components['responses']['MaintenanceUnavailable'];
 export type ResponseNotFound = components['responses']['NotFound'];
 export type ResponseRestoreInProgress = components['responses']['RestoreInProgress'];
 export type ResponseUnauthorized = components['responses']['Unauthorized'];
 export type ParameterIdempotencyKey = components['parameters']['IdempotencyKey'];
+export type ParameterJobId = components['parameters']['JobId'];
 export type ParameterRepositoryId = components['parameters']['RepositoryId'];
 export type $defs = Record<string, never>;
 export interface operations {
@@ -713,6 +955,124 @@ export interface operations {
             503: components["responses"]["RestoreInProgress"];
         };
     };
+    getCompaction: {
+        parameters: {
+            query?: {
+                /** @description A job ID; the latest job when omitted. */
+                job?: components["parameters"]["JobId"];
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requested or latest compaction job and the live packs. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompactionStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    compact: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CompactRequest"];
+            };
+        };
+        responses: {
+            /** @description Compaction scheduled. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompactionJobResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["MaintenanceUnavailable"];
+            413: components["responses"]["JsonTooLarge"];
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    getGarbageCollection: {
+        parameters: {
+            query?: {
+                /** @description A job ID; the latest job when omitted. */
+                job?: components["parameters"]["JobId"];
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requested or latest maintenance job of any kind. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DurabilityStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    collectGarbage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description GC scheduled. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DurabilityJobResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["MaintenanceUnavailable"];
+            413: components["responses"]["JsonTooLarge"];
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
     rebuildObjects: {
         parameters: {
             query?: never;
@@ -764,6 +1124,62 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    getRecovery: {
+        parameters: {
+            query?: {
+                /** @description A job ID; the latest job when omitted. */
+                job?: components["parameters"]["JobId"];
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requested or latest maintenance job of any kind. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DurabilityStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    recover: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recovery scheduled. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DurabilityJobResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["MaintenanceUnavailable"];
+            413: components["responses"]["JsonTooLarge"];
             503: components["responses"]["RestoreInProgress"];
         };
     };
@@ -928,6 +1344,88 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    getSnapshot: {
+        parameters: {
+            query?: {
+                /** @description A job ID; the latest job when omitted. */
+                job?: components["parameters"]["JobId"];
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requested or latest maintenance job of any kind. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DurabilityStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    snapshot: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Snapshot scheduled. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DurabilityJobResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            409: components["responses"]["MaintenanceUnavailable"];
+            413: components["responses"]["JsonTooLarge"];
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    getRepositoryStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Repository status. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepositoryStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             503: components["responses"]["RestoreInProgress"];
         };
     };

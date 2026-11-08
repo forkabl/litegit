@@ -1,0 +1,26 @@
+{
+  "name": "@litegit/cli",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Admin CLI for a Litegit deployment",
+  "type": "module",
+  "bin": {
+    "litegit": "dist/main.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc --project tsconfig.json"
+  },
+  "dependencies": {
+    "@litegit/sdk": "file:../sdks/typescript"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "5.9.3"
+  }
+}

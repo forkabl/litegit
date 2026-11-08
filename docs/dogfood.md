@@ -14,7 +14,18 @@ then merged by pushing to Litegit `main`. GitHub marks the PR merged when its he
 commit reaches `main` through the mirror. Never merge, commit, or push on GitHub:
 the mirror overwrites GitHub with Litegit's refs.
 
-Below, `LITEGIT=https://litegit.<account-subdomain>.workers.dev`.
+Below, `LITEGIT_URL=https://litegit.arhmjn.workers.dev` and `litegit` is the
+[admin CLI](../cli/README.md), configured once per shell:
+
+```sh
+mise run cli:build
+export LITEGIT_URL=https://litegit.arhmjn.workers.dev
+alias litegit="node $PWD/cli/dist/main.js --secrets-file /absolute/path/litegit-prod.env"
+```
+
+The secrets file is a mode 0600 dotenv file with `LITEGIT_PROD_ADMIN_TOKEN`;
+`LITEGIT_ADMIN_TOKEN` in the environment works too. The CLI never takes or
+prints the admin token.
 
 ## Production deployment
 
@@ -81,7 +92,7 @@ the API, admin, and Git routes, and that `git ls-remote` matches the API refs.
 With `ADMIN_TOKEN` set it also checks that dev hooks answer 404.
 
 ```sh
-LITEGIT_TOKEN=<any token of the repo> mise run e2e:smoke -- --target "$LITEGIT" --repo litegit
+LITEGIT_TOKEN=<any token of the repo> mise run e2e:smoke -- --target "$LITEGIT_URL" --repo litegit
 # Also clone and fsck:                                   ... --repo litegit --clone
 # Fresh deployment: create a smoke-<time> repo, push, clone (needs ADMIN_TOKEN): --create
 # Against litegit-dev deployed with --environment dev, add --dev-hooks.
@@ -89,28 +100,30 @@ LITEGIT_TOKEN=<any token of the repo> mise run e2e:smoke -- --target "$LITEGIT" 
 
 ## One-time setup
 
-1. Create the repository and a write token with the admin token. The token is
-   shown once.
+1. Create the repository and copy the full history from GitHub with a
+   short-lived write token (see [Migration](#migration)), then revoke it:
 
    ```sh
-   curl -fsS -H "Authorization: Bearer $LITEGIT_PROD_ADMIN_TOKEN" \
-     -H 'Content-Type: application/json' -d '{"id":"litegit"}' "$LITEGIT/api/v1/repos"
-   curl -fsS -H "Authorization: Bearer $LITEGIT_PROD_ADMIN_TOKEN" \
-     -H 'Content-Type: application/json' \
-     -d '{"access":"write","expires_at":"2027-02-01T00:00:00Z"}' \
-     "$LITEGIT/api/v1/repos/litegit/tokens" | jq -r .token | pbcopy
+   litegit repo create litegit
+   LITEGIT_TOKEN=$(litegit token create litegit --access write --expires 1h) \
+     mise run migrate -- --source git@github.com:forkabl/litegit.git --target "$LITEGIT_URL/litegit.git"
+   litegit token list litegit && litegit token revoke litegit <id>
    ```
 
-2. Copy the full history from GitHub and verify it (see [Migration](#migration)),
-   then [configure the mirror](dogfood-mirror.md#configuration) for both heads and tags.
-3. Store the token in the macOS keychain through Git's credential helper:
+2. Mirror heads and tags to GitHub ([details](dogfood-mirror.md#configuration)):
+
+   ```sh
+   litegit mirror set litegit https://github.com/forkabl/litegit.git --refs heads,tags
+   litegit mirror status litegit
+   ```
+
+3. Create your write token straight into the macOS keychain through Git's
+   credential helper. Nothing secret is printed; if no helper stores it, the
+   token is revoked and the command fails.
 
    ```sh
    git config --global credential.helper osxkeychain
-   read -rs TOKEN   # paste, then Enter
-   printf 'protocol=https\nhost=%s\nusername=litegit\npassword=%s\n\n' \
-     "${LITEGIT#https://}" "$TOKEN" | git credential approve
-   unset TOKEN
+   litegit token create litegit --access write --expires 90d --keychain
    ```
 
 4. Point the checkout at Litegit and make GitHub fetch-only:
@@ -118,7 +131,7 @@ LITEGIT_TOKEN=<any token of the repo> mise run e2e:smoke -- --target "$LITEGIT" 
    ```sh
    git remote rename origin github
    git remote set-url --push github DISABLED
-   git remote add origin "$LITEGIT/litegit.git"
+   git remote add origin "$LITEGIT_URL/litegit.git"
    git fetch origin && git branch -u origin/main main
    ```
 
@@ -141,14 +154,17 @@ git push origin --delete my-change
 Only a fast-forward of `main` to the PR head (or a merge commit containing it)
 marks the PR merged. A squash made after CI ran is untested and leaves the PR open.
 
+`litegit status litegit` shows refs, packs, the latest snapshot, mirror state
+and lag, and the latest compaction, GC, snapshot, and recovery jobs on one
+screen. Compaction, snapshots, and GC run automatically; `litegit compact`,
+`snapshot`, and `gc` (with `--wait`) force them.
+
 ## Agents
 
 Give each agent a short-lived write token limited to its branches:
 
 ```sh
-curl -fsS -H "Authorization: Bearer $LITEGIT_PROD_ADMIN_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"access":"write","ref_prefixes":["refs/heads/agent/"],"expires_at":"<RFC 3339>"}' \
-  "$LITEGIT/api/v1/repos/litegit/tokens"
+LITEGIT_TOKEN=$(litegit token create litegit --access write --ref-prefix refs/heads/agent/ --expires 7d)
 ```
 
 With Git, keep the token in the environment, never in a URL or `.git/config`:
@@ -156,7 +172,7 @@ With Git, keep the token in the environment, never in a URL or `.git/config`:
 ```sh
 git -c credential.helper= \
   -c credential.helper='!f() { echo username=agent; echo "password=$LITEGIT_TOKEN"; }; f' \
-  clone "$LITEGIT/litegit.git"
+  clone "$LITEGIT_URL/litegit.git"
 ```
 
 Without a checkout, use the [TypeScript SDK](../sdks/typescript) (or the
@@ -164,7 +180,7 @@ Without a checkout, use the [TypeScript SDK](../sdks/typescript) (or the
 
 ```ts
 import { Litegit } from "@litegit/sdk";
-const litegit = new Litegit({ baseUrl: LITEGIT, token: process.env.LITEGIT_TOKEN });
+const litegit = new Litegit({ baseUrl: process.env.LITEGIT_URL, token: process.env.LITEGIT_TOKEN });
 const { refs } = await litegit.refs("litegit");
 await litegit.commit("litegit", {
   idempotencyKey: crypto.randomUUID(), // reuse it when retrying a lost response
@@ -181,18 +197,22 @@ branch appears there. Humans merge.
 
 ## When the mirror lags or fails
 
-Litegit keeps accepting pushes; only GitHub (PRs and CI) falls behind. Compare:
+Litegit keeps accepting pushes; only GitHub (PRs and CI) falls behind. Check:
 
 ```sh
+litegit mirror status litegit   # state, lag, last attempt, next retry, error code
 git ls-remote origin refs/heads/main; git ls-remote github refs/heads/main
 ```
 
-A lag of a few seconds is normal. If GitHub stays behind, check the mirror's
-[mirror status, retry codes, and configuration](dogfood-mirror.md), then catch GitHub up from Litegit with your own GitHub
+A lag of a few seconds is normal. If GitHub stays behind, look up the error in
+[mirror status, retry codes, and configuration](dogfood-mirror.md). After fixing
+the cause, `litegit mirror disable litegit` followed by the same `mirror set`
+resets the retry backoff and delivers within seconds; repeating only `mirror set`
+keeps the backoff. Otherwise catch GitHub up from Litegit with your own GitHub
 credentials. Litegit always wins:
 
 ```sh
-tmp=$(mktemp -d) && git clone -q --bare "$LITEGIT/litegit.git" "$tmp/l.git"
+tmp=$(mktemp -d) && git clone -q --bare "$LITEGIT_URL/litegit.git" "$tmp/l.git"
 git -C "$tmp/l.git" push --force --prune https://github.com/forkabl/litegit.git \
   'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
 rm -rf "$tmp"
@@ -206,11 +226,11 @@ namespaces to keep authorization and retirement clocks intact.
 
 | Problem | Action |
 | --- | --- |
-| Token lost or leaked | `DELETE /api/v1/repos/litegit/tokens/<id>`, create a new one, then `git credential reject` and `approve` again. Revocation is immediate. |
+| Token lost or leaked | `litegit token list litegit`, `litegit token revoke litegit <id>`, then `litegit token create litegit --access write --expires 90d --keychain` replaces the stored credential. Revocation is immediate. |
 | Bad commit on `main` | Prefer `git revert`. Otherwise `git push --force-with-lease origin <good>:main`; the mirror follows. |
 | Refs damaged within 30 days | [Point-in-time restore](stage3-access.md#fenced-resumable-restore) of the repository; tokens are not rewound. |
-| Repository metadata lost, bucket intact | `POST /api/v1/repos/litegit/admin/recover` restores the latest verified bucket snapshot under the durable fence. Preserve the auth and durability namespaces. |
-| Object table inconsistent | `POST /api/v1/repos/litegit/admin/rebuild-objects` re-indexes live packs. |
+| Repository metadata lost, bucket intact | `litegit recover litegit --yes --wait` restores the latest verified bucket snapshot under the durable fence. Preserve the auth and durability namespaces. |
+| Object table inconsistent | `litegit rebuild-objects litegit` re-indexes live packs. |
 | Deployment, bucket, or account lost | GitHub has every branch and tag: deploy, create a fresh repository, and run the [migration](#migration) with GitHub as the source. |
 
 ## Migration
@@ -220,7 +240,7 @@ push, then verifies them against the source:
 
 ```sh
 LITEGIT_TOKEN=<write token> mise run migrate -- \
-  --source git@github.com:forkabl/litegit.git --target "$LITEGIT/litegit.git"
+  --source git@github.com:forkabl/litegit.git --target "$LITEGIT_URL/litegit.git"
 ```
 
 It clones the source bare (heads and tags only, so not GitHub's `refs/pull/*`)

@@ -147,6 +147,10 @@ export async function repositoryApi(
       : notFound("Token not found");
   }
   if (rest[0] === "admin" && rest.length === 2) {
+    if (rest[1] === "status") {
+      if (request.method !== "GET") return methodNotAllowed("GET");
+      return repositoryStatus(repo, describe());
+    }
     if (["gc", "snapshot", "recover"].includes(rest[1] ?? "")) {
       if (request.method === "GET")
         return Response.json(
@@ -274,6 +278,74 @@ export async function repositoryApi(
     }
   }
   return notFound();
+}
+
+interface JobRecord {
+  id: string;
+  state: string;
+  result?: Record<string, string | number | boolean | null>;
+  error?: string;
+}
+
+function jobSummary(
+  kind: string,
+  job:
+    | (JobRecord & { createdAt?: number; created?: number })
+    | null
+    | undefined,
+) {
+  if (!job) return null;
+  const created = job.createdAt ?? job.created;
+  return {
+    id: job.id,
+    kind,
+    state: job.state,
+    created_at: created === undefined ? null : new Date(created).toISOString(),
+    error: job.error ?? null,
+    result: job.result ?? null,
+  };
+}
+
+// Read-only overview for operators: the same data as the refs, compaction,
+// mirror and maintenance GET endpoints, with the latest job of each kind.
+async function repositoryStatus(
+  repo: DurableObjectStub<import("./repository").Repository>,
+  described: { id: string; remote_url: string },
+) {
+  const refs = await repo.getRefs();
+  if (!refs) return notFound("Repository not found");
+  const [compaction, mirror, durability] = await Promise.all([
+    repo.compactionStatus(),
+    repo.mirrorStatus(),
+    repo.durabilityJobs(),
+  ]);
+  const count = (prefix: string) =>
+    refs.refs.filter((ref) => ref.name.startsWith(prefix)).length;
+  return Response.json({
+    ...described,
+    head: refs.head,
+    head_oid: refs.refs.find((ref) => ref.name === refs.head)?.oid ?? null,
+    refs: {
+      total: refs.refs.length,
+      branches: count("refs/heads/"),
+      tags: count("refs/tags/"),
+    },
+    packs: {
+      live: compaction.packs.length,
+      retired: compaction.retired,
+      objects: compaction.packs.reduce((sum, p) => sum + p.objectCount, 0),
+      bytes: compaction.packs.reduce((sum, p) => sum + p.size, 0),
+      clone_ready: compaction.cloneReady,
+    },
+    mirror,
+    latest_snapshot: durability.latestSnapshot || null,
+    jobs: {
+      compact: jobSummary("compact", compaction.job),
+      gc: jobSummary("gc", durability.jobs.gc),
+      snapshot: jobSummary("snapshot", durability.jobs.snapshot),
+      recover: jobSummary("recover", durability.jobs.recover),
+    },
+  });
 }
 
 async function createRepository(request: Request, env: Env) {

@@ -6,6 +6,7 @@
       "worker/**",
       "tests/e2e/**",
       "sdks/typescript/**",
+      "cli/**",
       "!sdks/typescript/src/generated",
       "biome.json"
     ]
