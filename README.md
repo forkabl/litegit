@@ -231,3 +231,13 @@ remain 401. See [the recovery contract](docs/contract-stage3.md).
 JSON inputs have structural budgets before parsing. Commits allow 1,024 changes,
 a 1 MiB message, and 8 MiB decoded file content in total, within a 12 MiB wire
 limit. Insignificant whitespace is capped at 64 KiB. API responses always use `Cache-Control: no-store`.
+
+## GitHub mirror
+
+The admin mirror API asynchronously sends selected heads and tags to GitHub after
+Git pushes, API commits, and restores. Litegit remains authoritative. Delivery
+runs in the private background Worker using an optional `GITHUB_MIRROR_TOKEN`
+secret, durable retry state, and streamed Rust-generated packs.
+
+See [mirror configuration, status, limits, and E2E](docs/dogfood-mirror.md).
+`mise run e2e:mirror -- --target local` uses an authenticated local Git target.

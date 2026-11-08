@@ -24,6 +24,7 @@ const config = await configurations({
 const main = JSON.parse(await readFile(config.main, "utf8"));
 const compaction = JSON.parse(await readFile(config.compaction, "utf8"));
 const filtered = resolve(dirname(config.compaction), "secrets.json");
+const mainSecrets = resolve(dirname(config.main), "secrets.json");
 const source = values["secrets-file"]
   ? resolve(values["secrets-file"])
   : undefined;
@@ -36,18 +37,39 @@ try {
         throw new Error(`Missing compaction secret: ${key}`);
       storage[key] = secrets[key];
     }
+    if (
+      typeof secrets.GITHUB_MIRROR_TOKEN === "string" &&
+      secrets.GITHUB_MIRROR_TOKEN
+    )
+      storage.GITHUB_MIRROR_TOKEN = secrets.GITHUB_MIRROR_TOKEN;
     await writeFile(filtered, JSON.stringify(storage), { mode: 0o600 });
+    const publicSecrets = Object.fromEntries(
+      Object.entries(secrets).filter(([key]) => key !== "GITHUB_MIRROR_TOKEN"),
+    );
+    await writeFile(mainSecrets, JSON.stringify(publicSecrets), {
+      mode: 0o600,
+    });
   }
   const steps = [
     ...(values.bootstrap
-      ? [{ role: "bootstrap", path: config.main, secrets: source }]
+      ? [
+          {
+            role: "bootstrap",
+            path: config.main,
+            secrets: source ? mainSecrets : undefined,
+          },
+        ]
       : []),
     {
       role: "compaction",
       path: config.compaction,
       secrets: source ? filtered : undefined,
     },
-    { role: "main", path: config.main, secrets: source },
+    {
+      role: "main",
+      path: config.main,
+      secrets: source ? mainSecrets : undefined,
+    },
   ];
   if (values.plan)
     console.log(
@@ -98,4 +120,5 @@ try {
 } finally {
   await writeFile(config.main, `${JSON.stringify(main, null, 2)}\n`);
   await rm(filtered, { force: true });
+  await rm(mainSecrets, { force: true });
 }

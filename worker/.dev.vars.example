@@ -5,3 +5,7 @@ S3_REGION=us-east-1
 S3_BUCKET=litegit-dev
 S3_ACCESS_KEY_ID=litegit-local
 S3_SECRET_ACCESS_KEY=litegit-local-secret
+# Optional mirror credential, routed only to the private background Worker.
+# GITHUB_MIRROR_TOKEN=<fine-grained PAT>
+# Dev-only: one exact non-GitHub fixture URL, shared by both Workers.
+# GITHUB_MIRROR_TEST_URL=http://127.0.0.1:9000/target.git

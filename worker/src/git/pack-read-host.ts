@@ -1,6 +1,6 @@
 import { S3Client, StorageCancelled, type StorageEnv } from "../s3";
 import { packKeys } from "./pack";
-import { OID, PackGenerationError } from "./types";
+import { type ObjectLocation, OID, PackGenerationError } from "./types";
 
 const WINDOW = 1024 * 1024;
 const MAX_FETCH = 2 * WINDOW;
@@ -48,7 +48,9 @@ export class PackReadHost {
   constructor(
     private readonly repoId: string,
     env: StorageEnv,
-    private readonly repo: Repo,
+    private readonly repo: {
+      lookupObjectLocations(oids: string[]): Promise<(ObjectLocation | null)[]>;
+    },
     options: HostOptions = {},
   ) {
     this.cacheLimit = options.cacheBytes ?? CACHE_BYTES;

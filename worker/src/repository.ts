@@ -24,6 +24,14 @@ import {
   validRefName,
   ZERO_OID,
 } from "./git/types";
+import {
+  MIRROR_DELAY,
+  MIRROR_SCHEMA,
+  type MirrorConfig,
+  type MirrorResult,
+  type MirrorRun,
+  MirrorState,
+} from "./mirror-state";
 import type { LegacyTokenRow } from "./repository-auth";
 import {
   isRestoreInProgress,
@@ -140,6 +148,7 @@ const RESTORE_TEST_TABLES = [
   "compaction_rows",
   "clone_pack",
   "compaction_failures",
+  "mirror_state",
 ] as const;
 
 export class Repository extends DurableObject<Env> {
@@ -179,18 +188,27 @@ export class Repository extends DurableObject<Env> {
         sql.exec(
           "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY)",
         );
-        const version = sql
-          .exec<{ version: number }>(
-            "SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations",
-          )
-          .one().version;
-        if (version > MIGRATIONS.length)
+        // Independent branches reserve explicit versions. Apply missing versions,
+        // not MAX(version), so durability migration 7 can merge after mirror 8.
+        const migrations = [
+          ...MIGRATIONS.map((sql, i) => ({ version: i + 1, sql })),
+          { version: 8, sql: MIRROR_SCHEMA },
+        ];
+        const applied = new Set(
+          sql
+            .exec<{ version: number }>("SELECT version FROM schema_migrations")
+            .toArray()
+            .map((row) => row.version),
+        );
+        if ([...applied].some((version) => version > 8))
           throw new Error("Unsupported repository schema version");
-        for (let i = version; i < MIGRATIONS.length; i++) {
-          const migration = MIGRATIONS[i];
-          if (!migration) throw new Error("Missing migration");
-          sql.exec(migration);
-          sql.exec("INSERT INTO schema_migrations (version) VALUES (?)", i + 1);
+        for (const migration of migrations) {
+          if (applied.has(migration.version)) continue;
+          sql.exec(migration.sql);
+          sql.exec(
+            "INSERT INTO schema_migrations (version) VALUES (?)",
+            migration.version,
+          );
         }
       });
       const auth = this.auth();
@@ -232,6 +250,7 @@ export class Repository extends DurableObject<Env> {
       // object's one-time import marker is outside that image.
       ctx.storage.sql.exec("DELETE FROM tokens");
       if (this.restoreFence) this.abandonCompactions();
+      else await this.scheduleMirror();
     });
   }
 
@@ -576,6 +595,7 @@ export class Repository extends DurableObject<Env> {
     sql.exec(
       "UPDATE repository SET ref_version = ref_version + 1 WHERE singleton = 1",
     );
+    this.mirrorState().changed(this.refVersion());
     sql.exec("DELETE FROM clone_pack");
     return refUpdates.map(({ name }) => ({ name, ok: true }));
   }
@@ -730,7 +750,255 @@ export class Repository extends DurableObject<Env> {
     );
   }
 
+  private mirrorState() {
+    return new MirrorState(this.ctx.storage.sql);
+  }
+  private refVersion() {
+    return (
+      this.ctx.storage.sql
+        .exec<{ ref_version: number }>(
+          "SELECT ref_version FROM repository WHERE singleton=1",
+        )
+        .toArray()[0]?.ref_version ?? 0
+    );
+  }
+  private async scheduleAlarmAt(at: number) {
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > at)
+      await this.ctx.storage.setAlarm(Math.max(Date.now() + 10, at));
+  }
+  private async scheduleMirror() {
+    if (!this.exists()) return;
+    const authority = await this.auth().mirrorAuthority();
+    const state = this.mirrorState().sync(
+      authority,
+      this.generation,
+      this.refVersion(),
+    );
+    if (authority.config) {
+      const at = state.run?.until ?? state.next;
+      if (at !== null) await this.scheduleAlarmAt(at);
+    }
+    // Disabled configurations still reap crash-left pack pins after the
+    // bounded client lifetime. Never release a live invocation's pins.
+    if (authority.lease) await this.scheduleAlarmAt(authority.lease.until);
+  }
+  async configureMirror(config: MirrorConfig | null, generation: number) {
+    await this.refreshFence();
+    this.assertOpen(generation);
+    if (!this.exists()) return null;
+    // Install a wakeup before the cross-object config write; a process loss
+    // cannot leave a successfully stored configuration permanently idle.
+    await this.scheduleAlarmAt(Date.now() + MIRROR_DELAY);
+    const authority = await this.auth().configureMirror(config, generation);
+    this.assertOpen(generation);
+    this.mirrorState().sync(authority, this.generation, this.refVersion());
+    await this.scheduleMirror();
+    return this.mirrorState().status(authority.config);
+  }
+  async mirrorStatus() {
+    await this.refreshFence();
+    if (!this.exists()) return null;
+    const authority = await this.auth().mirrorAuthority();
+    this.mirrorState().sync(authority, this.generation, this.refVersion());
+    await this.scheduleMirror();
+    return this.mirrorState().status(authority.config);
+  }
+  private async mirrorAlarm() {
+    try {
+      await this.refreshFence();
+    } catch (error) {
+      if (isRestoreInProgress(error)) return;
+      throw error;
+    }
+    if (!this.exists()) return;
+    const authority = await this.auth().mirrorAuthority();
+    if (authority.lease && authority.lease.until <= Date.now()) {
+      await this.releaseMirrorPins(authority.lease.id);
+      await this.auth().releaseMirrorLease(authority.lease.id);
+    }
+    const state = this.mirrorState().sync(
+      authority,
+      this.generation,
+      this.refVersion(),
+    );
+    if (
+      !authority.config ||
+      (state.run && state.run.until > Date.now()) ||
+      state.next === null ||
+      state.next > Date.now()
+    )
+      return;
+    if (state.run)
+      this.mirrorState().finish(state.run.id, {
+        ok: false,
+        error: "mirror_timeout",
+        refs: [],
+      });
+    const repoId = this.ctx.storage.sql
+      .exec<{ repo_id: string }>(
+        "SELECT repo_id FROM repository WHERE singleton=1",
+      )
+      .one().repo_id;
+    try {
+      const response = JSON.parse(
+        await this.env.COMPACTION_WORKER.mirror(repoId),
+      );
+      if (response?.busy) {
+        const latest = this.mirrorState().read();
+        if (latest && !latest.run) {
+          latest.next = Date.now() + MIRROR_DELAY;
+          this.mirrorState().save(latest);
+        }
+      } else if (
+        response?.idle !== true &&
+        !(typeof response?.id === "string" && typeof response?.ok === "boolean")
+      )
+        throw new Error("Invalid mirror dispatch response");
+    } catch (error) {
+      if (isRestoreInProgress(error) || this.restoreFence) return;
+      const latest = this.mirrorState().read();
+      if (latest?.run)
+        this.mirrorState().finish(latest.run.id, {
+          ok: false,
+          error: "mirror_dispatch_failed",
+          refs: [],
+        });
+      else if (latest) {
+        latest.error = "mirror_dispatch_failed";
+        latest.next = Date.now() + 30_000;
+        this.mirrorState().save(latest);
+      }
+    }
+  }
+  async claimMirror(): Promise<MirrorRun | null> {
+    await this.refreshFence();
+    const authority = await this.auth().mirrorAuthority();
+    const generation = this.generation;
+    const state = this.mirrorState().sync(
+      authority,
+      generation,
+      this.refVersion(),
+    );
+    if (
+      !authority.config ||
+      (state.run && state.run.until > Date.now()) ||
+      state.next === null ||
+      state.next > Date.now()
+    )
+      return null;
+    const id = crypto.randomUUID();
+    const lease = await this.auth().claimMirror(
+      id,
+      authority.epoch,
+      generation,
+    );
+    this.assertOpen(generation);
+    if (!lease) {
+      const latest = this.mirrorState().read();
+      if (!latest || latest.run || latest.epoch !== authority.epoch)
+        return null;
+      latest.next = Math.max(
+        Date.now() + MIRROR_DELAY,
+        authority.lease?.until ?? 0,
+      );
+      this.mirrorState().save(latest);
+      return null;
+    }
+    if (lease.previous) await this.releaseMirrorPins(lease.previous);
+    if (!this.exists()) {
+      await this.auth().releaseMirrorLease(id);
+      return null;
+    }
+    // One sentinel row lets the client return mirror_limit without loading
+    // an unbounded ref table into either isolate.
+    const refs = this.ctx.storage.sql
+      .exec<{ name: string; oid: string }>(
+        "SELECT name,oid FROM refs ORDER BY name COLLATE BINARY LIMIT 4097",
+      )
+      .toArray();
+    const run: MirrorRun = {
+      id,
+      epoch: authority.epoch,
+      generation,
+      version: this.refVersion(),
+      until: lease.until,
+      config: authority.config,
+      refs,
+    };
+    // Re-read after awaits: concurrent pushes may have advanced desired.
+    const latest = this.mirrorState().sync(
+      authority,
+      generation,
+      this.refVersion(),
+    );
+    latest.run = {
+      id,
+      epoch: run.epoch,
+      generation,
+      version: run.version,
+      until: run.until,
+    };
+    latest.desired = run.version;
+    latest.lastAttempt = Date.now();
+    latest.next = run.until;
+    this.mirrorState().save(latest);
+    await this.scheduleAlarmAt(run.until);
+    return run;
+  }
+  async mirrorLeaseValid(id: string, generation: number) {
+    await this.refreshFence();
+    this.assertOpen(generation);
+    return this.auth().checkMirrorLease(id, generation);
+  }
+  async mirrorObjectLocations(id: string, generation: number, oids: string[]) {
+    if (!(await this.mirrorLeaseValid(id, generation)))
+      throw new Error("mirror_stale");
+    const rows = await this.lookupObjectLocations(oids);
+    // On the durability branch these RPCs pin outside PITR. Without that
+    // module there is no GC, so immutable stored packs cannot be deleted.
+    const durable = this as Repository &
+      Partial<{
+        pinDurabilityPacks(owner: string, ids: string[]): Promise<unknown>;
+      }>;
+    if (durable.pinDurabilityPacks)
+      await durable.pinDurabilityPacks(`mirror:${id}`, [
+        ...new Set(rows.flatMap((row) => (row ? [row.packId] : []))),
+      ]);
+    if (!(await this.auth().checkMirrorLease(id, generation))) {
+      await this.releaseMirrorPins(id);
+      throw new Error("mirror_stale");
+    }
+    return rows;
+  }
+  private async releaseMirrorPins(id: string) {
+    const durable = this as Repository &
+      Partial<{ releaseDurabilityPins(owner: string): Promise<unknown> }>;
+    if (durable.releaseDurabilityPins)
+      await durable.releaseDurabilityPins(`mirror:${id}`);
+  }
+  async finishMirror(id: string, result: MirrorResult) {
+    await this.releaseMirrorPins(id);
+    await this.auth().releaseMirrorLease(id);
+    // A stale pre-restore callback must never mark the restored refs delivered.
+    const state = this.mirrorState().read();
+    if (
+      state?.run?.id === id &&
+      state.run.generation === this.generation &&
+      !this.restoreFence
+    )
+      this.mirrorState().finish(id, result);
+    else if (state && !state.run && state.next !== null) {
+      // Config changed during delivery. The old target may have accepted the
+      // push, but the new configuration can reconcile as soon as I/O stopped.
+      state.next = Date.now() + MIRROR_DELAY;
+      this.mirrorState().save(state);
+    }
+    await this.scheduleMirror();
+  }
+
   private async scheduleAfterWrite() {
+    await this.scheduleMirror();
     try {
       await this.scheduleAutomatic();
     } catch {
@@ -897,8 +1165,7 @@ export class Repository extends DurableObject<Env> {
         : job.retryAt;
     if (at !== undefined) {
       const scheduled = await this.ctx.storage.getAlarm();
-      if (scheduled === null || at < scheduled)
-        await this.ctx.storage.setAlarm(at);
+      if (scheduled === null || at < scheduled) await this.scheduleAlarmAt(at);
     }
     return job;
   }
@@ -911,6 +1178,16 @@ export class Repository extends DurableObject<Env> {
       await this.requestCompaction("geometric", true);
   }
   async alarm(): Promise<void> {
+    try {
+      await this.mirrorAlarm();
+      await this.compactionAlarm();
+    } finally {
+      // Compaction may have installed its lease/retry alarm while a new ref
+      // commit scheduled a mirror. Always preserve the earlier deadline.
+      if (!this.restoreFence) await this.scheduleMirror();
+    }
+  }
+  private async compactionAlarm(): Promise<void> {
     try {
       await this.refreshFence();
     } catch (error) {
@@ -928,12 +1205,12 @@ export class Repository extends DurableObject<Env> {
       return;
     }
     if (job.state === "failed" && job.retryAt) {
-      await this.ctx.storage.setAlarm(job.retryAt);
+      await this.scheduleAlarmAt(job.retryAt);
       return;
     }
     if (!["queued", "running"].includes(job.state)) return;
     if (job.state === "running") {
-      await this.ctx.storage.setAlarm(job.until);
+      await this.scheduleAlarmAt(job.until);
       return;
     }
     job.dispatches++;
@@ -951,13 +1228,13 @@ export class Repository extends DurableObject<Env> {
       if (result && "busy" in result) {
         job.dispatches--;
         this.saveJob(job);
-        await this.ctx.storage.setAlarm(Date.now() + 30_000);
+        await this.scheduleAlarmAt(Date.now() + 30_000);
         return;
       }
       if (!result || result.id !== job.id || result.repoId !== job.repoId)
         throw new Error("Compaction dispatch returned no matching job");
       if (result.state === "failed" && result.retryAt)
-        await this.ctx.storage.setAlarm(result.retryAt);
+        await this.scheduleAlarmAt(result.retryAt);
     } catch (error) {
       if (isRestoreInProgress(error) || this.restoreFence) return;
       this.assertOpen(job.generation);
@@ -968,10 +1245,10 @@ export class Repository extends DurableObject<Env> {
       if (latest && ["queued", "running"].includes(latest.state)) {
         if (latest.dispatches >= 3) {
           this.recordCompactionFailure(latest, "Worker dispatch retry limit");
-          await this.ctx.storage.setAlarm(
+          await this.scheduleAlarmAt(
             latest.retryAt ?? Date.now() + FAILURE_BACKOFF_MS,
           );
-        } else await this.ctx.storage.setAlarm(Date.now() + 30_000);
+        } else await this.scheduleAlarmAt(Date.now() + 30_000);
       }
     }
   }
@@ -1016,7 +1293,7 @@ export class Repository extends DurableObject<Env> {
     job.attempt++;
     job.until = Date.now() + 20 * 60_000;
     this.saveJob(job);
-    await this.ctx.storage.setAlarm(job.until);
+    await this.scheduleAlarmAt(job.until);
     return job;
   }
   async compactionPhase(
@@ -1049,9 +1326,7 @@ export class Repository extends DurableObject<Env> {
       message,
       temporaryStorageFailure ? 5 * 60_000 : FAILURE_BACKOFF_MS,
     );
-    await this.ctx.storage.setAlarm(
-      job.retryAt ?? Date.now() + FAILURE_BACKOFF_MS,
-    );
+    await this.scheduleAlarmAt(job.retryAt ?? Date.now() + FAILURE_BACKOFF_MS);
   }
   async commitCompaction(
     id: string,
@@ -1357,7 +1632,7 @@ export class Repository extends DurableObject<Env> {
       if (job?.state !== "running") return false;
       job.until = Date.now() - 1;
       this.saveJob(job);
-      await this.ctx.storage.setAlarm(Date.now() + 1);
+      await this.scheduleAlarmAt(Date.now() + 1);
       return true;
     }
     await this.put(`fault:${name}`, "1", this.generation);
@@ -1524,6 +1799,9 @@ export class Repository extends DurableObject<Env> {
     )
       throw new Error("Restore release not verified");
     this.restoreFence = null;
+    // Auth config and lease survive PITR; the new generation invalidates any
+    // old delivery status, including a restore to before mirror setup.
+    await this.scheduleMirror();
   }
   async markBodyStarted() {
     this.requireDev();

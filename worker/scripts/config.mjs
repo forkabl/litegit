@@ -20,6 +20,10 @@ export async function configurations({
   }
   const main = await read("wrangler.jsonc");
   const compaction = await read("wrangler.compaction.jsonc");
+  // Wrangler ignores undeclared .dev.vars secrets when `secrets.required`
+  // exists. Declare the optional PAT only when this local run supplied it.
+  if (vars?.GITHUB_MIRROR_TOKEN)
+    compaction.secrets.required.push("GITHUB_MIRROR_TOKEN");
   main.name = mainName ?? main.name;
   compaction.name = compactionName ?? compaction.name;
   if (main.name === compaction.name)
@@ -44,11 +48,21 @@ export async function configurations({
     config.$schema = resolve(root, "node_modules/wrangler/config-schema.json");
     if (vars?.ENVIRONMENT)
       config.vars = { ...config.vars, ENVIRONMENT: vars.ENVIRONMENT };
+    if (vars?.GITHUB_MIRROR_TEST_URL)
+      config.vars = {
+        ...config.vars,
+        GITHUB_MIRROR_TEST_URL: vars.GITHUB_MIRROR_TEST_URL,
+      };
     const path = resolve(directory, role, "wrangler.json");
     await mkdir(dirname(path), { recursive: true });
     await writeFile(path, `${JSON.stringify(config, null, 2)}\n`);
     if (vars) {
-      const secrets = (config.secrets?.required ?? [])
+      const secrets = [
+        ...new Set([
+          ...(config.secrets?.required ?? []),
+          ...(role === "compaction" ? ["GITHUB_MIRROR_TOKEN"] : []),
+        ]),
+      ]
         .filter((key) => vars[key] !== undefined)
         .map((key) => `${key}=${JSON.stringify(vars[key])}`)
         .join("\n");

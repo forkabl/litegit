@@ -149,6 +149,36 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/repos/{id}/mirror": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        /** Inspect mirror configuration and delivery status */
+        get: operations["getMirror"];
+        /**
+         * Configure an asynchronous GitHub mirror
+         * @description Admin only. The URL must be https://github.com/<owner>/<repo>.git.
+         *     Credentials are a private background Worker secret, never request data.
+         *     Only heads and tags scopes are accepted. Unknown fields are rejected.
+         *     Delivery coalesces ref changes and retries failures with bounded backoff.
+         */
+        put: operations["configureMirror"];
+        post?: never;
+        /**
+         * Disable future mirror deliveries
+         * @description Does not delete target refs. A push already accepted by the target may still finish.
+         */
+        delete: operations["deleteMirror"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/repos/{id}/operations/{idempotency_key}": {
         parameters: {
             query?: never;
@@ -295,6 +325,37 @@ export type components = {
         IdempotencyKeyReusedError: components["schemas"]["Error"] & {
             /** @constant */
             error?: "idempotency_key_reused";
+        };
+        MirrorConfig: {
+            refs: ("refs/heads/*" | "refs/tags/*")[];
+            /**
+             * Format: uri
+             * @description Exact HTTPS GitHub repository URL, ending in .git. Development permits one explicitly configured fixture URL.
+             */
+            url: string;
+        };
+        MirrorStatus: {
+            desired_ref_version: number;
+            enabled: boolean;
+            /** @description Version distance, not number of missed commits. Null before a confirmed delivery or after restore. */
+            lag: number | null;
+            /** Format: date-time */
+            last_attempt_at: string | null;
+            /** @enum {string|null} */
+            last_error: null | "mirror_credential_missing" | "mirror_auth_failed" | "mirror_unreachable" | "mirror_target_unavailable" | "mirror_protocol_error" | "mirror_ref_rejected" | "mirror_unpack_failed" | "mirror_limit" | "mirror_storage_error" | "mirror_timeout" | "mirror_dispatch_failed" | "mirror_stale";
+            last_mirrored_ref_version: number | null;
+            /** Format: date-time */
+            next_retry_at: string | null;
+            ref_results: {
+                /** @enum {string} */
+                message?: "mirror_ref_rejected";
+                name: string;
+                ok: boolean;
+            }[];
+            refs: string[];
+            /** @enum {string} */
+            state: "disabled" | "pending" | "running" | "retrying" | "synced";
+            url: string | null;
         };
         NotFoundError: components["schemas"]["Error"] & {
             /** @constant */
@@ -551,6 +612,8 @@ export type SchemaError = components['schemas']['Error'];
 export type SchemaFileMode = components['schemas']['FileMode'];
 export type SchemaIdempotencyKey = components['schemas']['IdempotencyKey'];
 export type SchemaIdempotencyKeyReusedError = components['schemas']['IdempotencyKeyReusedError'];
+export type SchemaMirrorConfig = components['schemas']['MirrorConfig'];
+export type SchemaMirrorStatus = components['schemas']['MirrorStatus'];
 export type SchemaNotFoundError = components['schemas']['NotFoundError'];
 export type SchemaObjectId = components['schemas']['ObjectId'];
 export type SchemaOperation = components['schemas']['Operation'];
@@ -997,6 +1060,88 @@ export interface operations {
                     "application/json": components["schemas"]["NotFoundError"];
                 };
             };
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    getMirror: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Status, including disabled when no mirror is configured. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MirrorStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    configureMirror: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MirrorConfig"];
+            };
+        };
+        responses: {
+            /** @description Configuration saved. Delivery is asynchronous. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MirrorStatus"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            413: components["responses"]["JsonTooLarge"];
+            503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    deleteMirror: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Mirror disabled. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             503: components["responses"]["RestoreInProgress"];
         };
     };

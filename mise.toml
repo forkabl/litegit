@@ -107,3 +107,8 @@ run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Stage4:"]
 description = "Deploy the private compaction Worker, then the public Git Worker"
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "node worker/scripts/deploy.mjs"]
+
+[tasks."e2e:mirror"]
+description = "Run GitHub mirror delivery checks against a local or remote target"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Mirror:"]
