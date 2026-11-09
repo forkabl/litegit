@@ -106,7 +106,11 @@ impl PathLookup {
 }
 
 impl Engine {
-    async fn object_by_oid(&mut self, oid: Oid, expected: Option<Kind>) -> Result<Object> {
+    pub(super) async fn object_by_oid(
+        &mut self,
+        oid: Oid,
+        expected: Option<Kind>,
+    ) -> Result<Object> {
         self.step()?;
         let id = self.intern(oid)?;
         self.lookup(id).await?;

@@ -2,6 +2,8 @@ mod bindings;
 pub mod commit;
 
 pub mod compact;
+pub mod diff;
+pub mod history;
 pub mod pack;
 pub mod read;
 

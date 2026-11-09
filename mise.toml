@@ -171,3 +171,8 @@ run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Dogfood:"]
 description = "Verify protected operational health reporting and alert states"
 depends = ["build:core", "sdk:build"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Health:"]
+
+[tasks."e2e:history"]
+description = "Compare native/Wasm history, merge bases, trees and diffs with real Git"
+depends = ["build:core"]
+run = ["cargo build --manifest-path core/Cargo.toml --locked --release --bin read-api", "node tests/e2e/history.mjs"]

@@ -1,8 +1,9 @@
 mod bindings;
 mod error;
 mod objects;
-mod protocol;
+pub(crate) mod protocol;
 mod reader;
+pub(crate) mod store;
 mod writer;
 pub use crate::pack::Limits;
 use crate::pack::limits::Memory;
