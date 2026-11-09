@@ -3,8 +3,7 @@
 Litegit is self-hosted Git over HTTPS, with an HTTP API and TypeScript SDK for
 reading and committing without a checkout. Cloudflare Workers run the Rust/Wasm
 Git core, Durable Objects hold metadata, and R2 (or another S3-compatible store)
-holds the data.
-There is no persistent Git server to operate.
+holds the data. There is no persistent Git server to operate.
 
 **Status: early, in production for our own repositories (dogfooding).** Litegit
 hosts its own repository at `https://litegit.arhmjn.workers.dev/litegit.git`;
@@ -135,8 +134,7 @@ before the final CI run. See [daily operations](docs/dogfood.md#daily-commands).
 ## Agents: HTTP API and SDK
 
 Export `LITEGIT_URL` (the Worker origin) and `LITEGIT_TOKEN` (a repository token)
-in the agent environment. API calls use
-`Authorization: Bearer <token>`. Prefer short-lived write tokens limited to
+in the agent environment. API calls use `Authorization: Bearer <token>`. Prefer short-lived write tokens limited to
 `refs/heads/agent/`; prefixes restrict writes, not reads.
 
 | Operation | HTTP interface |
