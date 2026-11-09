@@ -1,10 +1,12 @@
 import { getFile, getOperation, getRefs, postCommit } from "./agent-api";
 import { bearerCredential, principalFor } from "./auth";
+import { withCore } from "./core-admission";
 import { jsonError, methodNotAllowed } from "./errors";
 import { REPO_ID } from "./git/types";
 import { jsonBody } from "./json-body";
 import { validMirrorConfig } from "./mirror-state";
 import { indexStoredPack, PackIngestError } from "./pack-ingest";
+import { readApi } from "./read-api";
 import {
   authFor,
   isRestoreInProgress,
@@ -81,11 +83,59 @@ export async function repositoryApi(
   }
   if (rest.length === 1 && rest[0] === "files") {
     if (request.method !== "GET") return methodNotAllowed("GET");
-    return getFile(request, id, repo, env);
+    return withCore(request, ctx, "legacy", () =>
+      getFile(request, id, repo, env),
+    );
   }
   if (rest.length === 1 && rest[0] === "commits") {
-    if (request.method !== "POST") return methodNotAllowed("POST");
-    return postCommit(request, id, repo, principal, env, ctx);
+    if (request.method === "GET")
+      return readApi(
+        request,
+        ctx,
+        env,
+        id,
+        repo,
+        "log",
+        principal.generation ?? (await repo.requestGeneration()),
+      );
+    if (request.method !== "POST") return methodNotAllowed("GET, POST");
+    return withCore(request, ctx, "legacy", () =>
+      postCommit(request, id, repo, principal, env, ctx),
+    );
+  }
+  if (rest.length === 2 && rest[0] === "commits") {
+    if (request.method !== "GET") return methodNotAllowed("GET");
+    return readApi(
+      request,
+      ctx,
+      env,
+      id,
+      repo,
+      "commit",
+      principal.generation ?? (await repo.requestGeneration()),
+      rest[1],
+    );
+  }
+  if (
+    rest.length === 1 &&
+    ["tree", "compare", "merge-base"].includes(rest[0] ?? "")
+  ) {
+    if (request.method !== "GET") return methodNotAllowed("GET");
+    const op =
+      rest[0] === "tree"
+        ? "tree"
+        : rest[0] === "compare"
+          ? "compare"
+          : "merge_base";
+    return readApi(
+      request,
+      ctx,
+      env,
+      id,
+      repo,
+      op,
+      principal.generation ?? (await repo.requestGeneration()),
+    );
   }
   if (rest.length === 2 && rest[0] === "operations") {
     if (request.method !== "GET") return methodNotAllowed("GET");
@@ -270,10 +320,12 @@ export async function repositoryApi(
     if (rest[1] === "rebuild-objects") {
       if (request.body)
         await jsonBody(request, { fields: [], allowEmpty: true });
-      return rebuildObjects(
-        env,
-        id,
-        principal.generation ?? (await repo.requestGeneration()),
+      return withCore(request, ctx, "legacy", async () =>
+        rebuildObjects(
+          env,
+          id,
+          principal.generation ?? (await repo.requestGeneration()),
+        ),
       );
     }
   }

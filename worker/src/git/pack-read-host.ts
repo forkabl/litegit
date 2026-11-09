@@ -10,17 +10,19 @@ const LOOKUP_BATCH = 128;
 const MAX_REQUESTS = 8000;
 
 export type Repo = DurableObjectStub<import("../repository").Repository>;
+export class PackReadLimitError extends PackGenerationError {}
 export type Range = { pack_id: string; offset: number; length: number };
 type Pack = { key: string; size: number };
 type Window = { packId: string; offset: number; length: number };
 type Piece = { packId: string; offset: number; length: number; answer: number };
 type Cached = { packId: string; offset: number; bytes: Uint8Array };
-type HostOptions = {
+export type HostOptions = {
   requestBudget?: number;
   cacheBytes?: number;
   maxFetchBytes?: number;
   concurrency?: number;
   s3?: S3Client;
+  signal?: AbortSignal;
 };
 
 /** Answers the core's lookup and range requests from the repository's
@@ -32,6 +34,7 @@ export class PackReadHost {
   private readonly cache = new Map<string, Cached>();
   private cacheBytes = 0;
   private requests = 0;
+  private rangeRequests = 0;
   private readonly requestBudget: number;
   private readonly cacheLimit: number;
   private readonly maxFetchBytes: number;
@@ -44,6 +47,8 @@ export class PackReadHost {
   private readonly pending = new Set<Promise<unknown>>();
   s3ReadBytes = 0;
   private closed = false;
+  private readonly externalSignal: AbortSignal | undefined;
+  private readonly cancelExternal = () => this.abort.abort();
 
   constructor(
     private readonly repoId: string,
@@ -74,6 +79,11 @@ export class PackReadHost {
       throw new PackGenerationError("invalid pack read host limits");
     this.s3 = options.s3 ?? new S3Client(env);
     this.initialRequests = this.s3.requests;
+    this.externalSignal = options.signal;
+    options.signal?.addEventListener("abort", this.cancelExternal, {
+      once: true,
+    });
+    if (options.signal?.aborted) this.abort.abort();
   }
 
   /** Register an immutable source plan when offsets come from a stored idx. */
@@ -90,18 +100,25 @@ export class PackReadHost {
   async close() {
     this.closed = true;
     this.abort.abort();
+    this.externalSignal?.removeEventListener("abort", this.cancelExternal);
     await Promise.allSettled([...this.pending]);
     this.cache.clear();
     this.packs.clear();
     this.cacheBytes = 0;
   }
   private open() {
-    if (this.closed) throw new StorageCancelled();
+    if (this.closed || this.abort.signal.aborted) throw new StorageCancelled();
   }
-  private request() {
+  private request(range = false) {
     this.open();
-    if (++this.requests > this.requestBudget)
-      throw new PackGenerationError("pack generation request limit exceeded");
+    this.requests++;
+    if (range) this.rangeRequests++;
+    // Include retries (and any other calls on a shared S3 client), not just
+    // logical range reads. At most six in-flight attempts can finish past this
+    // checkpoint; the 8,000 ceiling leaves headroom below 10,000 subrequests.
+    const extra = Math.max(0, this.s3Requests - this.rangeRequests);
+    if (this.requests + extra > this.requestBudget)
+      throw new PackReadLimitError("pack read request limit exceeded");
   }
 
   async lookup(oids: string[]): Promise<string> {
@@ -171,7 +188,7 @@ export class PackReadHost {
   private async fetch(range: Window): Promise<Uint8Array> {
     const pack = this.packs.get(range.packId);
     if (!pack) throw new PackGenerationError("unknown pack location");
-    this.request();
+    this.request(true);
     const response = await this.s3.request(
       "GET",
       pack.key,

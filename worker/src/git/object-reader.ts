@@ -5,21 +5,32 @@ import {
 } from "../../../core/pkg/litegit_core.js";
 import coreModule from "../../../core/pkg/litegit_core_bg.wasm";
 import { isRestoreInProgress } from "../restore-state";
-import { PackReadHost, type Range, type Repo } from "./pack-read-host";
+import {
+  type HostOptions,
+  PackReadHost,
+  PackReadLimitError,
+  type Range,
+  type Repo,
+} from "./pack-read-host";
 import type { ObjectType } from "./types";
 
-initSync({ module: coreModule });
+const wasm = initSync({ module: coreModule });
+export function objectReaderMemoryBytes() {
+  return wasm.memory.buffer.byteLength;
+}
 
 // Events of the core's host-driven ObjectReader and PathLookup (core/src/read),
 // which share the pack generator's lookup and range protocol.
-type Request =
+export type ObjectReadRequest =
   | { kind: "lookup"; oids: string[] }
   | { kind: "ranges"; ranges: Range[] };
 type ReaderEvent =
-  | Request
+  | ObjectReadRequest
   | { kind: "object"; oid: string; type: ObjectType; size: number }
   | { kind: "done" };
-type PathEvent = Request | { kind: "done"; oid: string; mode: string };
+type PathEvent =
+  | ObjectReadRequest
+  | { kind: "done"; oid: string; mode: string };
 
 export interface GitObject {
   type: ObjectType;
@@ -36,9 +47,14 @@ export class ObjectReadError extends Error {
   }
 }
 
-function coreError(error: unknown): ObjectReadError {
+export function coreError(error: unknown): ObjectReadError {
   if (isRestoreInProgress(error)) throw error;
   if (error instanceof ObjectReadError) return error;
+  if (error instanceof PackReadLimitError)
+    return new ObjectReadError(
+      "StorageRequestLimit",
+      "Pack read request limit exceeded",
+    );
   if (typeof error === "string") {
     try {
       const value: { code?: unknown; message?: unknown } = JSON.parse(error);
@@ -61,21 +77,32 @@ function coreError(error: unknown): ObjectReadError {
  * its range cache) across calls. Close it when the request ends. */
 export class ObjectStore {
   private readonly host: PackReadHost;
+  private readonly limitsJson: string | undefined;
 
-  constructor(repoId: string, env: Env, repo: Repo) {
-    this.host = new PackReadHost(repoId, env, repo);
+  constructor(
+    repoId: string,
+    env: Env,
+    repo: Repo,
+    options: { host?: HostOptions; limits?: Record<string, number> } = {},
+  ) {
+    this.host = new PackReadHost(repoId, env, repo, options.host);
+    // Stored compaction outputs can exceed the ingress request-body limit.
+    this.limitsJson = JSON.stringify({
+      max_compressed_bytes: 2 ** 31 - 1,
+      ...options.limits,
+    });
   }
 
   close() {
     return this.host.close();
   }
 
-  private async answer(
+  async answer(
     core: {
       provide_lookup(rows: string): void;
       provide_ranges(bytes: Uint8Array): void;
     },
-    event: Request,
+    event: ObjectReadRequest,
   ) {
     if (event.kind === "lookup")
       core.provide_lookup(await this.host.lookup(event.oids));
@@ -86,7 +113,7 @@ export class ObjectStore {
   async read(oids: string[]): Promise<Map<string, GitObject>> {
     let reader: ObjectReader;
     try {
-      reader = new ObjectReader(JSON.stringify(oids));
+      reader = new ObjectReader(JSON.stringify(oids), this.limitsJson);
     } catch (error) {
       throw coreError(error);
     }
@@ -116,6 +143,34 @@ export class ObjectStore {
     return object;
   }
 
+  /** Consume payloads one at a time. Tree listings need blob sizes, not a map
+   * retaining every file body. The same reader batches lookups and range I/O. */
+  async sizes(
+    oids: string[],
+    account: (bytes: number) => void,
+  ): Promise<Map<string, number>> {
+    const sizes = new Map<string, number>();
+    let reader: ObjectReader | undefined;
+    try {
+      reader = new ObjectReader(JSON.stringify(oids), this.limitsJson);
+      for (;;) {
+        const event: ReaderEvent = JSON.parse(reader.next_event());
+        if (event.kind === "object") {
+          account(event.size);
+          const bytes = reader.take_object();
+          if (event.type !== "blob" || bytes.length !== event.size)
+            throw new ObjectReadError("InvalidObject", "Expected a blob");
+          sizes.set(event.oid, event.size);
+        } else if (event.kind === "done") return sizes;
+        else await this.answer(reader, event);
+      }
+    } catch (error) {
+      throw coreError(error);
+    } finally {
+      reader?.free();
+    }
+  }
+
   /** Resolves a file path in a commit to its blob ID and Git mode without
    * reading the blob. Directories and gitlinks fail with `NotBlob`. */
   async path(
@@ -124,7 +179,7 @@ export class ObjectStore {
   ): Promise<{ oid: string; mode: string }> {
     let lookup: PathLookup;
     try {
-      lookup = new PathLookup(commit, path);
+      lookup = new PathLookup(commit, path, this.limitsJson);
     } catch (error) {
       throw coreError(error);
     }

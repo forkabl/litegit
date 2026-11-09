@@ -7,7 +7,12 @@ info:
     JSON API for agents. Git clients use smart HTTP on `/<repo-id>.git` with
     HTTP Basic auth; that protocol is not described here.
 
-    All API responses use Cache-Control: no-store. JSON is checked before parsing:
+    Mutable API responses and errors use Cache-Control: no-store. Read API requests
+    naming only object IDs return private, max-age=31536000, immutable, with
+    Vary: Authorization. Named refs, including tags and HEAD, remain no-store.
+    History pages using or returning server-side cursors are also no-store,
+    because those cursors expire after one hour.
+    JSON is checked before parsing:
     maximum depth 8, 16,384 nodes, 1,024 changes, and bounded strings. Commit content
     totals at most 8 MiB decoded within a 12 MiB wire body. Insignificant JSON
     whitespace is capped at 64 KiB. Smaller control endpoints have 4 or 16 KiB bodies.
@@ -31,7 +36,7 @@ tags:
   - name: repositories
     description: Create and look up repositories.
   - name: content
-    description: Read refs and files.
+    description: Read refs, files, commits, trees, history, and comparisons.
   - name: commits
     description: Commit file changes and resolve operations.
   - name: tokens
@@ -279,6 +284,73 @@ paths:
   /api/v1/repos/{id}/commits:
     parameters:
       - $ref: "#/components/parameters/RepositoryId"
+    get:
+      operationId: logCommits
+      tags: [content]
+      summary: Page through commit history in Git's default log order
+      description: |
+        Requires rev; there is no HEAD default. With path, uses Git's default
+        history simplification. A work-limited page may be short or empty while
+        next_cursor remains non-null. Continue until next_cursor is null.
+        Cursor binding includes the repository, original rev string, path, and
+        resolved commit. A moved branch or mismatched/expired cursor is 400
+        invalid_cursor. Limit may change between pages. Errors are never cached.
+      parameters:
+        - name: rev
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/ReadRevision"
+        - name: path
+          in: query
+          required: false
+          description: Literal repository-relative path, without absolute, empty, dot, dot-dot, or .git components. Omitted or empty means no filter/root.
+          schema:
+            type: string
+            maxLength: 4096
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 30
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/ReadCursor"
+      responses:
+        "200":
+          description: The requested repository data.
+          headers:
+            Cache-Control:
+              description: private, max-age=31536000, immutable for OID-only reads; no-store for named refs or history pages using/returning hosted cursors.
+              schema:
+                type: string
+            Vary:
+              description: Authorization, so private responses are not reused across credentials.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CommitLog"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ReadNotFound"
+        "422":
+          $ref: "#/components/responses/ReadTooLarge"
+        "501":
+          $ref: "#/components/responses/ReadNotImplemented"
+        "502":
+          $ref: "#/components/responses/ReadFailed"
+        "503":
+          $ref: "#/components/responses/ReadUnavailable"
     post:
       operationId: createCommit
       tags: [commits]
@@ -347,6 +419,234 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/IdempotencyKeyReusedError"
+  /api/v1/repos/{id}/commits/{oid}:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+      - name: oid
+        in: path
+        required: true
+        description: A full 40-hex object ID. Annotated tag objects peel to their commit.
+        schema:
+          type: string
+          pattern: "^[0-9a-fA-F]{40}$"
+    get:
+      operationId: getCommit
+      tags: [content]
+      summary: Read a commit and its raw message
+      description: Times are Unix seconds; time zones retain Git's signed four-digit offset. Message bytes decode as UTF-8 with replacement; an encoding header is reported without transcoding the message.
+      responses:
+        "200":
+          description: The requested repository data.
+          headers:
+            Cache-Control:
+              description: private, max-age=31536000, immutable for OID-only reads; no-store for named refs or history pages using/returning hosted cursors.
+              schema:
+                type: string
+            Vary:
+              description: Authorization, so private responses are not reused across credentials.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadCommit"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ReadNotFound"
+        "422":
+          $ref: "#/components/responses/ReadTooLarge"
+        "501":
+          $ref: "#/components/responses/ReadNotImplemented"
+        "502":
+          $ref: "#/components/responses/ReadFailed"
+        "503":
+          $ref: "#/components/responses/ReadUnavailable"
+  /api/v1/repos/{id}/tree:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    get:
+      operationId: getTree
+      tags: [content]
+      summary: List a directory in Git tree order
+      description: |
+        Requires rev. Path defaults to the root. Recursive output includes trees,
+        like git ls-tree -r -t, and stops at 10,000 entries with truncated=true.
+        Blob and symlink entries carry byte sizes; trees and gitlinks omit size.
+        Symlinks and submodules are never traversed. Path must name a directory.
+      parameters:
+        - name: rev
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/ReadRevision"
+        - name: path
+          in: query
+          required: false
+          description: Literal repository-relative path, without absolute, empty, dot, dot-dot, or .git components. Omitted or empty means no filter/root.
+          schema:
+            type: string
+            maxLength: 4096
+        - name: recursive
+          in: query
+          required: false
+          description: Include descendants and directory entries. Use true or false.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: The requested repository data.
+          headers:
+            Cache-Control:
+              description: private, max-age=31536000, immutable for OID-only reads; no-store for named refs or history pages using/returning hosted cursors.
+              schema:
+                type: string
+            Vary:
+              description: Authorization, so private responses are not reused across credentials.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadTree"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ReadNotFound"
+        "422":
+          $ref: "#/components/responses/ReadTooLarge"
+        "501":
+          $ref: "#/components/responses/ReadNotImplemented"
+        "502":
+          $ref: "#/components/responses/ReadFailed"
+        "503":
+          $ref: "#/components/responses/ReadUnavailable"
+  /api/v1/repos/{id}/compare:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    get:
+      operationId: compareCommits
+      tags: [content]
+      summary: Compare the merge base of two commits to head
+      description: |
+        Three-dot semantics, like git diff base...head. Detect exact and similarity
+        renames with Git's default 50 percent threshold. Ahead/behind count commits
+        reachable from one side only. Myers patches have three context lines;
+        type changes contain deletion followed by addition blocks. Header spelling
+        may be normalized. A NUL in the first 8,000 bytes marks a binary file;
+        binary files have zero additions/deletions and no patch.
+        Patch work stops at 300 files, 20,000 changed lines, 1 MiB total patch, or
+        500 KiB per file. Further patches are omitted and truncated is true;
+        metadata still lists up to 3,000 files. patch=false never returns patches.
+      parameters:
+        - name: base
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/ReadRevision"
+        - name: head
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/ReadRevision"
+        - name: path
+          in: query
+          required: false
+          description: Literal repository-relative path, without absolute, empty, dot, dot-dot, or .git components. Omitted or empty means no filter/root.
+          schema:
+            type: string
+            maxLength: 4096
+        - name: patch
+          in: query
+          required: false
+          description: Include unified patches. Use true or false.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: The requested repository data.
+          headers:
+            Cache-Control:
+              description: private, max-age=31536000, immutable for OID-only reads; no-store for named refs or history pages using/returning hosted cursors.
+              schema:
+                type: string
+            Vary:
+              description: Authorization, so private responses are not reused across credentials.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Comparison"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ReadNotFound"
+        "422":
+          $ref: "#/components/responses/ReadTooLarge"
+        "501":
+          $ref: "#/components/responses/ReadNotImplemented"
+        "502":
+          $ref: "#/components/responses/ReadFailed"
+        "503":
+          $ref: "#/components/responses/ReadUnavailable"
+  /api/v1/repos/{id}/merge-base:
+    parameters:
+      - $ref: "#/components/parameters/RepositoryId"
+    get:
+      operationId: mergeBase
+      tags: [content]
+      summary: Find Git's single best common ancestor
+      description: Matches git merge-base a b, including its choice among criss-cross bases. Unrelated histories return null. Both revisions are required.
+      parameters:
+        - name: a
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/ReadRevision"
+        - name: b
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/ReadRevision"
+      responses:
+        "200":
+          description: The requested repository data.
+          headers:
+            Cache-Control:
+              description: private, max-age=31536000, immutable for OID-only reads; no-store for named refs or history pages using/returning hosted cursors.
+              schema:
+                type: string
+            Vary:
+              description: Authorization, so private responses are not reused across credentials.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MergeBase"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/ReadNotFound"
+        "422":
+          $ref: "#/components/responses/ReadTooLarge"
+        "501":
+          $ref: "#/components/responses/ReadNotImplemented"
+        "502":
+          $ref: "#/components/responses/ReadFailed"
+        "503":
+          $ref: "#/components/responses/ReadUnavailable"
   /api/v1/repos/{id}/operations/{idempotency_key}:
     parameters:
       - $ref: "#/components/parameters/RepositoryId"
@@ -921,6 +1221,36 @@ components:
         type: string
         maxLength: 128
   responses:
+    ReadUnavailable:
+      description: Repository restore is in progress, cursor signing is unavailable, or an overlapping Wasm operation caused core_busy. core_busy returns Retry-After 1 and performs no read work.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ReadNotFound:
+      description: The repository, revision, or requested directory/path does not exist.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ReadTooLarge:
+      description: A bounded object, traversal, response, storage, or cursor budget was exceeded. The limit field names the bound.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ReadLimitError"
+    ReadNotImplemented:
+      description: The deployed Wasm build does not yet expose the required read-core operation.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    ReadFailed:
+      description: Stored repository data or its storage host could not be read. No raw storage errors or object contents are exposed.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     MaintenanceUnavailable:
       description: The job cannot be scheduled, for example while another maintenance kind is busy or for an unknown repository.
       content:
@@ -964,6 +1294,223 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
   schemas:
+    ReadRevision:
+      type: string
+      minLength: 1
+      maxLength: 1024
+      description: Branch name, full ref, tag name, explicit HEAD, or full 40-hex OID. Tags peel to commits; revision expressions and abbreviated OIDs are not supported. Never defaults to HEAD.
+    ReadCursor:
+      type: string
+      minLength: 1
+      maxLength: 4096
+      description: |
+        Opaque continuation bound to repository, original rev, path, and resolved
+        commit. Core state of at most 1,536 bytes is authenticated and inline as
+        base64url; larger state uses a random Repository token expiring after one
+        hour, pruned by its alarm. A branch move or any binding mismatch returns
+        400 invalid_cursor. Do not decode, modify, or reuse across requests with
+        different bindings. Fetch history pages fresh to avoid cached expiring
+        server-side cursors. Pages using or returning hosted cursors use no-store
+        even for OID revisions. Rotating the admin secret invalidates inline cursors.
+    ReadIdentity:
+      type: object
+      additionalProperties: false
+      required: [name, email, time, tz]
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+        time:
+          type: integer
+          format: int64
+          description: Unix seconds, not milliseconds.
+        tz:
+          type: string
+          pattern: "^[+-][0-9]{4}$"
+          description: The +HHMM or -HHMM string recorded by Git.
+    ReadCommit:
+      type: object
+      additionalProperties: false
+      required: [oid, tree, parents, author, committer, message]
+      properties:
+        oid:
+          $ref: "#/components/schemas/ObjectId"
+        tree:
+          $ref: "#/components/schemas/ObjectId"
+        parents:
+          type: array
+          items:
+            $ref: "#/components/schemas/ObjectId"
+        author:
+          $ref: "#/components/schemas/ReadIdentity"
+        committer:
+          $ref: "#/components/schemas/ReadIdentity"
+        message:
+          type: string
+          description: Raw message bytes decoded as UTF-8 with replacement, including trailing newlines.
+        message_encoding:
+          type: string
+          description: Present only when the commit declares an encoding header.
+    CommitLog:
+      type: object
+      additionalProperties: false
+      required: [resolved, commits, next_cursor]
+      properties:
+        resolved:
+          $ref: "#/components/schemas/ObjectId"
+        commits:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/ReadCommit"
+        next_cursor:
+          oneOf:
+            - $ref: "#/components/schemas/ReadCursor"
+            - type: "null"
+    ReadTreeEntry:
+      type: object
+      additionalProperties: false
+      required: [name, path, type, mode, oid]
+      properties:
+        name:
+          type: string
+          description: The final path component.
+        path:
+          type: string
+          description: Full repository-relative path, including the requested directory prefix.
+        type:
+          type: string
+          enum: [blob, tree, commit, symlink]
+          description: commit denotes a submodule/gitlink.
+        mode:
+          type: string
+          enum: ["040000", "100644", "100755", "120000", "160000"]
+        oid:
+          $ref: "#/components/schemas/ObjectId"
+        size:
+          type: integer
+          minimum: 0
+          description: Uncompressed byte size for blobs and symlinks only; omitted otherwise.
+    ReadTree:
+      type: object
+      additionalProperties: false
+      required: [resolved, path, entries, truncated]
+      properties:
+        resolved:
+          $ref: "#/components/schemas/ObjectId"
+        path:
+          type: string
+          description: Requested directory; empty string for root.
+        entries:
+          type: array
+          maxItems: 10000
+          items:
+            $ref: "#/components/schemas/ReadTreeEntry"
+        truncated:
+          type: boolean
+    ComparedFile:
+      type: object
+      additionalProperties: false
+      required: [status, path, old_oid, new_oid, old_mode, new_mode, binary, additions, deletions]
+      properties:
+        status:
+          type: string
+          enum: [added, modified, deleted, renamed, type_changed]
+        path:
+          type: string
+        old_path:
+          type: string
+          description: Rename source path.
+        old_oid:
+          type: [string, "null"]
+          description: Null for an absent old side.
+        new_oid:
+          type: [string, "null"]
+          description: Null for an absent new side.
+        old_mode:
+          type: [string, "null"]
+        new_mode:
+          type: [string, "null"]
+        binary:
+          type: boolean
+        additions:
+          type: integer
+          minimum: 0
+        deletions:
+          type: integer
+          minimum: 0
+        patch:
+          type: string
+          description: Unified diff with three context lines. Absent for binary files, patch=false, or a reached patch limit. Type changes contain both deletion and addition blocks.
+    Comparison:
+      type: object
+      additionalProperties: false
+      required: [base, head, merge_base, ahead, behind, files, truncated, limits]
+      properties:
+        base:
+          $ref: "#/components/schemas/ObjectId"
+        head:
+          $ref: "#/components/schemas/ObjectId"
+        merge_base:
+          type: [string, "null"]
+        ahead:
+          type: integer
+          minimum: 0
+        behind:
+          type: integer
+          minimum: 0
+        files:
+          type: array
+          maxItems: 3000
+          items:
+            $ref: "#/components/schemas/ComparedFile"
+        truncated:
+          type: boolean
+        limits:
+          type: object
+          required: [files, listed_files, changed_lines, patch_bytes, file_patch_bytes]
+          properties:
+            files:
+              type: integer
+              const: 300
+            listed_files:
+              type: integer
+              const: 3000
+            changed_lines:
+              type: integer
+              const: 20000
+            patch_bytes:
+              type: integer
+              const: 1048576
+            file_patch_bytes:
+              type: integer
+              const: 512000
+          additionalProperties:
+            type: integer
+    MergeBase:
+      type: object
+      additionalProperties: false
+      required: [a, b, merge_base]
+      properties:
+        a:
+          $ref: "#/components/schemas/ObjectId"
+        b:
+          $ref: "#/components/schemas/ObjectId"
+        merge_base:
+          type: [string, "null"]
+    ReadLimitError:
+      allOf:
+        - $ref: "#/components/schemas/Error"
+        - type: object
+          required: [limit]
+          properties:
+            error:
+              type: string
+              const: too_large
+            limit:
+              type: string
+              description: Stable resource bound name, such as max_object_bytes or max_cursor_bytes.
     HealthReport:
       type: object
       additionalProperties: false

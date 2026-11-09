@@ -53,3 +53,10 @@ with no stored object is 404. Responses carry `X-Litegit-Commit`,
 `X-Litegit-Blob`, and `X-Litegit-Mode`. Commits read the parent commit and then
 each tree the `CommitBuilder` requests with `ObjectReader`, which returns the
 original binary tree serialization.
+
+## Extended read API
+
+Commit metadata, paginated history, trees, comparisons and merge bases follow
+[the read contract](contract-read-api.md). The [Worker boundary](read-api.md)
+explains revision resolution, private caching, cursor storage and the Rust host
+protocol. Existing `commit()` SDK writes remain unchanged; reads use `getCommit()`.
