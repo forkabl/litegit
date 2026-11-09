@@ -30,6 +30,7 @@ import { gitChecks } from "./git.mjs";
 import { healthChecks } from "./health.mjs";
 import { mirrorChecks } from "./mirror.mjs";
 import { mirrorTarget } from "./mirror-target.mjs";
+import { readApiChecks } from "./read-api.mjs";
 import { securityChecks } from "./security.mjs";
 import { stage3 } from "./stage3.mjs";
 import { stage4Checks } from "./stage4.mjs";
@@ -1224,6 +1225,15 @@ try {
       scratch,
       check,
       request,
+      redact,
+      signal: interrupt.signal,
+    });
+    await readApiChecks({
+      baseUrl,
+      token: config.ADMIN_TOKEN,
+      runId,
+      scratch,
+      check,
       redact,
       signal: interrupt.signal,
     });

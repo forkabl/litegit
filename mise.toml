@@ -139,6 +139,11 @@ description = "Verify GC grace, snapshot recovery, and concurrent metadata chang
 depends = ["build:core"]
 run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Durability:"]
 
+[tasks."e2e:read-api"]
+description = "Compare the read API (commits, log, trees, compare, merge-base) with real Git"
+depends = ["build:core", "sdk:build"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only ReadAPI:"]
+
 [tasks."e2e:cli"]
 description = "Run every litegit CLI command against a local or remote Worker"
 depends = ["build:core", "cli:build"]
