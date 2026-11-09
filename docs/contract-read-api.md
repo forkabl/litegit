@@ -1,51 +1,108 @@
-# Litegit read API contract (orchestrator-defined)
+# Litegit read API contract
 
-All endpoints are under /api/v1/repos/{id}, require a read or write repository token (or the admin token), and return JSON errors {"error": "<snake_case>", "message": "..."}. A "rev" is a branch name, full ref, or 40-hex commit ID; tags peel to their commit. Responses for requests that name only commit IDs are immutable and must send `Cache-Control: private, max-age=31536000, immutable`; responses that resolve a branch must send `Cache-Control: no-store` and report the resolved commit. Results must match real Git exactly (same object IDs, ordering rules stated below).
+All routes below are under `/api/v1/repos/{id}`. A read or write repository token,
+or the admin token, is required. Missing, invalid, and wrong-repository credentials
+return `401 unauthorized` before object access. Errors are JSON
+`{"error":"<snake_case>","message":"..."}`; resource-limit errors also name `limit`.
 
-## Commits
-- GET /commits/{oid} -> {oid, tree, parents[], author{name,email,time,tz}, committer{...}, message} (raw message bytes decoded as UTF-8 with replacement; also return message_encoding if the commit declares one).
-- GET /commits?rev=<rev>&path=<path?>&limit=<1..100, default 30>&cursor=<opaque?> -> {resolved: <oid>, commits: [same shape as above], next_cursor: <opaque|null>}. Order: Git's default `git log` order (reverse chronological by committer time, as `git rev-list <rev>` produces). With `path`, return exactly the commits that `git log <rev> -- <path>` returns, using Git's default history simplification. Bounded work per page; if the walk budget is exhausted before `limit` matches, return what was found plus a cursor.
+A revision is a branch name, tag name, full ref, explicit HEAD, or full 40-hex
+object ID. Tags peel to commits. Abbreviated IDs and revision expressions are
+not supported. Required `rev`, `base`, `head`, `a`, and `b` parameters never
+implicitly default to HEAD; omission is 400. Results match real Git's IDs and
+ordering rules below.
+
+## Cache policy
+
+- Successful requests naming only commit/object IDs send
+  `Cache-Control: private, max-age=31536000, immutable`.
+- Requests resolving named refs send `Cache-Control: no-store` and report the
+  resolved commit IDs. This includes movable tag refs and explicit HEAD.
+- History pages using or returning a hosted cursor always send `no-store`, even
+  for an OID revision, because that cursor expires after one hour.
+- Read responses vary on `Authorization`. Errors are no-store.
+
+## Commits and history
+
+`GET /commits/{oid}` returns:
+
+```text
+{oid, tree, parents[], author{name,email,time,tz}, committer{...}, message,
+ message_encoding?}
+```
+
+Times are integer Unix seconds. `tz` retains the `+HHMM` or `-HHMM` string Git
+records. Message bytes after the commit header are decoded as UTF-8 with
+replacement, including trailing newlines. `message_encoding` is present only
+when an encoding header is declared; the message is not transcoded through it.
+
+`GET /commits?rev=<rev>&path=<path?>&limit=<1..100>&cursor=<opaque?>` returns
+`{resolved, commits: [commit metadata], next_cursor: <opaque|null>}`. Limit defaults
+to 30. Order matches `git rev-list <rev>` (Git's date-priority traversal, including
+its handling of skewed dates and ties). Path filtering matches Git's default
+history simplification, as `git log <rev> -- <path>` does. A missing filter path
+can yield an empty history. Work is bounded per page; short or empty pages may
+still carry a cursor. Continue until `next_cursor` is null.
+
+Cursors bind repository, the original rev string, path, and resolved commit.
+Changing any binding, moving/deleting a named ref, using malformed state, or
+using an expired hosted token returns `400 invalid_cursor`. Page limit may change.
+Core state of at most 1,536 bytes is authenticated and inline as base64url.
+Larger state is stored in Repository under a random token for one hour and is
+pruned by its existing alarm. Clients must treat both forms as opaque.
 
 ## Trees
-- GET /tree?rev=<rev>&path=<dir, default root>&recursive=<bool, default false> -> {resolved, path, entries: [{name, path, type: blob|tree|commit(submodule)|symlink, mode, oid, size (blobs only)}], truncated: bool}. Recursive listings cap at 10,000 entries (truncated=true beyond). Ordering: Git tree order.
 
-## Compare and diff
-- GET /compare?base=<rev>&head=<rev>&patch=<bool, default false>&path=<prefix?> -> {base, head, merge_base, ahead, behind, files: [{status: added|modified|deleted|renamed|type_changed, path, old_path?, old_oid, new_oid, old_mode, new_mode, binary: bool, additions, deletions, patch?}], truncated: bool, limits: {...}}.
-  - Diff is between merge_base and head (three-dot semantics, like `git diff base...head`).
-  - Renames: detect exact and similarity renames like `git diff -M` (default 50% similarity); file status and paths must match `git diff --name-status -M base...head`.
-  - additions/deletions must match `git diff --numstat -M`; patch must be a unified diff matching `git diff -M --no-color` hunks for that file (headers may be normalized), Myers algorithm, 3 lines of context.
-  - Binary detection like Git (NUL byte in the first 8,000 bytes): binary files get no patch and additions/deletions 0.
-  - Limits (GitHub-like): at most 300 files, 20,000 changed lines and 1 MiB of patch in total, 500 KiB per file patch; beyond that set truncated=true and omit patches for the remaining files, but still list files up to 3,000.
-- GET /merge-base?a=<rev>&b=<rev> -> {a, b, merge_base: <oid|null>} (Git's single best common ancestor, as `git merge-base a b`).
+`GET /tree?rev=<rev>&path=<directory>&recursive=<bool>` returns:
 
-## Limits and errors
-- Unknown rev or path -> 404 not_found; invalid input -> 400; work budget exceeded for a single object read -> 422 too_large with the limit named.
+```text
+{resolved, path, entries:[{name,path,type,mode,oid,size?}], truncated}
+```
 
-## Decisions
+Path defaults to root (the empty string); recursive defaults to false. Types are
+`blob`, `tree`, `commit` (submodule), and `symlink`. Modes are six-digit octal
+strings. Sizes are uncompressed bytes for blobs and symlinks, omitted for trees
+and submodules. Symlinks and submodules are not traversed. Recursive output
+includes directory entries in `git ls-tree -r -t` order. The listing stops at
+10,000 entries with `truncated=true` if more remain. Paths are UTF-8. Unknown
+requested directories return `404 not_found`.
 
-- `time` is Unix seconds; `tz` is the `+HHMM` or `-HHMM` string recorded by Git.
-- Recursive trees include directories (`git ls-tree -r -t`). Blob and symlink
-  entries carry `size`; trees and submodules omit it.
-- The SDK uses `getCommit(repoId, oid)` for reads. `commit(repoId, input)` remains
-  the existing write method. Query parameter objects use the HTTP snake_case names.
-- Cursors are opaque and bound to repository, rev string, path, and resolved
-  commit. A changed branch, mismatched binding, malformed cursor, or expired
-  server-side cursor returns `400 invalid_cursor`.
-- Core cursor state of at most 1,536 bytes is inline (base64url); larger state
-  is stored under a random token in Repository for one hour and cleaned up by
-  its existing alarm. Inline state is authenticated before parsing. Clients must
-  not interpret either representation.
-- Type-change patches contain Git's deletion block followed by its addition
-  block. Criss-cross merge bases match Git's exact single choice.
-- Required revision parameters have no HEAD default.
+## Compare and merge base
 
-- Cache exception: history pages that use or return a server-side cursor send
-  `Cache-Control: no-store`, even for commit-ID revisions, because the cursor
-  expires after one hour. Other commit-ID-only reads retain the immutable policy.
+`GET /compare?base=<rev>&head=<rev>&patch=<bool>&path=<prefix?>` returns:
 
-- History and compare path parameters are filters: a filter with no matching
-  history/changes produces an empty result, as Git does. A requested directory
-  that does not exist remains `404 not_found`.
-- New read operations may return `503 core_busy` with `Retry-After: 1` while
-  another public-Worker Wasm operation is active. Authentication precedes this
-  resource check. Client retries must remain bounded.
+```text
+{base, head, merge_base, ahead, behind,
+ files:[{status,path,old_path?,old_oid,new_oid,old_mode,new_mode,
+         binary,additions,deletions,patch?}], truncated, limits:{...}}
+```
+
+- Diff is between the single selected merge base and head, like
+  `git diff base...head`. Ahead/behind count commits reachable from one side only.
+- File order, statuses and paths match `git diff --raw -M <merge_base> <head>`.
+  Status is `added`, `modified`, `deleted`, `renamed`, or `type_changed`.
+  Absent OIDs/modes are null. Renames use Git's default 50% similarity threshold.
+- Line counts match `git diff --numstat -M`. Myers unified patches have three
+  context lines and match Git's hunks; file headers may be normalized. A type
+  change contains the deletion block followed by the addition block.
+- A NUL byte in the first 8,000 bytes marks binary data. Binary files have no
+  patch and report zero additions/deletions. `patch=false` never returns patches.
+- Patches are bounded to 300 files, 20,000 changed lines, 1 MiB total, and 500 KiB
+  per file. Beyond a bound, set `truncated=true` and omit further patches, but
+  continue listing metadata up to 3,000 files. A single over-limit file gets no
+  partial patch. An empty path filter result is allowed.
+
+`GET /merge-base?a=<rev>&b=<rev>` returns `{a,b,merge_base:<oid|null>}` and matches
+Git's exact single choice, including criss-cross merges. Unrelated histories have
+no merge base. Compare may return that fact with 200 or a JSON 400/404/422 error.
+
+## Bounds and SDK
+
+Unknown revisions and requested directories return 404; invalid input returns
+400; exceeded read budgets return `422 too_large` with the limit named. Busy
+Wasm admission returns `503 core_busy` and `Retry-After: 1`; authentication comes
+first. Restore fences retain their existing 503 behavior.
+
+The SDK exposes `getCommit(repoId, oid)`, `log`, `tree`, `compare`, and `mergeBase`.
+Query methods take `(repoId, params)` with the HTTP snake_case parameter names.
+`logPages` iterates pages and `logIterator` iterates commits, including across
+empty work-limited pages. Existing `commit(repoId, input)` still creates commits.
