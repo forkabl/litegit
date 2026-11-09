@@ -14,8 +14,8 @@ const wasm = initSync({
 let peak = wasm.memory.buffer.byteLength;
 const sample = () => {
   peak = Math.max(peak, wasm.memory.buffer.byteLength);
-  if (peak > 96 * 2 ** 20)
-    throw new Error("Wasm linear memory exceeded 96 MiB");
+  if (peak > 64 * 2 ** 20)
+    throw new Error("Wasm linear memory exceeded 64 MiB");
 };
 let session;
 try {

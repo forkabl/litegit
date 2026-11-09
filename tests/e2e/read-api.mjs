@@ -524,6 +524,34 @@ export async function readApiChecks({
       assert.ok(total > 30, "Fixture needs more than 30 commits");
       assert.equal(page.commits.length, 30, "Default limit is 30");
       assert.ok(page.next_cursor, "A cursor follows a full default page");
+      assert.ok(sdk?.Litegit, "Build the SDK before running read API checks");
+      const iteratorClient = new sdk.Litegit({ baseUrl, token: tokens.hist });
+      const expected = (await git(dirs.hist, ["rev-list", "main"])).split("\n");
+      const pages = [];
+      let pageCount = 0;
+      for await (const next of iteratorClient.logPages(ids.hist, {
+        rev: "main",
+        limit: 7,
+      })) {
+        assert.ok(
+          ++pageCount <= PAGE_LIMIT,
+          "SDK page iterator did not terminate",
+        );
+        pages.push(...next.commits.map((commit) => commit.oid));
+      }
+      assert.deepEqual(pages, expected, "SDK logPages follows cursors");
+      const commits = [];
+      for await (const commit of iteratorClient.logIterator(ids.hist, {
+        rev: "main",
+        limit: 7,
+      })) {
+        assert.ok(
+          commits.length < expected.length,
+          "SDK commit iterator did not terminate",
+        );
+        commits.push(commit.oid);
+      }
+      assert.deepEqual(commits, expected, "SDK logIterator flattens pages");
     },
   );
 
@@ -857,6 +885,7 @@ export async function readApiChecks({
       const response = await get(`/commits/${main}`, undefined, credential);
       assert.equal(response.status, 401, `${label}: HTTP ${response.status}`);
       assert.equal(response.body?.error, "unauthorized", label);
+      assert.equal(response.headers.get("X-Litegit-Read-Wasm-Bytes"), null);
     }
     assert.equal(
       (await get(`/commits/${main}`, undefined, token)).status,
@@ -879,6 +908,12 @@ export async function readApiChecks({
     ];
     for (const [path, params, expected] of cacheCases) {
       const response = await get(path, params);
+      assert.equal(
+        response.headers.get("X-Litegit-Read-Tracked-Bytes"),
+        null,
+        "repository tokens do not expose diagnostics",
+      );
+      assert.equal(response.headers.get("X-Litegit-Read-Wasm-Bytes"), null);
       assert.equal(
         response.status,
         200,

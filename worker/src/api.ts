@@ -97,6 +97,7 @@ export async function repositoryApi(
         repo,
         "log",
         principal.generation ?? (await repo.requestGeneration()),
+        principal.kind === "admin",
       );
     if (request.method !== "POST") return methodNotAllowed("GET, POST");
     return withCore(request, ctx, "legacy", () =>
@@ -113,6 +114,7 @@ export async function repositoryApi(
       repo,
       "commit",
       principal.generation ?? (await repo.requestGeneration()),
+      principal.kind === "admin",
       rest[1],
     );
   }
@@ -135,6 +137,7 @@ export async function repositoryApi(
       repo,
       op,
       principal.generation ?? (await repo.requestGeneration()),
+      principal.kind === "admin",
     );
   }
   if (rest.length === 2 && rest[0] === "operations") {

@@ -15,7 +15,7 @@ Tree paths must be UTF-8; commit messages use replacement decoding.
 
 ## Rust boundary
 
-The adapter expects this wasm-bindgen export from `read-core`:
+The adapter uses this wasm-bindgen export from `core/src/history/`:
 
 ```ts
 new ReadSession(queryJson: string, limitsJson?: string, cursor?: Uint8Array);
@@ -39,11 +39,8 @@ The Worker sends resolved object IDs in these queries:
 - `{op: "compare", base, head, path?, patch}`.
 - `{op: "merge_base", a, b}`.
 
-This branch deliberately does not modify `core/` source. Until the read-core
-exports are merged and built, history, compare and merge-base return stable
-501 `not_implemented`; single commits and trees remain usable. The adapter was
-checked with generated artifacts from read-core `14fcac2` and opus's read API
-fixtures from `a40cdc7`, without including either branch's source changes here.
+The Rust and Worker implementations are integrated. Missing exports fail the
+Worker build instead of producing a runtime 501.
 
 ## Caching and cursors
 
@@ -125,14 +122,29 @@ The reference behavior comes from Git's [revision syntax](https://git-scm.com/do
 
 ## Validation
 
-- `mise run sdk:generate` and `mise run check`: pass.
-- Existing `mise run e2e -- --target local`: 129 passed, zero failures, one
-  remote-only PITR skip, using this branch's own core build.
-- Opus's real-Git read checks (`read-e2e` at `a40cdc7`) with generated Wasm from
-  `read-core` at `14fcac2`: 14 passed including cleanup, SDK iterator checks, and
-  an additional hosted-cursor round trip/binding/cache/expiry-alarm check. These
-  integration inputs were temporary; no Rust or E2E-branch source is included here.
+- `mise run check`: formatting, lint, types, existing Rust checks and SDK drift.
+- `mise run e2e:read-api -- --target local|remote`: real-Git metadata, history,
+  trees, diffs, renames, patches, merge bases, auth, cache and cursor checks.
+- `mise run e2e:history`: native and Wasm comparisons against Git, including
+  hostile hosts, pagination, limits and the large normalized Git corpus. Wasm
+  linear memory is asserted below 64 MiB.
+- `LITEGIT_READ_MEMORY_CORPUS=core/target/e2e-history/git-large.git mise run e2e:read-memory -- --target local|remote`:
+  imports that self-contained history through bounded receive-pack requests,
+  then measures history pages, hosted cursors, path filtering and a 205-file
+  tree comparison inside the actual Worker. A full-graph comparison verifies
+  bounded rejection rather than relaxing storage or time limits. Results go to `worker/.wrangler/read-memory/`.
+  The full E2E suite also runs this measurement when that variable is set.
+
+For authenticated admins with `ENVIRONMENT=dev` only, successful read responses
+include `X-Litegit-Read-Tracked-Bytes` and `X-Litegit-Read-Wasm-Bytes`. They report
+the maximum tracked core allocation across object and analytical sessions and
+Wasm linear-memory capacity sampled during the request. Failed reads expose
+only Wasm capacity because they have no completed tracked-allocation summary.
+Wasm does not shrink,
+so the latter includes prior operations in the same isolate. Neither metric is
+total JavaScript heap or process RSS. The large Worker measurement requires at
+least 4 MiB of Wasm headroom below 64 MiB. Production and repository-token
+responses omit these diagnostic headers.
 
 CLI read commands are deferred: its current configuration assumes an admin
-credential, so a read-token interface deserves a separate change. No unit tests,
-deployment, or branch push was performed.
+credential, so a read-token interface deserves a separate change.

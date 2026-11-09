@@ -345,8 +345,6 @@ paths:
           $ref: "#/components/responses/ReadNotFound"
         "422":
           $ref: "#/components/responses/ReadTooLarge"
-        "501":
-          $ref: "#/components/responses/ReadNotImplemented"
         "502":
           $ref: "#/components/responses/ReadFailed"
         "503":
@@ -458,8 +456,6 @@ paths:
           $ref: "#/components/responses/ReadNotFound"
         "422":
           $ref: "#/components/responses/ReadTooLarge"
-        "501":
-          $ref: "#/components/responses/ReadNotImplemented"
         "502":
           $ref: "#/components/responses/ReadFailed"
         "503":
@@ -520,8 +516,6 @@ paths:
           $ref: "#/components/responses/ReadNotFound"
         "422":
           $ref: "#/components/responses/ReadTooLarge"
-        "501":
-          $ref: "#/components/responses/ReadNotImplemented"
         "502":
           $ref: "#/components/responses/ReadFailed"
         "503":
@@ -592,8 +586,6 @@ paths:
           $ref: "#/components/responses/ReadNotFound"
         "422":
           $ref: "#/components/responses/ReadTooLarge"
-        "501":
-          $ref: "#/components/responses/ReadNotImplemented"
         "502":
           $ref: "#/components/responses/ReadFailed"
         "503":
@@ -641,8 +633,6 @@ paths:
           $ref: "#/components/responses/ReadNotFound"
         "422":
           $ref: "#/components/responses/ReadTooLarge"
-        "501":
-          $ref: "#/components/responses/ReadNotImplemented"
         "502":
           $ref: "#/components/responses/ReadFailed"
         "503":
@@ -1239,12 +1229,6 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/ReadLimitError"
-    ReadNotImplemented:
-      description: The deployed Wasm build does not yet expose the required read-core operation.
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/Error"
     ReadFailed:
       description: Stored repository data or its storage host could not be read. No raw storage errors or object contents are exposed.
       content:

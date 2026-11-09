@@ -1,4 +1,7 @@
-import * as core from "../../../core/pkg/litegit_core.js";
+import {
+  inspect_history_cursor,
+  ReadSession,
+} from "../../../core/pkg/litegit_core.js";
 import { coreError, type ObjectReadRequest } from "../git/object-reader";
 import {
   READ_LIMITS,
@@ -21,50 +24,28 @@ export type CoreQuery =
     }
   | { op: "compare"; base: string; head: string; patch: boolean; path?: string }
   | { op: "merge_base"; a: string; b: string };
-/** Optional until read-core merges. All storage remains host-driven. */
-export interface ReadSession {
-  next_event(): string;
-  provide_lookup(rows: string): void;
-  provide_ranges(bytes: Uint8Array): void;
-  take_cursor(): Uint8Array;
-  free(): void;
-}
-type Constructor = new (
-  queryJson: string,
-  limitsJson?: string,
-  cursor?: Uint8Array,
-) => ReadSession;
 type Event<T> =
   | ObjectReadRequest
-  | { kind: "done"; result: T; cursor_size: number };
+  | {
+      kind: "done";
+      result: T;
+      cursor_size: number;
+      summary: { peak_tracked_memory: number };
+    };
 export async function runCore<T>(
   context: ReadContext,
   query: CoreQuery,
   cursor?: Uint8Array,
 ): Promise<{ result: T; cursor: Uint8Array }> {
-  const Session: unknown = Reflect.get(core, "ReadSession");
-  if (typeof Session !== "function")
-    throw new ReadApiError(
-      501,
-      "not_implemented",
-      "This operation requires the read-core Wasm build",
-    );
   let session: ReadSession | undefined;
   try {
     if (cursor && query.op === "history") {
-      const inspect: unknown = Reflect.get(core, "inspect_history_cursor");
-      if (typeof inspect !== "function")
-        throw new ReadApiError(
-          501,
-          "not_implemented",
-          "Read-core cursor inspection is unavailable",
-        );
       const binding: {
         repository: string;
         rev: string;
         path: string | null;
         resolved: string;
-      } = JSON.parse(inspect(cursor));
+      } = JSON.parse(inspect_history_cursor(cursor));
       if (
         binding.repository !== query.repo ||
         binding.rev !== query.rev ||
@@ -74,7 +55,7 @@ export async function runCore<T>(
         invalidCursor();
     }
     const objects = await context.repo.packReadObjectCount();
-    session = new (Session as Constructor)(
+    session = new ReadSession(
       JSON.stringify(query),
       JSON.stringify({
         reader: {
@@ -101,6 +82,7 @@ export async function runCore<T>(
         tooLarge("max_response_bytes");
       const event = JSON.parse(json) as Event<T>;
       if (event.kind === "done") {
+        context.observeTracked(event.summary.peak_tracked_memory);
         if (
           !Number.isSafeInteger(event.cursor_size) ||
           event.cursor_size < 0 ||

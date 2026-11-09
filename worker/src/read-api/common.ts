@@ -199,12 +199,15 @@ export class ReadContext {
   private readonly abort = new AbortController();
   private readonly timer: ReturnType<typeof setTimeout>;
   private expanded = 0;
+  private peakTrackedMemory = 0;
+  private peakWasmMemory = 0;
   private readonly cancel = () => this.abort.abort();
   constructor(
     readonly repo: Repo,
     readonly repoId: string,
     env: Env,
     private readonly signal: AbortSignal,
+    private readonly diagnostics = false,
   ) {
     this.timer = setTimeout(this.cancel, READ_LIMITS.deadline_ms);
     signal.addEventListener("abort", this.cancel, { once: true });
@@ -225,7 +228,11 @@ export class ReadContext {
     });
   }
   check() {
-    if (objectReaderMemoryBytes() > 64 * 1024 * 1024)
+    this.peakWasmMemory = Math.max(
+      this.peakWasmMemory,
+      objectReaderMemoryBytes(),
+    );
+    if (this.peakWasmMemory > 64 * 1024 * 1024)
       tooLarge("max_wasm_memory_bytes");
     if (this.abort.signal.aborted)
       throw new ReadApiError(
@@ -234,6 +241,37 @@ export class ReadContext {
         "Read limit exceeded: deadline_ms",
         "deadline_ms",
       );
+  }
+  observeTracked(bytes: number) {
+    this.peakTrackedMemory = Math.max(this.peakTrackedMemory, bytes);
+  }
+  response(value: unknown, immutable: boolean) {
+    this.check();
+    const response = jsonResponse(value, immutable);
+    // Numeric diagnostics only, gated on both authenticated admin and dev.
+    // Tracked core allocations and Wasm capacity are not total isolate RSS.
+    if (this.diagnostics) {
+      response.headers.set(
+        "X-Litegit-Read-Tracked-Bytes",
+        String(Math.max(this.peakTrackedMemory, this.store.peakTrackedMemory)),
+      );
+      response.headers.set(
+        "X-Litegit-Read-Wasm-Bytes",
+        String(this.peakWasmMemory),
+      );
+    }
+    return response;
+  }
+  failure(error: unknown) {
+    const response = failure(error);
+    if (this.diagnostics) {
+      // A failed core session has no final tracked-allocation summary.
+      response.headers.set(
+        "X-Litegit-Read-Wasm-Bytes",
+        String(Math.max(this.peakWasmMemory, objectReaderMemoryBytes())),
+      );
+    }
+    return response;
   }
   account = (bytes: number) => {
     this.check();

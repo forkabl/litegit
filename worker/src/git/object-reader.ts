@@ -27,10 +27,15 @@ export type ObjectReadRequest =
 type ReaderEvent =
   | ObjectReadRequest
   | { kind: "object"; oid: string; type: ObjectType; size: number }
-  | { kind: "done" };
+  | { kind: "done"; summary: { peak_tracked_memory: number } };
 type PathEvent =
   | ObjectReadRequest
-  | { kind: "done"; oid: string; mode: string };
+  | {
+      kind: "done";
+      oid: string;
+      mode: string;
+      summary: { peak_tracked_memory: number };
+    };
 
 export interface GitObject {
   type: ObjectType;
@@ -77,6 +82,7 @@ export function coreError(error: unknown): ObjectReadError {
  * its range cache) across calls. Close it when the request ends. */
 export class ObjectStore {
   private readonly host: PackReadHost;
+  peakTrackedMemory = 0;
   private readonly limitsJson: string | undefined;
 
   constructor(
@@ -126,8 +132,13 @@ export class ObjectStore {
             type: event.type,
             bytes: reader.take_object(),
           });
-        else if (event.kind === "done") return objects;
-        else await this.answer(reader, event);
+        else if (event.kind === "done") {
+          this.peakTrackedMemory = Math.max(
+            this.peakTrackedMemory,
+            event.summary.peak_tracked_memory,
+          );
+          return objects;
+        } else await this.answer(reader, event);
       }
     } catch (error) {
       throw coreError(error);
@@ -161,8 +172,13 @@ export class ObjectStore {
           if (event.type !== "blob" || bytes.length !== event.size)
             throw new ObjectReadError("InvalidObject", "Expected a blob");
           sizes.set(event.oid, event.size);
-        } else if (event.kind === "done") return sizes;
-        else await this.answer(reader, event);
+        } else if (event.kind === "done") {
+          this.peakTrackedMemory = Math.max(
+            this.peakTrackedMemory,
+            event.summary.peak_tracked_memory,
+          );
+          return sizes;
+        } else await this.answer(reader, event);
       }
     } catch (error) {
       throw coreError(error);
@@ -186,7 +202,13 @@ export class ObjectStore {
     try {
       for (;;) {
         const event: PathEvent = JSON.parse(lookup.next_event());
-        if (event.kind === "done") return { oid: event.oid, mode: event.mode };
+        if (event.kind === "done") {
+          this.peakTrackedMemory = Math.max(
+            this.peakTrackedMemory,
+            event.summary.peak_tracked_memory,
+          );
+          return { oid: event.oid, mode: event.mode };
+        }
         await this.answer(lookup, event);
       }
     } catch (error) {

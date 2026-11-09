@@ -31,6 +31,7 @@ import { healthChecks } from "./health.mjs";
 import { mirrorChecks } from "./mirror.mjs";
 import { mirrorTarget } from "./mirror-target.mjs";
 import { readApiChecks } from "./read-api.mjs";
+import { readMemoryChecks } from "./read-memory.mjs";
 import { securityChecks } from "./security.mjs";
 import { stage3 } from "./stage3.mjs";
 import { stage4Checks } from "./stage4.mjs";
@@ -1236,6 +1237,17 @@ try {
       check,
       redact,
       signal: interrupt.signal,
+    });
+    await readMemoryChecks({
+      baseUrl,
+      token: config.ADMIN_TOKEN,
+      runId,
+      scratch,
+      check,
+      request,
+      redact,
+      signal: interrupt.signal,
+      target: values.target,
     });
     await cliChecks({
       baseUrl,

@@ -181,3 +181,8 @@ run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only Health:"]
 description = "Compare native/Wasm history, merge bases, trees and diffs with real Git"
 depends = ["build:core"]
 run = ["cargo build --manifest-path core/Cargo.toml --locked --release --bin read-api", "node tests/e2e/history.mjs"]
+
+[tasks."e2e:read-memory"]
+description = "Measure Worker read memory with LITEGIT_READ_MEMORY_CORPUS pointing to e2e:history's git-large.git"
+depends = ["build:core"]
+run = ["npm ci --prefix worker", "node tests/e2e/run.mjs --only ReadMemory:"]

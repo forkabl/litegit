@@ -37,6 +37,7 @@ async function command(
       cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      signal: AbortSignal.timeout(600_000),
     });
     const stdout = [];
     const stderr = [];
@@ -131,6 +132,22 @@ async function generatedRepos() {
   await commit(blob, "7 MiB incompressible blob");
   return { delta, blob };
 }
+async function fetchHistory(repo, args) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await git(repo, args, {
+        env: {
+          ...process.env,
+          GIT_HTTP_LOW_SPEED_LIMIT: "1",
+          GIT_HTTP_LOW_SPEED_TIME: "20",
+        },
+      });
+    } catch (error) {
+      if (attempt === 2) throw error;
+      await new Promise((done) => setTimeout(done, 1000 * (attempt + 1)));
+    }
+  }
+}
 async function gitHistory(older = "v2.51.0") {
   const repo = join(cache, `cache/git-${older}-v2.52.0`);
   await mkdir(dirname(repo), { recursive: true });
@@ -149,7 +166,7 @@ async function gitHistory(older = "v2.51.0") {
       })
     ).code !== 0
   ) {
-    await git(repo, [
+    await fetchHistory(repo, [
       "fetch",
       "--no-tags",
       "--depth=1",
@@ -161,7 +178,7 @@ async function gitHistory(older = "v2.51.0") {
   try {
     assert.equal(await readFile(marker, "utf8"), `${older}..v2.52.0\n`);
   } catch {
-    await git(repo, [
+    await fetchHistory(repo, [
       "fetch",
       "--no-tags",
       `--shallow-exclude=${older}`,

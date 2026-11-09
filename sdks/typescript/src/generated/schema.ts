@@ -1090,15 +1090,6 @@ export type components = {
                 "application/json": components["schemas"]["Error"];
             };
         };
-        /** @description The deployed Wasm build does not yet expose the required read-core operation. */
-        ReadNotImplemented: {
-            headers: {
-                [name: string]: unknown;
-            };
-            content: {
-                "application/json": components["schemas"]["Error"];
-            };
-        };
         /** @description A bounded object, traversal, response, storage, or cursor budget was exceeded. The limit field names the bound. */
         ReadTooLarge: {
             headers: {
@@ -1214,7 +1205,6 @@ export type ResponseMaintenanceUnavailable = components['responses']['Maintenanc
 export type ResponseNotFound = components['responses']['NotFound'];
 export type ResponseReadFailed = components['responses']['ReadFailed'];
 export type ResponseReadNotFound = components['responses']['ReadNotFound'];
-export type ResponseReadNotImplemented = components['responses']['ReadNotImplemented'];
 export type ResponseReadTooLarge = components['responses']['ReadTooLarge'];
 export type ResponseReadUnavailable = components['responses']['ReadUnavailable'];
 export type ResponseRestoreInProgress = components['responses']['RestoreInProgress'];
@@ -1831,7 +1821,6 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["ReadNotFound"];
             422: components["responses"]["ReadTooLarge"];
-            501: components["responses"]["ReadNotImplemented"];
             502: components["responses"]["ReadFailed"];
             503: components["responses"]["ReadUnavailable"];
         };
@@ -1950,7 +1939,6 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["ReadNotFound"];
             422: components["responses"]["ReadTooLarge"];
-            501: components["responses"]["ReadNotImplemented"];
             502: components["responses"]["ReadFailed"];
             503: components["responses"]["ReadUnavailable"];
         };
@@ -1990,7 +1978,6 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["ReadNotFound"];
             422: components["responses"]["ReadTooLarge"];
-            501: components["responses"]["ReadNotImplemented"];
             502: components["responses"]["ReadFailed"];
             503: components["responses"]["ReadUnavailable"];
         };
@@ -2074,7 +2061,6 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["ReadNotFound"];
             422: components["responses"]["ReadTooLarge"];
-            501: components["responses"]["ReadNotImplemented"];
             502: components["responses"]["ReadFailed"];
             503: components["responses"]["ReadUnavailable"];
         };
@@ -2337,7 +2323,6 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             404: components["responses"]["ReadNotFound"];
             422: components["responses"]["ReadTooLarge"];
-            501: components["responses"]["ReadNotImplemented"];
             502: components["responses"]["ReadFailed"];
             503: components["responses"]["ReadUnavailable"];
         };

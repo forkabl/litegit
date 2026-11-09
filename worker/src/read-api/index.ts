@@ -1,12 +1,11 @@
 import { withCore } from "../core-admission";
+import { devHooksEnabled } from "../dev";
 import { ObjectReadError } from "../git/object-reader";
 import type { Repo } from "../git/pack-read-host";
 import {
   boolean,
-  failure,
   HEX_OID,
   invalid,
-  jsonResponse,
   missing,
   pageLimit,
   path,
@@ -33,10 +32,20 @@ export async function readApi(
   repo: Repo,
   operation: "commit" | "log" | "tree" | "compare" | "merge_base",
   generation: number,
+  diagnostics: boolean,
   oid?: string,
 ): Promise<Response> {
   return withCore(request, ctx, "read", () =>
-    performRead(request, env, repoId, repo, operation, generation, oid),
+    performRead(
+      request,
+      env,
+      repoId,
+      repo,
+      operation,
+      generation,
+      diagnostics && devHooksEnabled(env),
+      oid,
+    ),
   );
 }
 
@@ -47,9 +56,16 @@ async function performRead(
   repo: Repo,
   operation: "commit" | "log" | "tree" | "compare" | "merge_base",
   generation: number,
+  diagnostics: boolean,
   oid?: string,
 ): Promise<Response> {
-  const context = new ReadContext(repo, repoId, env, request.signal);
+  const context = new ReadContext(
+    repo,
+    repoId,
+    env,
+    request.signal,
+    diagnostics,
+  );
   try {
     if (!(await repo.getRefs())) return missing("Repository not found");
     const url = new URL(request.url);
@@ -58,14 +74,14 @@ async function performRead(
       if (!oid || !HEX_OID.test(oid))
         return invalid("Expected a 40-hex object ID");
       const resolved = await context.resolve(oid);
-      return jsonResponse(await commit(context, resolved), true);
+      return context.response(await commit(context, resolved), true);
     }
     if (operation === "tree") {
       const q = query(url, ["rev", "path", "recursive"]);
       const rev = revision(q.get("rev")),
         directory = path(q.get("path")),
         recursive = boolean(q.get("recursive"));
-      return jsonResponse(
+      return context.response(
         await tree(context, await context.resolve(rev), directory, recursive),
         HEX_OID.test(rev),
       );
@@ -119,7 +135,7 @@ async function performRead(
             page.cursor,
           )
         : null;
-      return jsonResponse(
+      return context.response(
         { resolved, commits: page.result.commits, next_cursor: next },
         HEX_OID.test(rev) &&
           !token?.startsWith("h1.") &&
@@ -137,7 +153,7 @@ async function performRead(
         a: resolvedA,
         b: resolvedB,
       });
-      return jsonResponse(
+      return context.response(
         { a: resolvedA, b: resolvedB, merge_base: answer.result.merge_base },
         HEX_OID.test(a) && HEX_OID.test(b),
       );
@@ -187,7 +203,7 @@ async function performRead(
       if (!patch || omit) delete file.patch;
       else bytes += size;
     }
-    return jsonResponse(
+    return context.response(
       {
         ...result,
         base: resolvedBase,
@@ -200,9 +216,9 @@ async function performRead(
     try {
       context.check();
     } catch (deadline) {
-      return failure(deadline);
+      return context.failure(deadline);
     }
-    return failure(error);
+    return context.failure(error);
   } finally {
     await context.close();
   }
