@@ -98,8 +98,11 @@ commits allow at most 1,024 changes, a 1 MiB message, and 8 MiB of decoded file
 content in total. The wire limit is 12 MiB, and insignificant whitespace is
 limited to 64 KiB before decoding the whole body. Whitespace inside strings is
 content, not padding. Repository creation allows 4 KiB and other control inputs
-16 KiB. Limits return a typed JSON 413. All API
-responses, including files, tokens, and errors, use `Cache-Control: no-store`.
+16 KiB. Limits return a typed JSON 413. Mutable API
+responses, existing file/token operations, and errors use `Cache-Control: no-store`.
+The [extended read API](contract-read-api.md) permits private immutable caching
+for commit-ID-only reads, except history pages using or returning expiring hosted
+cursors. Authentication still precedes every server-side read.
 
 The commit preflight reads an operation and its branch head together without an
 await inside the DO. Replay or key reuse takes priority over a head conflict;

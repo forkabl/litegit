@@ -144,6 +144,10 @@ in the agent environment. API calls use `Authorization: Bearer <token>`. Prefer 
 | Commit changes | `POST /api/v1/repos/{id}/commits`, with `expected_head` in JSON and an `Idempotency-Key` header |
 | Resolve a lost commit response | `GET /api/v1/repos/{id}/operations/{key}`, using the same token |
 
+The [extended read API](docs/contract-read-api.md) adds commit metadata, paginated
+history, trees, comparisons with renames/patches, and merge bases. See the
+[Worker and SDK guide](docs/read-api.md) for cursor, caching, and build requirements.
+
 Pass curl's bearer header through stdin:
 
 ```sh
@@ -401,6 +405,8 @@ runbook and access/durability docs for current procedures.
 | [Stage 1 server](docs/stage1-server.md) | Pack ingest/source boundaries, transactions and negotiation. |
 | [Stage 2 contract](docs/contract-stage2.md) | Agent refs, files, commits, idempotency and errors. |
 | [Stage 2 server](docs/stage2-server.md) | Commit building and object reads through the Rust core. |
+| [Read API contract](docs/contract-read-api.md) | History, commits, trees, compare/diff, merge bases and cursors. |
+| [Read API boundary](docs/read-api.md) | Worker limits, Wasm adapters, caching, cursor storage and SDK methods. |
 | [Stage 3 contract](docs/contract-stage3.md) | Tokens, restore, rebuild and failure handling. |
 | [Stage 3 access](docs/stage3-access.md) | Authorization, restore fencing, JSON bounds and security checks. |
 | [Stage 4 compaction](docs/stage4-compaction.md) | Pack merging, clone eligibility, resource budgets and I/O findings. |

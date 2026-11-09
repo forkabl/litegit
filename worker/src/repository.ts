@@ -39,6 +39,7 @@ import {
   type MirrorRun,
   MirrorState,
 } from "./mirror-state";
+import { CURSOR_SCHEMA, ReadCursorState } from "./read-api/cursor-state";
 import type { LegacyTokenRow } from "./repository-auth";
 import {
   isRestoreInProgress,
@@ -209,6 +210,7 @@ export class Repository extends DurableObject<Env> {
         const migrations = [
           ...MIGRATIONS.map((sql, i) => ({ version: i + 1, sql })),
           { version: 8, sql: MIRROR_SCHEMA },
+          { version: 9, sql: CURSOR_SCHEMA },
         ];
         const applied = new Set(
           sql
@@ -216,7 +218,7 @@ export class Repository extends DurableObject<Env> {
             .toArray()
             .map((row) => row.version),
         );
-        if ([...applied].some((version) => version > 8))
+        if ([...applied].some((version) => version > 9))
           throw new Error("Unsupported repository schema version");
         for (const migration of migrations) {
           if (applied.has(migration.version)) continue;
@@ -272,6 +274,7 @@ export class Repository extends DurableObject<Env> {
       ctx.storage.sql.exec("DELETE FROM tokens");
       if (this.restoreFence) this.abandonCompactions();
       else await this.scheduleMirror();
+      await this.scheduleReadCursors();
     });
   }
 
@@ -451,6 +454,32 @@ export class Repository extends DurableObject<Env> {
   async requestGeneration(): Promise<number> {
     this.assertOpen();
     return this.generation;
+  }
+  private async scheduleReadCursors() {
+    const cursors = new ReadCursorState(this.ctx.storage);
+    cursors.prune();
+    const at = cursors.nextExpiry();
+    if (at !== null) await this.scheduleAlarmAt(at);
+  }
+  async putReadCursor(
+    binding: string,
+    resolved: string,
+    bytes: Uint8Array,
+    generation: number,
+  ) {
+    await this.refreshFence();
+    this.assertOpen(generation);
+    const result = new ReadCursorState(this.ctx.storage).put(
+      binding,
+      resolved,
+      bytes,
+    );
+    await this.scheduleReadCursors();
+    return result;
+  }
+  async getReadCursor(token: string) {
+    this.assertOpen();
+    return new ReadCursorState(this.ctx.storage).get(token);
   }
   async getRefs(): Promise<RepositoryRefs | null> {
     this.assertOpen();
@@ -1338,6 +1367,7 @@ export class Repository extends DurableObject<Env> {
       await this.requestCompaction("geometric", true);
   }
   async alarm(): Promise<void> {
+    await this.scheduleReadCursors();
     try {
       await this.mirrorAlarm();
       await this.compactionAlarm();
@@ -1345,6 +1375,7 @@ export class Repository extends DurableObject<Env> {
       // Compaction may have installed its lease/retry alarm while a new ref
       // commit scheduled a mirror. Always preserve the earlier deadline.
       if (!this.restoreFence) await this.scheduleMirror();
+      await this.scheduleReadCursors();
     }
   }
   private async compactionAlarm(): Promise<void> {
@@ -2498,6 +2529,10 @@ export class Repository extends DurableObject<Env> {
   private applyTestSnapshot(snapshot: RestoreSnapshot) {
     this.requireDev();
     this.ctx.storage.transactionSync(() => {
+      // Derived binary cursors are not part of the JSON dev checkpoint. Real
+      // PITR restores SQLite itself; a dev restore discards these cached reads.
+      this.ctx.storage.sql.exec("DELETE FROM read_cursor_chunks");
+      this.ctx.storage.sql.exec("DELETE FROM read_cursors");
       for (const table of [...RESTORE_TEST_TABLES].reverse())
         this.ctx.storage.sql.exec(`DELETE FROM ${table}`);
       for (const table of RESTORE_TEST_TABLES)

@@ -1,4 +1,5 @@
 import { basicCredential, principalFor } from "../auth";
+import { withCore } from "../core-admission";
 import { devHooksEnabled } from "../dev";
 import { PackIngestError } from "../pack-ingest";
 import { isRestoreInProgress } from "../restore-state";
@@ -529,21 +530,28 @@ export async function gitRoute(
         return errorResponse("Unsupported content encoding", 415);
       if (body) body = body.pipeThrough(new DecompressionStream("gzip"));
     }
-    return path === "git-receive-pack"
-      ? await receivePack(
-          body,
-          repo,
-          repoId,
-          new S3PackIngest(repoId, env, ctx),
-          principal.kind === "token" ? principal.refPrefixes : null,
-          devHooksEnabled(env)
-            ? () => repo.takeFault("drop_response_after_commit")
-            : undefined,
-          generation,
-          devHooksEnabled(env) ? () => repo.pauseForTest("push") : undefined,
-          () => env.REPOSITORIES.getByName(repoId),
-        )
-      : await uploadPack(body, repo, refs, new S3PackSource(repoId, env, repo));
+    return withCore(request, ctx, "legacy", async () =>
+      path === "git-receive-pack"
+        ? await receivePack(
+            body,
+            repo,
+            repoId,
+            new S3PackIngest(repoId, env, ctx),
+            principal.kind === "token" ? principal.refPrefixes : null,
+            devHooksEnabled(env)
+              ? () => repo.takeFault("drop_response_after_commit")
+              : undefined,
+            generation,
+            devHooksEnabled(env) ? () => repo.pauseForTest("push") : undefined,
+            () => env.REPOSITORIES.getByName(repoId),
+          )
+        : await uploadPack(
+            body,
+            repo,
+            refs,
+            new S3PackSource(repoId, env, repo),
+          ),
+    );
   } catch (error) {
     if (isRestoreInProgress(error)) throw error;
     return errorResponse("Repository request failed", 502);

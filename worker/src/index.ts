@@ -7,6 +7,7 @@ import {
   bearerCredential,
   tokenMatches,
 } from "./auth";
+import { withCore } from "./core-admission";
 import { devHooksEnabled } from "./dev";
 import { jsonError, methodNotAllowed } from "./errors";
 import { gitRoute } from "./git/service";
@@ -196,11 +197,13 @@ const handler = {
     }
 
     if (pathname.startsWith("/_diag/packs/")) {
-      return diagnosticPack(
-        request,
-        pathname.slice("/_diag/packs/".length),
-        env,
-        ctx,
+      return withCore(request, ctx, "legacy", () =>
+        diagnosticPack(
+          request,
+          pathname.slice("/_diag/packs/".length),
+          env,
+          ctx,
+        ),
       );
     }
 
@@ -362,22 +365,24 @@ const handler = {
       return jsonError(404, "not_found", "Not found");
     if (request.method !== "POST") return methodNotAllowed("POST");
 
-    const hasher = new Sha1Hasher();
-    let bytes = 0;
-    try {
-      if (request.body) {
-        for await (const chunk of request.body) {
-          hasher.update(chunk);
-          bytes += chunk.byteLength;
+    return withCore(request, ctx, "legacy", async () => {
+      const hasher = new Sha1Hasher();
+      let bytes = 0;
+      try {
+        if (request.body) {
+          for await (const chunk of request.body) {
+            hasher.update(chunk);
+            bytes += chunk.byteLength;
+          }
         }
+      } catch (error) {
+        // finalize consumes the hasher; failed streams need explicit cleanup.
+        hasher.free();
+        throw error;
       }
-    } catch (error) {
-      // finalize consumes the hasher; failed streams need explicit cleanup.
-      hasher.free();
-      throw error;
-    }
 
-    return Response.json({ sha1: hasher.finalize(), bytes });
+      return Response.json({ sha1: hasher.finalize(), bytes });
+    });
   },
 } satisfies ExportedHandler<Env>;
 
@@ -406,7 +411,10 @@ export default {
               "Repository request failed",
             );
     }
-    if (new URL(request.url).pathname.startsWith("/api/"))
+    if (
+      new URL(request.url).pathname.startsWith("/api/") &&
+      !response.headers.has("Cache-Control")
+    )
       response.headers.set("Cache-Control", "no-store");
     return response;
   },

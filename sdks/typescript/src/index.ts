@@ -29,6 +29,25 @@ export type CompactionJob = components["schemas"]["CompactionJob"];
 export type CompactionStatus = components["schemas"]["CompactionStatus"];
 export type DurabilityJob = components["schemas"]["DurabilityJob"];
 export type DurabilityStatus = components["schemas"]["DurabilityStatus"];
+export type ReadCommit = components["schemas"]["ReadCommit"];
+export type CommitLog = components["schemas"]["CommitLog"];
+export type ReadTree = components["schemas"]["ReadTree"];
+export type ReadTreeEntry = components["schemas"]["ReadTreeEntry"];
+export type Comparison = components["schemas"]["Comparison"];
+export type ComparedFile = components["schemas"]["ComparedFile"];
+export type MergeBase = components["schemas"]["MergeBase"];
+export type LogInput = NonNullable<
+  paths["/api/v1/repos/{id}/commits"]["get"]["parameters"]["query"]
+>;
+export type TreeInput = NonNullable<
+  paths["/api/v1/repos/{id}/tree"]["get"]["parameters"]["query"]
+>;
+export type CompareInput = NonNullable<
+  paths["/api/v1/repos/{id}/compare"]["get"]["parameters"]["query"]
+>;
+export type MergeBaseInput = NonNullable<
+  paths["/api/v1/repos/{id}/merge-base"]["get"]["parameters"]["query"]
+>;
 
 export interface TokenInput {
   access: "read" | "write";
@@ -241,6 +260,105 @@ export class Litegit {
       },
     );
     return ok(data, error, response, "commit");
+  }
+
+  /** Read a single commit. `commit(id, input)` continues to create commits. */
+  async getCommit(id: string, oid: string): Promise<ReadCommit> {
+    return this.readRequest(async (signal) => {
+      const { data, error, response } = await this.raw.GET(
+        "/api/v1/repos/{id}/commits/{oid}",
+        { params: { path: { id, oid } }, signal },
+      );
+      return ok(data, error, response, "getCommit");
+    });
+  }
+
+  /** One page, including empty work-limited pages with a non-null cursor. */
+  async log(id: string, params: LogInput): Promise<CommitLog> {
+    return this.readRequest(async (signal) => {
+      const { data, error, response } = await this.raw.GET(
+        "/api/v1/repos/{id}/commits",
+        { params: { path: { id }, query: params }, signal },
+      );
+      return ok(data, error, response, "log");
+    });
+  }
+
+  /** Keep the original rev/path binding. A branch move is invalid_cursor,
+   * never an implicit continuation through a different history. */
+  async *logPages(id: string, params: LogInput): AsyncGenerator<CommitLog> {
+    let cursor = params.cursor;
+    let resolved: string | undefined;
+    for (;;) {
+      const page = await this.log(id, {
+        ...params,
+        ...(cursor ? { cursor } : {}),
+      });
+      if (resolved && resolved !== page.resolved)
+        throw new LitegitError(502, { error: "invalid_response" }, "logPages");
+      resolved = page.resolved;
+      if (page.next_cursor && page.next_cursor === cursor)
+        throw new LitegitError(502, { error: "invalid_response" }, "logPages");
+      yield page;
+      if (!page.next_cursor) return;
+      cursor = page.next_cursor;
+    }
+  }
+
+  async *logIterator(id: string, params: LogInput): AsyncGenerator<ReadCommit> {
+    for await (const page of this.logPages(id, params)) yield* page.commits;
+  }
+
+  async tree(id: string, params: TreeInput): Promise<ReadTree> {
+    return this.readRequest(async (signal) => {
+      const { data, error, response } = await this.raw.GET(
+        "/api/v1/repos/{id}/tree",
+        { params: { path: { id }, query: params }, signal },
+      );
+      return ok(data, error, response, "tree");
+    });
+  }
+
+  async compare(id: string, params: CompareInput): Promise<Comparison> {
+    return this.readRequest(async (signal) => {
+      const { data, error, response } = await this.raw.GET(
+        "/api/v1/repos/{id}/compare",
+        { params: { path: { id }, query: params }, signal },
+      );
+      return ok(data, error, response, "compare");
+    });
+  }
+
+  async mergeBase(id: string, params: MergeBaseInput): Promise<MergeBase> {
+    return this.readRequest(async (signal) => {
+      const { data, error, response } = await this.raw.GET(
+        "/api/v1/repos/{id}/merge-base",
+        { params: { path: { id }, query: params }, signal },
+      );
+      return ok(data, error, response, "mergeBase");
+    });
+  }
+
+  // Reads are safe to retry after transport failure, including a laptop sleep.
+  // Busy admission may retry too; other HTTP errors do not. Writes are unchanged.
+  private async readRequest<T>(
+    request: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await request(AbortSignal.timeout(90000));
+      } catch (error) {
+        const transport =
+          error instanceof TypeError ||
+          (error instanceof LitegitError && error.code === "core_busy") ||
+          (error instanceof Error &&
+            ["AbortError", "TimeoutError"].includes(error.name));
+        if (!transport || attempt === 2) throw error;
+        await new Promise((resolve) =>
+          setTimeout(resolve, 1000 * 2 ** attempt),
+        );
+      }
+    }
   }
 
   /** Admin token only. The returned `token` secret is shown only once. */

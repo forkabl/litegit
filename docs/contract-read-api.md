@@ -20,3 +20,32 @@ All endpoints are under /api/v1/repos/{id}, require a read or write repository t
 
 ## Limits and errors
 - Unknown rev or path -> 404 not_found; invalid input -> 400; work budget exceeded for a single object read -> 422 too_large with the limit named.
+
+## Decisions
+
+- `time` is Unix seconds; `tz` is the `+HHMM` or `-HHMM` string recorded by Git.
+- Recursive trees include directories (`git ls-tree -r -t`). Blob and symlink
+  entries carry `size`; trees and submodules omit it.
+- The SDK uses `getCommit(repoId, oid)` for reads. `commit(repoId, input)` remains
+  the existing write method. Query parameter objects use the HTTP snake_case names.
+- Cursors are opaque and bound to repository, rev string, path, and resolved
+  commit. A changed branch, mismatched binding, malformed cursor, or expired
+  server-side cursor returns `400 invalid_cursor`.
+- Core cursor state of at most 1,536 bytes is inline (base64url); larger state
+  is stored under a random token in Repository for one hour and cleaned up by
+  its existing alarm. Inline state is authenticated before parsing. Clients must
+  not interpret either representation.
+- Type-change patches contain Git's deletion block followed by its addition
+  block. Criss-cross merge bases match Git's exact single choice.
+- Required revision parameters have no HEAD default.
+
+- Cache exception: history pages that use or return a server-side cursor send
+  `Cache-Control: no-store`, even for commit-ID revisions, because the cursor
+  expires after one hour. Other commit-ID-only reads retain the immutable policy.
+
+- History and compare path parameters are filters: a filter with no matching
+  history/changes produces an empty result, as Git does. A requested directory
+  that does not exist remains `404 not_found`.
+- New read operations may return `503 core_busy` with `Retry-After: 1` while
+  another public-Worker Wasm operation is active. Authentication precedes this
+  resource check. Client retries must remain bounded.

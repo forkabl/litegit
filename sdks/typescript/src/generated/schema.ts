@@ -259,7 +259,16 @@ export type paths = {
             };
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Page through commit history in Git's default log order
+         * @description Requires rev; there is no HEAD default. With path, uses Git's default
+         *     history simplification. A work-limited page may be short or empty while
+         *     next_cursor remains non-null. Continue until next_cursor is null.
+         *     Cursor binding includes the repository, original rev string, path, and
+         *     resolved commit. A moved branch or mismatched/expired cursor is 400
+         *     invalid_cursor. Limit may change between pages. Errors are never cached.
+         */
+        get: operations["logCommits"];
         put?: never;
         /**
          * Commit file changes to a branch
@@ -278,6 +287,60 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/repos/{id}/commits/{oid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+                /** @description A full 40-hex object ID. Annotated tag objects peel to their commit. */
+                oid: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Read a commit and its raw message
+         * @description Times are Unix seconds; time zones retain Git's signed four-digit offset. Message bytes decode as UTF-8 with replacement; an encoding header is reported without transcoding the message.
+         */
+        get: operations["getCommit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{id}/compare": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Compare the merge base of two commits to head
+         * @description Three-dot semantics, like git diff base...head. Detect exact and similarity
+         *     renames with Git's default 50 percent threshold. Ahead/behind count commits
+         *     reachable from one side only. Myers patches have three context lines;
+         *     type changes contain deletion followed by addition blocks. Header spelling
+         *     may be normalized. A NUL in the first 8,000 bytes marks a binary file;
+         *     binary files have zero additions/deletions and no patch.
+         *     Patch work stops at 300 files, 20,000 changed lines, 1 MiB total patch, or
+         *     500 KiB per file. Further patches are omitted and truncated is true;
+         *     metadata still lists up to 3,000 files. patch=false never returns patches.
+         */
+        get: operations["compareCommits"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/repos/{id}/files": {
         parameters: {
             query?: never;
@@ -289,6 +352,28 @@ export type paths = {
         };
         /** Read a file at a ref or commit */
         get: operations["readFile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/repos/{id}/merge-base": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * Find Git's single best common ancestor
+         * @description Matches git merge-base a b, including its choice among criss-cross bases. Unrelated histories return null. Both revisions are required.
+         */
+        get: operations["mergeBase"];
         put?: never;
         post?: never;
         delete?: never;
@@ -412,11 +497,41 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/repos/{id}/tree": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        /**
+         * List a directory in Git tree order
+         * @description Requires rev. Path defaults to the root. Recursive output includes trees,
+         *     like git ls-tree -r -t, and stops at 10,000 entries with truncated=true.
+         *     Blob and symlink entries carry byte sizes; trees and gitlinks omit size.
+         *     Symlinks and submodules are never traversed. Path must name a directory.
+         */
+        get: operations["getTree"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 };
 export type webhooks = Record<string, never>;
 export type components = {
     schemas: {
         Change: components["schemas"]["PutChange"] | components["schemas"]["DeleteChange"];
+        CommitLog: {
+            commits: components["schemas"]["ReadCommit"][];
+            next_cursor: components["schemas"]["ReadCursor"] | null;
+            resolved: components["schemas"]["ObjectId"];
+        };
         CommitRequest: {
             author: components["schemas"]["Person"];
             /** @example main */
@@ -464,6 +579,47 @@ export type components = {
              * @enum {string}
              */
             mode?: "all" | "geometric";
+        };
+        ComparedFile: {
+            additions: number;
+            binary: boolean;
+            deletions: number;
+            new_mode: string | null;
+            /** @description Null for an absent new side. */
+            new_oid: string | null;
+            old_mode: string | null;
+            /** @description Null for an absent old side. */
+            old_oid: string | null;
+            /** @description Rename source path. */
+            old_path?: string;
+            /** @description Unified diff with three context lines. Absent for binary files, patch=false, or a reached patch limit. Type changes contain both deletion and addition blocks. */
+            patch?: string;
+            path: string;
+            /** @enum {string} */
+            status: "added" | "modified" | "deleted" | "renamed" | "type_changed";
+        };
+        Comparison: {
+            ahead: number;
+            base: components["schemas"]["ObjectId"];
+            behind: number;
+            files: components["schemas"]["ComparedFile"][];
+            head: components["schemas"]["ObjectId"];
+            limits: {
+                /** @constant */
+                changed_lines: 20000;
+                /** @constant */
+                file_patch_bytes: 512000;
+                /** @constant */
+                files: 300;
+                /** @constant */
+                listed_files: 3000;
+                /** @constant */
+                patch_bytes: 1048576;
+            } & {
+                [key: string]: number;
+            };
+            merge_base: string | null;
+            truncated: boolean;
         };
         ConflictError: components["schemas"]["Error"] & {
             /** @description Current branch commit, or null if the branch does not exist. */
@@ -556,6 +712,11 @@ export type components = {
             result: components["schemas"]["JobResult"] | null;
             state: string;
         };
+        MergeBase: {
+            a: components["schemas"]["ObjectId"];
+            b: components["schemas"]["ObjectId"];
+            merge_base: string | null;
+        };
         MirrorConfig: {
             refs: ("refs/heads/*" | "refs/tags/*")[];
             /**
@@ -626,6 +787,70 @@ export type components = {
              */
             op: "put";
             path: components["schemas"]["Path"];
+        };
+        ReadCommit: {
+            author: components["schemas"]["ReadIdentity"];
+            committer: components["schemas"]["ReadIdentity"];
+            /** @description Raw message bytes decoded as UTF-8 with replacement, including trailing newlines. */
+            message: string;
+            /** @description Present only when the commit declares an encoding header. */
+            message_encoding?: string;
+            oid: components["schemas"]["ObjectId"];
+            parents: components["schemas"]["ObjectId"][];
+            tree: components["schemas"]["ObjectId"];
+        };
+        /**
+         * @description Opaque continuation bound to repository, original rev, path, and resolved
+         *     commit. Core state of at most 1,536 bytes is authenticated and inline as
+         *     base64url; larger state uses a random Repository token expiring after one
+         *     hour, pruned by its alarm. A branch move or any binding mismatch returns
+         *     400 invalid_cursor. Do not decode, modify, or reuse across requests with
+         *     different bindings. Fetch history pages fresh to avoid cached expiring
+         *     server-side cursors. Pages using or returning hosted cursors use no-store
+         *     even for OID revisions. Rotating the admin secret invalidates inline cursors.
+         */
+        ReadCursor: string;
+        ReadIdentity: {
+            email: string;
+            name: string;
+            /**
+             * Format: int64
+             * @description Unix seconds, not milliseconds.
+             */
+            time: number;
+            /** @description The +HHMM or -HHMM string recorded by Git. */
+            tz: string;
+        };
+        ReadLimitError: components["schemas"]["Error"] & {
+            /** @constant */
+            error?: "too_large";
+            /** @description Stable resource bound name, such as max_object_bytes or max_cursor_bytes. */
+            limit: string;
+        };
+        /** @description Branch name, full ref, tag name, explicit HEAD, or full 40-hex OID. Tags peel to commits; revision expressions and abbreviated OIDs are not supported. Never defaults to HEAD. */
+        ReadRevision: string;
+        ReadTree: {
+            entries: components["schemas"]["ReadTreeEntry"][];
+            /** @description Requested directory; empty string for root. */
+            path: string;
+            resolved: components["schemas"]["ObjectId"];
+            truncated: boolean;
+        };
+        ReadTreeEntry: {
+            /** @enum {string} */
+            mode: "040000" | "100644" | "100755" | "120000" | "160000";
+            /** @description The final path component. */
+            name: string;
+            oid: components["schemas"]["ObjectId"];
+            /** @description Full repository-relative path, including the requested directory prefix. */
+            path: string;
+            /** @description Uncompressed byte size for blobs and symlinks only; omitted otherwise. */
+            size?: number;
+            /**
+             * @description commit denotes a submodule/gitlink.
+             * @enum {string}
+             */
+            type: "blob" | "tree" | "commit" | "symlink";
         };
         RebuildResult: {
             objects: number;
@@ -847,6 +1072,51 @@ export type components = {
                 "application/json": components["schemas"]["Error"];
             };
         };
+        /** @description Stored repository data or its storage host could not be read. No raw storage errors or object contents are exposed. */
+        ReadFailed: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description The repository, revision, or requested directory/path does not exist. */
+        ReadNotFound: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description The deployed Wasm build does not yet expose the required read-core operation. */
+        ReadNotImplemented: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
+        /** @description A bounded object, traversal, response, storage, or cursor budget was exceeded. The limit field names the bound. */
+        ReadTooLarge: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["ReadLimitError"];
+            };
+        };
+        /** @description Repository restore is in progress, cursor signing is unavailable, or an overlapping Wasm operation caused core_busy. core_busy returns Retry-After 1 and performs no read work. */
+        ReadUnavailable: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["Error"];
+            };
+        };
         /** @description A restore is pending. Authenticated repository access is fenced; the admin may retry, inspect, or abort through the restore endpoint. */
         RestoreInProgress: {
             headers: {
@@ -878,12 +1148,15 @@ export type components = {
     pathItems: never;
 };
 export type SchemaChange = components['schemas']['Change'];
+export type SchemaCommitLog = components['schemas']['CommitLog'];
 export type SchemaCommitRequest = components['schemas']['CommitRequest'];
 export type SchemaCommitResult = components['schemas']['CommitResult'];
 export type SchemaCompactionJob = components['schemas']['CompactionJob'];
 export type SchemaCompactionJobResponse = components['schemas']['CompactionJobResponse'];
 export type SchemaCompactionStatus = components['schemas']['CompactionStatus'];
 export type SchemaCompactRequest = components['schemas']['CompactRequest'];
+export type SchemaComparedFile = components['schemas']['ComparedFile'];
+export type SchemaComparison = components['schemas']['Comparison'];
 export type SchemaConflictError = components['schemas']['ConflictError'];
 export type SchemaCreatedToken = components['schemas']['CreatedToken'];
 export type SchemaCreateRepositoryRequest = components['schemas']['CreateRepositoryRequest'];
@@ -900,6 +1173,7 @@ export type SchemaIdempotencyKey = components['schemas']['IdempotencyKey'];
 export type SchemaIdempotencyKeyReusedError = components['schemas']['IdempotencyKeyReusedError'];
 export type SchemaJobResult = components['schemas']['JobResult'];
 export type SchemaJobSummary = components['schemas']['JobSummary'];
+export type SchemaMergeBase = components['schemas']['MergeBase'];
 export type SchemaMirrorConfig = components['schemas']['MirrorConfig'];
 export type SchemaMirrorStatus = components['schemas']['MirrorStatus'];
 export type SchemaNotFoundError = components['schemas']['NotFoundError'];
@@ -910,6 +1184,13 @@ export type SchemaPack = components['schemas']['Pack'];
 export type SchemaPath = components['schemas']['Path'];
 export type SchemaPerson = components['schemas']['Person'];
 export type SchemaPutChange = components['schemas']['PutChange'];
+export type SchemaReadCommit = components['schemas']['ReadCommit'];
+export type SchemaReadCursor = components['schemas']['ReadCursor'];
+export type SchemaReadIdentity = components['schemas']['ReadIdentity'];
+export type SchemaReadLimitError = components['schemas']['ReadLimitError'];
+export type SchemaReadRevision = components['schemas']['ReadRevision'];
+export type SchemaReadTree = components['schemas']['ReadTree'];
+export type SchemaReadTreeEntry = components['schemas']['ReadTreeEntry'];
 export type SchemaRebuildResult = components['schemas']['RebuildResult'];
 export type SchemaRef = components['schemas']['Ref'];
 export type SchemaRefPrefixes = components['schemas']['RefPrefixes'];
@@ -931,6 +1212,11 @@ export type ResponseForbidden = components['responses']['Forbidden'];
 export type ResponseJsonTooLarge = components['responses']['JsonTooLarge'];
 export type ResponseMaintenanceUnavailable = components['responses']['MaintenanceUnavailable'];
 export type ResponseNotFound = components['responses']['NotFound'];
+export type ResponseReadFailed = components['responses']['ReadFailed'];
+export type ResponseReadNotFound = components['responses']['ReadNotFound'];
+export type ResponseReadNotImplemented = components['responses']['ReadNotImplemented'];
+export type ResponseReadTooLarge = components['responses']['ReadTooLarge'];
+export type ResponseReadUnavailable = components['responses']['ReadUnavailable'];
 export type ResponseRestoreInProgress = components['responses']['RestoreInProgress'];
 export type ResponseUnauthorized = components['responses']['Unauthorized'];
 export type ParameterIdempotencyKey = components['parameters']['IdempotencyKey'];
@@ -1511,6 +1797,45 @@ export interface operations {
             503: components["responses"]["RestoreInProgress"];
         };
     };
+    logCommits: {
+        parameters: {
+            query: {
+                cursor?: components["schemas"]["ReadCursor"];
+                limit?: number;
+                /** @description Literal repository-relative path, without absolute, empty, dot, dot-dot, or .git components. Omitted or empty means no filter/root. */
+                path?: string;
+                rev: components["schemas"]["ReadRevision"];
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requested repository data. */
+            200: {
+                headers: {
+                    /** @description private, max-age=31536000, immutable for OID-only reads; no-store for named refs or history pages using/returning hosted cursors. */
+                    "Cache-Control"?: string;
+                    /** @description Authorization, so private responses are not reused across credentials. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommitLog"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["ReadNotFound"];
+            422: components["responses"]["ReadTooLarge"];
+            501: components["responses"]["ReadNotImplemented"];
+            502: components["responses"]["ReadFailed"];
+            503: components["responses"]["ReadUnavailable"];
+        };
+    };
     createCommit: {
         parameters: {
             query?: never;
@@ -1595,6 +1920,81 @@ export interface operations {
             503: components["responses"]["RestoreInProgress"];
         };
     };
+    getCommit: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+                /** @description A full 40-hex object ID. Annotated tag objects peel to their commit. */
+                oid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requested repository data. */
+            200: {
+                headers: {
+                    /** @description private, max-age=31536000, immutable for OID-only reads; no-store for named refs or history pages using/returning hosted cursors. */
+                    "Cache-Control"?: string;
+                    /** @description Authorization, so private responses are not reused across credentials. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadCommit"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["ReadNotFound"];
+            422: components["responses"]["ReadTooLarge"];
+            501: components["responses"]["ReadNotImplemented"];
+            502: components["responses"]["ReadFailed"];
+            503: components["responses"]["ReadUnavailable"];
+        };
+    };
+    compareCommits: {
+        parameters: {
+            query: {
+                base: components["schemas"]["ReadRevision"];
+                head: components["schemas"]["ReadRevision"];
+                /** @description Include unified patches. Use true or false. */
+                patch?: boolean;
+                /** @description Literal repository-relative path, without absolute, empty, dot, dot-dot, or .git components. Omitted or empty means no filter/root. */
+                path?: string;
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requested repository data. */
+            200: {
+                headers: {
+                    /** @description private, max-age=31536000, immutable for OID-only reads; no-store for named refs or history pages using/returning hosted cursors. */
+                    "Cache-Control"?: string;
+                    /** @description Authorization, so private responses are not reused across credentials. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Comparison"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["ReadNotFound"];
+            422: components["responses"]["ReadTooLarge"];
+            501: components["responses"]["ReadNotImplemented"];
+            502: components["responses"]["ReadFailed"];
+            503: components["responses"]["ReadUnavailable"];
+        };
+    };
     readFile: {
         parameters: {
             query: {
@@ -1641,6 +2041,42 @@ export interface operations {
                 };
             };
             503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    mergeBase: {
+        parameters: {
+            query: {
+                a: components["schemas"]["ReadRevision"];
+                b: components["schemas"]["ReadRevision"];
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requested repository data. */
+            200: {
+                headers: {
+                    /** @description private, max-age=31536000, immutable for OID-only reads; no-store for named refs or history pages using/returning hosted cursors. */
+                    "Cache-Control"?: string;
+                    /** @description Authorization, so private responses are not reused across credentials. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeBase"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["ReadNotFound"];
+            422: components["responses"]["ReadTooLarge"];
+            501: components["responses"]["ReadNotImplemented"];
+            502: components["responses"]["ReadFailed"];
+            503: components["responses"]["ReadUnavailable"];
         };
     };
     getMirror: {
@@ -1865,6 +2301,45 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             503: components["responses"]["RestoreInProgress"];
+        };
+    };
+    getTree: {
+        parameters: {
+            query: {
+                /** @description Literal repository-relative path, without absolute, empty, dot, dot-dot, or .git components. Omitted or empty means no filter/root. */
+                path?: string;
+                /** @description Include descendants and directory entries. Use true or false. */
+                recursive?: boolean;
+                rev: components["schemas"]["ReadRevision"];
+            };
+            header?: never;
+            path: {
+                id: components["parameters"]["RepositoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requested repository data. */
+            200: {
+                headers: {
+                    /** @description private, max-age=31536000, immutable for OID-only reads; no-store for named refs or history pages using/returning hosted cursors. */
+                    "Cache-Control"?: string;
+                    /** @description Authorization, so private responses are not reused across credentials. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReadTree"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            404: components["responses"]["ReadNotFound"];
+            422: components["responses"]["ReadTooLarge"];
+            501: components["responses"]["ReadNotImplemented"];
+            502: components["responses"]["ReadFailed"];
+            503: components["responses"]["ReadUnavailable"];
         };
     };
 }
