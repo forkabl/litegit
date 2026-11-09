@@ -299,3 +299,11 @@ blobs using verified object-table kinds without reading their payloads, and
 emits only lookup/range/done events. Compaction uses this to attest that a stored
 pack has no unreachable objects before enabling direct clone streaming. The
 object table and source packs must already have passed ingress validation.
+
+## Host-driven read APIs
+
+[History/tree/compare sessions](src/history/README.md) provide commit walks,
+TREESAME path history, merge bases, listings and Git-compatible tree/blob diffs
+for the [agent read contract](../docs/contract-read-api.md). They share the
+validated ObjectReader host protocol. `mise run e2e:history` verifies native and
+Wasm output against Git, with memory and request measurements.

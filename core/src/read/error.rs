@@ -4,6 +4,7 @@ use serde::Serialize;
 pub enum ErrorCode {
     InvalidState,
     InvalidLimits,
+    InvalidCursor,
     MissingObject,
     HostLookup,
     HostRange,
