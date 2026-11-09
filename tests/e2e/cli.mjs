@@ -529,6 +529,31 @@ export async function cliChecks({
 
   await check("CLI: recover, rebuild-objects, and restore status", async () => {
     await fails(["recover", id], 2, "usage");
+    // A lost install reply leaves recovery pending, with the restore fence up,
+    // until the ledger's retry about five seconds later. --wait must poll
+    // through the fence, where other routes answer 503, and follow the retry.
+    const armed = await fetch(
+      new URL(`/_diag/repos/${id}/faults/recover_lost_install_reply`, baseUrl),
+      { method: "POST", headers: { Authorization: `Bearer ${token}` }, signal },
+    );
+    await armed.body?.cancel();
+    assert.ok([200, 404].includes(armed.status), `Fault hook ${armed.status}`);
+    if (armed.status === 200) {
+      const run = await ok([
+        "--json",
+        "recover",
+        id,
+        "--yes",
+        "--wait",
+        "--timeout",
+        "180",
+      ]);
+      assert.equal(JSON.parse(run.stdout).job.state, "complete", show(run));
+      assert.match(
+        run.stderr,
+        /will retry: Error: Injected lost recovery install reply/,
+      );
+    }
     const recovered = await okJson([
       "recover",
       id,

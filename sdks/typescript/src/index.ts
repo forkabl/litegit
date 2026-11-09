@@ -363,10 +363,16 @@ export class Litegit {
     return ok(data, error, response, kind).job;
   }
 
-  /** The given or latest maintenance job of any kind, and the latest snapshot. */
-  async maintenance(id: string, jobId?: string): Promise<DurabilityStatus> {
+  /** The given or latest maintenance job of any kind, and the latest snapshot.
+   * Pass the job's kind: only the recover path is readable while recovery
+   * holds the repository's restore fence. */
+  async maintenance(
+    id: string,
+    jobId?: string,
+    kind: "gc" | "snapshot" | "recover" = "gc",
+  ): Promise<DurabilityStatus> {
     const { data, error, response } = await this.raw.GET(
-      "/api/v1/repos/{id}/admin/gc",
+      `/api/v1/repos/{id}/admin/${kind}`,
       { params: { path: { id }, query: jobId ? { job: jobId } : {} } },
     );
     return ok(data, error, response, "maintenance");

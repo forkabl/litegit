@@ -385,7 +385,9 @@ function maintenance(
       if (options.wait) {
         let warned = false;
         job = await waitFor(ctx, async () => {
-          const current = (await client.maintenance(id, job.id)).job ?? job;
+          // Recovery fences the repository; poll through its own route.
+          const current =
+            (await client.maintenance(id, job.id, kind)).job ?? job;
           if (current.state === "pending" && !warned) {
             warned = true;
             ctx.stderr(

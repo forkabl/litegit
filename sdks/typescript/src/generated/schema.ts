@@ -120,14 +120,19 @@ export type paths = {
             };
             cookie?: never;
         };
-        /** Inspect maintenance jobs, including recovery */
+        /**
+         * Inspect maintenance jobs, including recovery
+         * @description Like the GC and snapshot status routes, but also readable while recovery
+         *     or a restore holds the repository fence, when other routes return 503.
+         */
         get: operations["getRecovery"];
         put?: never;
         /**
          * Recover repository metadata from the latest bucket snapshot
          * @description Works even when the repository metadata is absent. Verifies and
          *     re-indexes every snapshot pack, then replaces the metadata atomically
-         *     under the restore fence. Tokens and revocations are preserved.
+         *     under the restore fence. Tokens and revocations are preserved. While it
+         *     runs, other repository routes return 503; poll this path's GET.
          */
         post: operations["recover"];
         delete?: never;
