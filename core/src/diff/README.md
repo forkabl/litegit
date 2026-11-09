@@ -19,9 +19,10 @@ four best candidates per destination and stable greedy 50% matching. See
 No Git C implementation is vendored. Histogram caching is bounded and uses
 ordered lookups; cache eviction and scoring consume work budget.
 
-Patches contain unified hunks with three context lines. File headers and hunk
-function-name suffixes are omitted, as permitted by normalized headers in the
-contract. The formatter streams UTF-8 replacement without allocating a complete
+Patches contain unified hunks with three context lines and Git's default
+80-byte function-context suffixes. File headers are omitted, as permitted by
+normalized headers in the contract. Custom attribute-selected function drivers
+are not executed. The formatter streams UTF-8 replacement without allocating a complete
 lossy copy of a long invalid line, preserves CRLF, and emits Git's missing-newline
 markers. Type changes emit deletion hunks followed by addition hunks. Numstat is
 computed on the original pair, including Git's zero counts for same-OID type

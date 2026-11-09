@@ -77,6 +77,8 @@ fn range(writer: &mut impl Write, start: usize, len: usize) -> fmt::Result {
 fn patch(input: &InternedInput<&[u8]>, diff: &Diff, writer: &mut impl Write) -> fmt::Result {
     let hunks: Vec<_> = diff.hunks().collect();
     let mut i = 0;
+    let mut scanned = 0;
+    let mut function: &[u8] = &[];
     while i < hunks.len() {
         let first = i;
         let start_a = (hunks[i].before.start as usize).saturating_sub(3);
@@ -93,7 +95,26 @@ fn patch(input: &InternedInput<&[u8]>, diff: &Diff, writer: &mut impl Write) -> 
         range(writer, start_a, end_a - start_a)?;
         writer.write_str(" +")?;
         range(writer, start_b, end_b - start_b)?;
-        writer.write_str(" @@\n")?;
+        writer.write_str(" @@")?;
+        // Git's default find-function rule: the nearest earlier old-image
+        // line starting with an ASCII letter, '_' or '$'. Scan forward only
+        // once, retaining the previous match across hunks, and truncate to
+        // 80 bytes before trimming trailing ASCII whitespace like xdiff.
+        for token in &input.before[scanned..start_a] {
+            let bytes = input.interner[*token];
+            if bytes
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
+            {
+                function = bytes[..bytes.len().min(80)].trim_ascii_end();
+            }
+        }
+        scanned = start_a;
+        if !function.is_empty() {
+            writer.write_char(' ')?;
+            lossy(function, writer)?;
+        }
+        writer.write_char('\n')?;
         let mut a = start_a;
         for h in &hunks[first..=last] {
             for token in &input.before[a..h.before.start as usize] {

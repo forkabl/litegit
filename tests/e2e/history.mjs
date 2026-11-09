@@ -415,7 +415,7 @@ function normalizedHunks(patch) {
     }
     if (line.startsWith("@@ ")) {
       active = true;
-      out.push(line.replace(/(@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@).*/, "$1"));
+      out.push(line);
     } else if (active) out.push(line);
   }
   return out.join("\n").replace(/\n*$/, "\n");
