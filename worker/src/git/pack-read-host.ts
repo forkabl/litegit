@@ -8,6 +8,7 @@ const CACHE_BYTES = 8 * WINDOW;
 const MAX_BATCH_BYTES = 8 * WINDOW;
 const LOOKUP_BATCH = 128;
 const MAX_REQUESTS = 8000;
+const MAX_CACHED_LOCATIONS = 4096;
 
 export type Repo = DurableObjectStub<import("../repository").Repository>;
 export class PackReadLimitError extends PackGenerationError {}
@@ -23,6 +24,7 @@ export type HostOptions = {
   concurrency?: number;
   s3?: S3Client;
   signal?: AbortSignal;
+  prefetchLocations?: boolean;
 };
 
 /** Answers the core's lookup and range requests from the repository's
@@ -35,6 +37,9 @@ export class PackReadHost {
   private cacheBytes = 0;
   private requests = 0;
   private rangeRequests = 0;
+  lookupRpcs = 0;
+  private readonly locations = new Map<string, ObjectLocation | null>();
+  private readonly prefetchLocations: boolean;
   private readonly requestBudget: number;
   private readonly cacheLimit: number;
   private readonly maxFetchBytes: number;
@@ -55,10 +60,15 @@ export class PackReadHost {
     env: StorageEnv,
     private readonly repo: {
       lookupObjectLocations(oids: string[]): Promise<(ObjectLocation | null)[]>;
+      lookupObjectLocationsWithNeighbors?(oids: string[]): Promise<{
+        locations: (ObjectLocation | null)[];
+        nearby: ObjectLocation[];
+      }>;
     },
     options: HostOptions = {},
   ) {
     this.cacheLimit = options.cacheBytes ?? CACHE_BYTES;
+    this.prefetchLocations = options.prefetchLocations ?? false;
     this.requestBudget = options.requestBudget ?? MAX_REQUESTS;
     this.maxFetchBytes = options.maxFetchBytes ?? MAX_FETCH;
     this.concurrency = options.concurrency ?? 6;
@@ -104,6 +114,7 @@ export class PackReadHost {
     await Promise.allSettled([...this.pending]);
     this.cache.clear();
     this.packs.clear();
+    this.locations.clear();
     this.cacheBytes = 0;
   }
   private open() {
@@ -122,14 +133,54 @@ export class PackReadHost {
   }
 
   async lookup(oids: string[]): Promise<string> {
+    this.open();
     if (oids.length > 1024 || oids.some((oid) => !OID.test(oid)))
       throw new PackGenerationError("invalid object lookup request");
     const answer = [];
     for (let i = 0; i < oids.length; i += LOOKUP_BATCH) {
-      this.request();
-      const rows = await this.repo.lookupObjectLocations(
-        oids.slice(i, i + LOOKUP_BATCH),
-      );
+      const batch = oids.slice(i, i + LOOKUP_BATCH);
+      let rows: (ObjectLocation | null)[];
+      if (this.prefetchLocations) {
+        // Preserve requested hits across read-ahead eviction of the shared LRU.
+        const found = new Map<string, ObjectLocation | null>();
+        for (const oid of batch) {
+          if (this.locations.has(oid))
+            found.set(oid, this.locations.get(oid) ?? null);
+        }
+        const missing = [...new Set(batch.filter((oid) => !found.has(oid)))];
+        if (missing.length) {
+          this.request();
+          this.lookupRpcs++;
+          const reply =
+            this.repo.lookupObjectLocationsWithNeighbors && missing.length <= 16
+              ? await this.repo.lookupObjectLocationsWithNeighbors(missing)
+              : {
+                  locations: await this.repo.lookupObjectLocations(missing),
+                  nearby: [],
+                };
+          this.open();
+          if (
+            reply.locations.length !== missing.length ||
+            reply.nearby.length > 256
+          )
+            throw new PackGenerationError("invalid object lookup reply");
+          for (const row of reply.nearby) this.rememberLocation(row.oid, row);
+          for (const [index, oid] of missing.entries()) {
+            const row = reply.locations[index] ?? null;
+            found.set(oid, row);
+            this.rememberLocation(oid, row);
+          }
+        }
+        rows = batch.map((oid) => {
+          const row = found.get(oid) ?? null;
+          this.rememberLocation(oid, row);
+          return row;
+        });
+      } else {
+        this.request();
+        this.lookupRpcs++;
+        rows = await this.repo.lookupObjectLocations(batch);
+      }
       this.open();
       for (const row of rows) {
         if (!row) {
@@ -146,6 +197,16 @@ export class PackReadHost {
       }
     }
     return JSON.stringify(answer);
+  }
+
+  private rememberLocation(oid: string, row: ObjectLocation | null) {
+    this.locations.delete(oid);
+    while (this.locations.size >= MAX_CACHED_LOCATIONS) {
+      const first = this.locations.keys().next().value;
+      if (first === undefined) break;
+      this.locations.delete(first);
+    }
+    this.locations.set(oid, row);
   }
 
   private cached(

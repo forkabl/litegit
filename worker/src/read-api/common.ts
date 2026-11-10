@@ -216,6 +216,7 @@ export class ReadContext {
       host: {
         requestBudget: READ_LIMITS.max_storage_requests,
         concurrency: 2,
+        prefetchLocations: true,
         cacheBytes: 4 * 1024 * 1024,
         signal: this.abort.signal,
       },
@@ -251,6 +252,10 @@ export class ReadContext {
     // Numeric diagnostics only, gated on both authenticated admin and dev.
     // Tracked core allocations and Wasm capacity are not total isolate RSS.
     if (this.diagnostics) {
+      response.headers.set(
+        "X-Litegit-Read-Lookup-Rpcs",
+        String(this.store.lookupRpcs),
+      );
       response.headers.set(
         "X-Litegit-Read-Tracked-Bytes",
         String(Math.max(this.peakTrackedMemory, this.store.peakTrackedMemory)),

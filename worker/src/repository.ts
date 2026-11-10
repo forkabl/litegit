@@ -512,6 +512,46 @@ export class Repository extends DurableObject<Env> {
   async lookupObjectLocations(
     oids: string[],
   ): Promise<(ObjectLocation | null)[]> {
+    return this.readObjectLocations(oids);
+  }
+
+  /** Bounded read-ahead for dependent walks. Both queries run synchronously
+   * against the existing (pack_id, offset) index; no new persistent state. */
+  async lookupObjectLocationsWithNeighbors(oids: string[]) {
+    const locations = this.readObjectLocations(oids);
+    const nearby: ObjectLocation[] = [];
+    const point = locations.find((row) => row !== null);
+    if (point && oids.length <= 16) {
+      for (const [op, order] of [
+        ["<", "DESC"],
+        [">=", "ASC"],
+      ] as const) {
+        const rows = this.ctx.storage.sql.exec<{
+          oid: string;
+          offset: number;
+          end_offset: number;
+          type: StoredObject["type"];
+        }>(
+          `SELECT oid,offset,end_offset,type FROM objects
+            WHERE pack_id=? AND offset ${op} ? ORDER BY offset ${order} LIMIT 128`,
+          point.packId,
+          point.offset,
+        );
+        for (const row of rows)
+          nearby.push({
+            oid: row.oid,
+            packId: point.packId,
+            offset: row.offset,
+            endOffset: row.end_offset,
+            type: row.type,
+            packSize: point.packSize,
+          });
+      }
+    }
+    return { locations, nearby };
+  }
+
+  private readObjectLocations(oids: string[]): (ObjectLocation | null)[] {
     this.assertOpen();
     if (oids.length > 128 || oids.some((oid) => !OID.test(oid)))
       throw new Error("Invalid object lookup batch");

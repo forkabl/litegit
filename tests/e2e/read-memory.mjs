@@ -165,6 +165,13 @@ export async function readMemoryChecks(options) {
         });
         const value = await response.json();
         assert.equal(response.status, 200, `${name}: ${JSON.stringify(value)}`);
+        const lookups = Number(
+          response.headers.get("X-Litegit-Read-Lookup-Rpcs"),
+        );
+        assert.ok(
+          lookups > 0 && lookups < 512,
+          `${name}: ${lookups} location RPCs`,
+        );
         const tracked = Number(
           response.headers.get("X-Litegit-Read-Tracked-Bytes"),
         );
@@ -180,6 +187,7 @@ export async function readMemoryChecks(options) {
         await verify(value, response);
         rows.push({
           operation: name,
+          lookup_rpcs: lookups,
           ms: Math.round(performance.now() - start),
           tracked_mib: +(tracked / 2 ** 20).toFixed(2),
           wasm_mib: +(wasm / 2 ** 20).toFixed(2),

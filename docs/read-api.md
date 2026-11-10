@@ -31,6 +31,14 @@ Events are lookup/ranges requests, or
 `{kind: "done", result, summary, work, cursor_size}`. The host supplies DO
 locations and coalesced S3 ranges through the existing PackReadHost. It checks
 reply lengths, frees each session, and aborts/drains storage work before returning.
+File comparisons hint up to 128 upcoming changes (256 blob IDs) so location
+lookups and range reads are batched without changing Git output order.
+Dependent history reads also cache at most 4,096 object locations per request.
+A small lookup can return up to 256 neighboring locations using the existing
+DO pack-offset index, in the same synchronous read. The cache holds locations
+only and adds no persistent state. Retired packs retain the existing reader
+grace period. Other Git and maintenance hosts keep their previous lookup path.
+The native/Wasm E2E suite checks the lookup count on 3,000 distinct blobs.
 No request data or I/O handles are kept in module globals.
 
 The Worker sends resolved object IDs in these queries:
@@ -74,6 +82,7 @@ restores SQLite and normal expiry/binding checks apply.
 | Analytical core tracked memory / metadata | 56 MiB / 16 MiB |
 | Sampled Wasm linear-memory ceiling | 64 MiB |
 | Host range cache / concurrency | 4 MiB / 2 |
+| Host location cache | 4,096 rows per request |
 | Storage and lookup request budget, including retries | 8,000 plus a bounded in-flight retry batch |
 | Read deadline | 60 seconds |
 | Cursor state | 2 MiB |
@@ -136,7 +145,8 @@ The reference behavior comes from Git's [revision syntax](https://git-scm.com/do
   The full E2E suite also runs this measurement when that variable is set.
 
 For authenticated admins with `ENVIRONMENT=dev` only, successful read responses
-include `X-Litegit-Read-Tracked-Bytes` and `X-Litegit-Read-Wasm-Bytes`. They report
+include `X-Litegit-Read-Tracked-Bytes`, `X-Litegit-Read-Wasm-Bytes`, and
+`X-Litegit-Read-Lookup-Rpcs` (actual location RPCs, including read-ahead). They report
 the maximum tracked core allocation across object and analytical sessions and
 Wasm linear-memory capacity sampled during the request. Failed reads expose
 only Wasm capacity because they have no completed tracked-allocation summary.

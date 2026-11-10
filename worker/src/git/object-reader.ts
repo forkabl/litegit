@@ -102,6 +102,9 @@ export class ObjectStore {
   close() {
     return this.host.close();
   }
+  get lookupRpcs() {
+    return this.host.lookupRpcs;
+  }
 
   async answer(
     core: {

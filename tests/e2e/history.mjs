@@ -770,7 +770,7 @@ const one = await text(synth.repo, ["hash-object", "-w", "--stdin"], {
 });
 const wide = {};
 for (let i = 0; i < 3101; i++)
-  wide[`f${String(i).padStart(5, "0")}`] = { oid: one };
+  wide[`f${String(i).padStart(5, "0")}`] = { bytes: `unique blob ${i}\n` };
 const wideTree = await tree(synth.repo, wide);
 const nested = {};
 for (let i = 0; i < 10003; i++)
@@ -829,7 +829,11 @@ for (const runtime of ["native", "wasm"]) {
   for (const [t, verify] of [
     [
       wideTree,
-      (v) => {
+      (v, r) => {
+        assert.ok(
+          r.value.summary.lookup_requests <= 32,
+          `Wide diff must batch lookups, got ${r.value.summary.lookup_requests}`,
+        );
         assert.equal(v.files.length, 3000);
         assert.equal(v.truncated, true);
         for (let i = 0; i < v.files.length; i++)

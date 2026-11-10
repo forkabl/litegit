@@ -449,9 +449,28 @@ impl Engine {
         let mut truncated =
             changes.len() > self.limits.max_files || changes.len() > self.limits.max_patch_files;
         let (mut changed, mut patch_bytes) = (0usize, 0usize);
-        for (file_index, c) in changes.into_iter().take(self.limits.max_files).enumerate() {
+        for (file_index, c) in changes.iter().take(self.limits.max_files).enumerate() {
+            // The complete change list is already known. Hint a bounded batch
+            // so the reader looks up locations and coalesces ranges together,
+            // instead of paying one host round trip per changed blob.
+            if file_index % 128 == 0 {
+                let end = (file_index + 128)
+                    .min(self.limits.max_files)
+                    .min(changes.len());
+                let budget = 256 * (std::mem::size_of::<String>() + 40);
+                self.store.charge(budget)?;
+                let hints: Vec<_> = changes[file_index..end]
+                    .iter()
+                    .flat_map(|change| change.old.iter().chain(change.new.iter()))
+                    .filter(|entry| entry.kind != "commit")
+                    .map(|entry| entry.oid.clone())
+                    .collect();
+                self.store.hint(&hints)?;
+                drop(hints);
+                self.store.uncharge(budget);
+            }
             self.step(1)?;
-            let path = paths(&c).0.to_owned();
+            let path = paths(c).0.to_owned();
             let status = if c.renamed {
                 "renamed"
             } else {

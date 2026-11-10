@@ -886,6 +886,7 @@ export async function readApiChecks({
       assert.equal(response.status, 401, `${label}: HTTP ${response.status}`);
       assert.equal(response.body?.error, "unauthorized", label);
       assert.equal(response.headers.get("X-Litegit-Read-Wasm-Bytes"), null);
+      assert.equal(response.headers.get("X-Litegit-Read-Lookup-Rpcs"), null);
     }
     assert.equal(
       (await get(`/commits/${main}`, undefined, token)).status,
@@ -914,6 +915,7 @@ export async function readApiChecks({
         "repository tokens do not expose diagnostics",
       );
       assert.equal(response.headers.get("X-Litegit-Read-Wasm-Bytes"), null);
+      assert.equal(response.headers.get("X-Litegit-Read-Lookup-Rpcs"), null);
       assert.equal(
         response.status,
         200,
