@@ -205,3 +205,29 @@ waits for a confirmed competing job before scheduling its own, sharing one
 timeout across both phases. Unknown repositories still fail immediately and
 commands without `--wait` keep their existing behavior. Concurrent real CLI
 processes exercise this case in the E2E suite. No Worker change was needed.
+
+### Final verification
+
+| Command | Result |
+| --- | --- |
+| `mise run check` | Passed |
+| `mise run e2e -- --target local` | 141 passed, 0 failed, 2 skipped |
+| `mise run e2e:read-api -- --target local` | 12 passed, 0 failed |
+| `mise run e2e:history` | 410 native/Wasm checks passed |
+| `mise run e2e:journey -- --target local` | All 9 steps passed |
+| `mise run e2e:read-api -- --target remote` | 12 passed, 0 failed |
+| `mise run e2e -- --target remote` | 115 passed, 0 failed, 24 skipped |
+| Large Worker memory probe, local and remote | Passed, including the real-ancestor comparison |
+
+The local skips are real remote PITR and the opt-in memory probe, which ran
+separately. Remote skips comprise 8 local-only security scenarios, 15 mirror
+checks needing a throwaway target/local fixture, and the separately run memory
+probe. All 4 remote health checks passed with the synchronized monitor secret.
+The full remote suite also verified pagination/pair handling in GC, alarm retry
+across restart, and real PITR after compaction without resetting retirement clocks.
+
+Deployment used `--profile dev --environment dev` with protected temporary
+secret files, removed immediately afterward. Public Worker version:
+`afebfd41-8336-4855-b42c-128cb5b6079c`; private Worker version:
+`4222d854-f576-4f8c-8796-bd598f599007`. Worker code is at `543a324`; the subsequent
+CLI fix does not require redeploying either Worker. Production was not changed.
