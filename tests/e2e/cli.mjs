@@ -472,6 +472,29 @@ export async function cliChecks({
   });
 
   await check(
+    "CLI: concurrent maintenance --wait schedules each requested job",
+    async () => {
+      // Real processes race for the same ledger slot. Each must wait for the
+      // other kind when needed, then return its own completed job.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const [snapshot, gc] = await Promise.all([
+          okJson(["snapshot", id, "--wait", "--timeout", "120"]),
+          okJson(["gc", id, "--wait", "--timeout", "120"]),
+        ]);
+        assert.equal(snapshot.job.kind, "snapshot");
+        assert.equal(gc.job.kind, "gc");
+        assert.equal(snapshot.job.state, "complete");
+        assert.equal(gc.job.state, "complete");
+      }
+      await fails(
+        ["gc", "missing-repo-cli", "--wait", "--timeout", "5"],
+        1,
+        "maintenance_unavailable",
+      );
+    },
+  );
+
+  await check(
     "CLI: status shows refs, packs, snapshot, mirror, and jobs",
     async () => {
       const status = await okJson(["status", id]);

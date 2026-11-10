@@ -7,6 +7,7 @@ import type {
   Litegit,
   MirrorStatus,
 } from "@litegit/sdk";
+import { LitegitError } from "@litegit/sdk";
 import { CliError, usageError } from "./config.js";
 import { ago, bytes, count, fields, number, short, table } from "./format.js";
 
@@ -381,21 +382,64 @@ function maintenance(
         throw usageError(
           "recover replaces repository metadata with the latest bucket snapshot; confirm with --yes",
         );
-      let job: DurabilityJob = await client.maintain(id, kind);
+      const deadline = options.wait ? waitDeadline(ctx) : undefined;
+      const completedBlockers = new Set<string>();
+      let job: DurabilityJob;
+      for (;;) {
+        if (deadline !== undefined && Date.now() >= deadline)
+          throw new CliError(
+            "wait_timeout",
+            "Maintenance is still busy; check with litegit status",
+          );
+        try {
+          job = await client.maintain(id, kind);
+          break;
+        } catch (error) {
+          if (
+            deadline === undefined ||
+            !(error instanceof LitegitError) ||
+            error.status !== 409 ||
+            error.code !== "maintenance_unavailable"
+          )
+            throw error;
+          // A snapshot can be scheduled automatically just as the preceding
+          // job completes. Only retry a confirmed foreign job, never an
+          // unknown repository or another scheduling error.
+          const other = (await client.maintenance(id, undefined, kind)).job;
+          if (!other || other.kind === kind || completedBlockers.has(other.id))
+            throw error;
+          ctx.stderr(
+            `Waiting for ${other.kind} job ${other.id} before ${kind}\n`,
+          );
+          await waitFor(
+            ctx,
+            async () =>
+              (await client.maintenance(id, other.id, kind)).job ?? other,
+            ["complete", "failed"],
+            deadline,
+          );
+          completedBlockers.add(other.id);
+        }
+      }
       if (options.wait) {
         let warned = false;
-        job = await waitFor(ctx, async () => {
-          // Recovery fences the repository; poll through its own route.
-          const current =
-            (await client.maintenance(id, job.id, kind)).job ?? job;
-          if (current.state === "pending" && !warned) {
-            warned = true;
-            ctx.stderr(
-              `${kind} job ${job.id} hit an error and will retry: ${current.error ?? "unknown"}\n`,
-            );
-          }
-          return current;
-        }, ["complete", "failed"]);
+        job = await waitFor(
+          ctx,
+          async () => {
+            // Recovery fences the repository; poll through its own route.
+            const current =
+              (await client.maintenance(id, job.id, kind)).job ?? job;
+            if (current.state === "pending" && !warned) {
+              warned = true;
+              ctx.stderr(
+                `${kind} job ${job.id} hit an error and will retry: ${current.error ?? "unknown"}\n`,
+              );
+            }
+            return current;
+          },
+          ["complete", "failed"],
+          deadline,
+        );
       }
       if (job.state === "failed") throw jobFailed(kind, job);
       return { data: { job }, text: jobText(kind, job) };
@@ -403,15 +447,20 @@ function maintenance(
   };
 }
 
+function waitDeadline(ctx: Context) {
+  const seconds = Number(ctx.options.timeout ?? "600");
+  if (!Number.isFinite(seconds) || seconds <= 0)
+    throw usageError("--timeout must be a positive number of seconds");
+  return Date.now() + seconds * 1000;
+}
+
 async function waitFor<T extends { state: string }>(
   ctx: Context,
   poll: () => Promise<T>,
   terminal: string[],
+  deadline = waitDeadline(ctx),
 ): Promise<T> {
   const seconds = Number(ctx.options.timeout ?? "600");
-  if (!Number.isFinite(seconds) || seconds <= 0)
-    throw usageError("--timeout must be a positive number of seconds");
-  const deadline = Date.now() + seconds * 1000;
   for (;;) {
     const job = await poll();
     if (terminal.includes(job.state)) return job;

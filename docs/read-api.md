@@ -158,3 +158,50 @@ responses omit these diagnostic headers.
 
 CLI read commands are deferred: its current configuration assumes an admin
 credential, so a read-token interface deserves a separate change.
+
+## Integration measurements (2026-11-10)
+
+Integrated `read-core` at `14fcac2`, `read-api` at `df4034d`, and `read-e2e` at
+`a40cdc7` in that order. The contract was the only merge conflict. The final
+contract includes hosted-cursor cache policy and the shared Git/JSON semantics.
+
+The first remote run exposed serial location lookups: the 3,000-file diff made
+3,001 lookup requests. Batching reduces that to 25 (native and Wasm checked).
+The remote compare-limit group now passes in 7.30 seconds. The filtered large
+history also exceeded the deadline before bounded location read-ahead; it now
+passes without increasing the 60-second deadline or memory/storage limits.
+
+The Worker probe uses the normalized Git corpus with 13,306 commits and 90,196
+original reachable objects. It also creates a direct child of the tip using the
+tree from 100 first-parent commits earlier, producing a 205-file comparison.
+It also compares the two real commits, combining the ancestry walk and diff.
+Both histories and comparison metadata are checked against real Git.
+
+| Remote request | Location RPCs | Time | Peak tracked core | Peak Wasm |
+| --- | ---: | ---: | ---: | ---: |
+| history, 100 commits | 5 | 0.993 s | 16.66 MiB | 29.00 MiB |
+| history, hosted cursor | 7 | 1.038 s | 16.8 MiB | 51.50 MiB |
+| history, path README.md | 118 | 22.490 s | 36.5 MiB | 51.50 MiB |
+| history, path Documentation | 32 | 6.818 s | 34.88 MiB | 51.50 MiB |
+| history, path missing | 120 | 14.625 s | 36.51 MiB | 51.50 MiB |
+| compare, parent | 14 | 3.623 s | 29.34 MiB | 51.50 MiB |
+| compare, large tree change | 48 | 13.787 s | 48.35 MiB | 51.50 MiB |
+| compare, real ancestor | 152 | 17.868 s | 52.63 MiB | 51.50 MiB |
+| compare, full graph (bounded rejection) | Not reported | 20.703 s | Not reported on failure | 53.63 MiB |
+
+The remote Worker probe peaks at 53.63 MiB Wasm, leaving more than 10 MiB below
+64 MiB, including the bounded 422 `max_work` response. Successful requests peak
+at 52.63 MiB tracked core memory. The local Worker probe peaks at 53.06 MiB
+Wasm; native/Wasm history checks peak at 55.38 MiB. All pass the 64 MiB
+assertion; Worker measurements also require at least 4 MiB of margin. Wasm
+capacity includes earlier work in the serving isolate, explaining warm-isolate
+measurements for small pages. These are core tracking and Wasm capacity, not
+total JavaScript heap/RSS. Raw measurement transcripts are gitignored under
+`worker/.wrangler/read-memory/` and `core/target/e2e-history/results.json`.
+
+The full remote run also exposed a pre-existing CLI race: recovery can schedule
+an automatic snapshot before a following maintenance request. `--wait` now
+waits for a confirmed competing job before scheduling its own, sharing one
+timeout across both phases. Unknown repositories still fail immediately and
+commands without `--wait` keep their existing behavior. Concurrent real CLI
+processes exercise this case in the E2E suite. No Worker change was needed.

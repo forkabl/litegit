@@ -246,6 +246,11 @@ export async function readMemoryChecks(options) {
       for (const [name, base, tip] of [
         ["compare, parent", parent, head],
         ["compare, large tree change", head, changed],
+        [
+          "compare, real ancestor",
+          await git(["rev-parse", `${head}~100`]),
+          head,
+        ],
       ]) {
         const counts = (
           await git(["rev-list", "--left-right", "--count", `${base}...${tip}`])

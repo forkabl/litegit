@@ -48,7 +48,11 @@ deployment's host as user `litegit`, reads it back to confirm, and prints no
 secret. If no helper stores it, the token is revoked and the command fails.
 
 Job commands return the queued job; `--wait` follows it until it finishes
-(default timeout 600 seconds, `--timeout <seconds>`). A failed job exits 1.
+(default timeout 600 seconds, `--timeout <seconds>`). For GC, snapshots and
+recovery, `--wait` also waits for an existing maintenance job of another kind
+before scheduling its own. Scheduling and execution share the same timeout.
+Without `--wait`, a busy ledger still returns `maintenance_unavailable`.
+A failed job exits 1.
 
 ## Output and errors
 
