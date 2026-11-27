@@ -577,7 +577,6 @@ const { delta, blob } = await generatedRepos();
 const history = await gitHistory();
 const corpora = [
   ["forkabl", root, "HEAD\n"],
-  ["limitless", "/Users/arhmjn/projects/forkabl/limitless", "HEAD\n"],
   ["delta-heavy", delta, "HEAD\n"],
   ["incompressible", blob, "HEAD\n"],
   ["git-v2.51.0..v2.52.0", history, "v2.52.0\n^v2.51.0\n"],

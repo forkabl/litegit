@@ -1154,11 +1154,8 @@ for (const runtime of ["native", "wasm"]) {
   assert.equal(result.error?.code, "OutputLimit");
   checks++;
 }
-const corpora = [
-  { name: "litegit", repo: root },
-  { name: "limitless", repo: "/Users/arhmjn/projects/forkabl/limitless" },
-];
-let prior =
+const corpora = [{ name: "litegit", repo: root }];
+const prior =
   process.env.LITEGIT_HISTORY_CORPUS_ROOT ?? join(root, "core/target/e2e-core");
 try {
   await access(join(prior, "run/corpus.json"));
@@ -1167,20 +1164,13 @@ try {
     throw new Error(
       "LITEGIT_HISTORY_CORPUS_ROOT is not a prepared indexer corpus",
     );
-  const available =
-    "/Users/arhmjn/projects/forkabl/worktrees/litegit.ops-health/core/target/e2e-core";
-  try {
-    await access(join(available, "run/corpus.json"));
-    prior = available;
-  } catch {
-    await command(
-      process.execPath,
-      ["tests/e2e/core.mjs", "--prepare-only", "--large"],
-      {
-        extra: { GIT_HTTP_LOW_SPEED_LIMIT: "1", GIT_HTTP_LOW_SPEED_TIME: "20" },
-      },
-    );
-  }
+  await command(
+    process.execPath,
+    ["tests/e2e/core.mjs", "--prepare-only", "--large"],
+    {
+      extra: { GIT_HTTP_LOW_SPEED_LIMIT: "1", GIT_HTTP_LOW_SPEED_TIME: "20" },
+    },
+  );
 }
 try {
   await access(join(prior, "run/delta-repo/HEAD"));

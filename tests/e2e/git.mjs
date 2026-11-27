@@ -928,8 +928,7 @@ export async function gitChecks({
     await rm(sourceDir, { recursive: true, force: true });
   }
 
-  // This repository and the sibling Limitless checkout, or E2E_GIT_CORPUS
-  // (paths separated by ":") when set.
+  // This repository, or E2E_GIT_CORPUS (paths separated by ":") when set.
   async function corpusRepos() {
     if (process.env.E2E_GIT_CORPUS)
       return process.env.E2E_GIT_CORPUS.split(":")
@@ -943,14 +942,7 @@ export async function gitChecks({
     const root = await gitText(["rev-parse", "--show-toplevel"], {
       cwd: process.cwd(),
     });
-    const common = await gitText(
-      ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-      { cwd: root },
-    );
-    return [
-      { name: "litegit", path: root },
-      { name: "limitless", path: join(dirname(dirname(common)), "limitless") },
-    ];
+    return [{ name: "litegit", path: root }];
   }
 
   // Five refs: main, feature, an annotated tag, a lightweight tag, and v0.

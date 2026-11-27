@@ -421,7 +421,6 @@ if (reuse) {
   );
   corpora = [
     { name: "forkabl", repo: root },
-    { name: "limitless", repo: "/Users/arhmjn/projects/forkabl/limitless" },
     { name: "delta-heavy", repo: join(core, "run/delta-repo") },
     { name: "incompressible", ...blobSnapshots },
     { name: "git-history", ...gitHistory },
